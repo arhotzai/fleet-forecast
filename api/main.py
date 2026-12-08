@@ -150,6 +150,26 @@ async def _verify_token(token: str):
     return uid
 
 
+def _verify_password(token: str, password: str) -> bool:
+    """Re-check the signed-in user's login password (before Erase everything): looks up the
+    token's email, then asks Supabase Auth to sign in with it. Fails closed."""
+    if httpx is None or not token or not password:
+        return False
+    try:
+        with httpx.Client(timeout=10) as client:
+            u = client.get(f"{SUPABASE_URL}/auth/v1/user",
+                           headers={"Authorization": f"Bearer {token}", "apikey": SUPABASE_ANON_KEY})
+            email = (u.json() or {}).get("email") if u.status_code == 200 else None
+            if not email:
+                return False
+            r = client.post(f"{SUPABASE_URL}/auth/v1/token?grant_type=password",
+                            headers={"apikey": SUPABASE_ANON_KEY},
+                            json={"email": email, "password": password})
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
 async def require_user(request: Request):
     """Global dependency: verify the caller on protected routes and pin their user id
     for this request so STATE resolves to their private dataset."""
@@ -2133,4 +2153,5 @@ _restore_session()
 from api import db_routes  # noqa: E402
 db_routes.include(app, load_session=_load_session_workbook, current_user=_current_user,
                   current_token=_current_token, sessions=SESSIONS, blank_session=_blank_session,
-                  finance=_fin, session_bytes=lambda ds: _sheets_to_bytes(_sheets(ds)))
+                  finance=_fin, session_bytes=lambda ds: _sheets_to_bytes(_sheets(ds)),
+                  verify_password=lambda tok, pw: _verify_password(tok, pw))

@@ -31,6 +31,7 @@ def api(request, monkeypatch):
         main._current_token.set(tok)
 
     main.app.dependency_overrides[main.require_user] = fake_user
+    monkeypatch.setattr(main, "_verify_password", lambda tok, pw: pw == "pw")
     for uid, _ in USERS.values():
         main.SESSIONS.pop(uid, None)
     client = TestClient(main.app)
@@ -149,8 +150,10 @@ def test_table_crud_via_api(api):
 def test_erase_via_api(api):
     _create_db(api)
     _upload_doc(api)
-    assert api.post("/db/erase", json={"confirm": "yes"}, headers=as_("A")).status_code == 400
-    r = api.post("/db/erase", json={"confirm": "ERASE"}, headers=as_("A"))
+    assert api.post("/db/erase", json={"confirm": "ERASE"}, headers=as_("A")).status_code == 400
+    assert api.post("/db/erase", json={"password": "wrong"}, headers=as_("A")).status_code == 403
+    assert api.get("/db/status", headers=as_("A")).json()["has_database"] is True
+    r = api.post("/db/erase", json={"password": "pw"}, headers=as_("A"))
     assert r.status_code == 200 and r.json()["files_deleted"] == 1
     st = api.get("/db/status", headers=as_("A")).json()
     assert st["has_database"] is False and st["documents"] == 0
@@ -278,7 +281,7 @@ def test_isolation_every_route(api, monkeypatch):
     assert api.post(f"/notifications/{nid}/read", headers=as_("B")).status_code == 404
     assert api.post(f"/notifications/{nid}/dismiss", headers=as_("B")).status_code == 404
     # B erases its database: A is untouched
-    assert api.post("/db/erase", json={"confirm": "ERASE"}, headers=as_("B")).status_code == 200
+    assert api.post("/db/erase", json={"password": "pw"}, headers=as_("B")).status_code == 200
     assert api.get("/db/status", headers=as_("A")).json()["counts"] == a_counts
     assert api.get(f"/documents/{did}/file", headers=as_("A")).content == b"%PDF-1.4 secret of A"
     rows = api.get("/db/table/Fleet", headers=as_("A")).json()["rows"]

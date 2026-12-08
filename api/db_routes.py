@@ -31,12 +31,12 @@ _H: dict = {}        # hooks bound by include()
 
 
 def include(app, *, load_session, current_user, current_token, sessions, blank_session,
-            finance=None, session_bytes=None) -> None:
+            finance=None, session_bytes=None, verify_password=None) -> None:
     """Bind main.py's session hooks and mount the routes. ``/reconciliation`` is only
     added if the app doesn't already define it (track A's version wins)."""
     _H.update(load_session=load_session, current_user=current_user, current_token=current_token,
               sessions=sessions, blank_session=blank_session, finance=finance,
-              session_bytes=session_bytes)
+              session_bytes=session_bytes, verify_password=verify_password)
     # main.py's GET /notifications (track A, computed on the fly) becomes the "computed"
     # source of ours, which adds the stored ones + read / dismiss state in database mode.
     for r in list(app.router.routes):
@@ -175,7 +175,15 @@ def db_load():
 @router.post("/db/erase")
 def db_erase(body: dict | None = Body(default=None)):
     ctx = _ctx()
-    out = _run(get_store().erase, ctx, (body or {}).get("confirm"))
+    if not _run(get_store().has_database, ctx):
+        raise HTTPException(409, "no database")
+    password = str((body or {}).get("password") or "")
+    if not password:
+        raise HTTPException(400, "Enter your login password to erase everything.")
+    check = _H.get("verify_password")
+    if check is None or not check(ctx.token, password):
+        raise HTTPException(403, "Wrong password — nothing was erased.")
+    out = _run(get_store().erase, ctx, "ERASE")
     _H["sessions"][ctx.user_id] = _H["blank_session"]()      # the app is empty again
     return out
 
