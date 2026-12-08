@@ -360,3 +360,47 @@ def test_history_claim_from_event_history_unless_ledger():
     claim = _at(df, "MR_CLAIM", "2025-03-01")
     assert len(claim) == 1 and claim["amount"].iloc[0] < 0
     assert _at(df, "MR_BALANCE", "2025-03-01")["amount"].tolist() == [0.00]
+
+
+# ───────── reimbursement basis + lessor contribution (mr_accrual_and_claims.md) ─────────
+
+def _cbp_run(params, cap=None):
+    import json as _j
+    ev = {**MT24, "Event_ID": "48MT", "Rate": 3400, "Reimbursement_Cap": cap, "Params": _j.dumps(params)}
+    proj = _stub_proj([{"Date": pd.Timestamp("2027-01-20"), "Unit_ID": "TS-CBP", "Event_ID": "48MT"}])
+    ds = _ds(Config=_cfg("2026-10-14"), Leases=[CBP], Lease_Events=[ev],
+             MR_Opening_Balances=[{"Lease_ID": "L-CBP-01", "Event_ID": "48MT", "As_Of_Date": "2026-09-30",
+                                   "Balance": 140000.00, "Currency": "USD"}])
+    res = fe.run_full(ds, proj)
+    return res.lines, res.issues
+
+
+def test_lesser_of_event_cost_keeps_the_rest_in_the_reserve():
+    df, _ = _cbp_run({"reimbursement": "lesser_of_cost", "event_cost": 100000, "event_cost_escalation_pct": 0})
+    claim = _at(df, "MR_CLAIM", "2027-01-01")
+    assert claim["amount"].tolist() == [-100000.00] and "lesser of estimated event cost" in claim["note"].iloc[0]
+    bal_before = round(-claim["amount"].iloc[0] + claim["balance_after"].iloc[0], 2)
+    assert claim["balance_after"].iloc[0] == pytest.approx(bal_before - 100000, abs=0.01) and claim["balance_after"].iloc[0] > 50000
+    assert _at(df, "MR_BALANCE", "2027-01-01")["amount"].iloc[0] == pytest.approx(claim["balance_after"].iloc[0])
+
+
+def test_full_reimbursement_unchanged_and_lesser_without_cost_warns():
+    df, _ = _cbp_run({})
+    assert _at(df, "MR_BALANCE", "2027-01-01")["amount"].tolist() == [0.00]
+    df, issues = _cbp_run({"reimbursement": "lesser_of_cost"})
+    assert _at(df, "MR_BALANCE", "2027-01-01")["amount"].tolist() == [0.00]
+    assert any("no event cost is known" in m for _, m in issues)
+
+
+def test_lessor_contribution_fixed_and_escalated():
+    df, _ = _cbp_run({"reimbursement": "lesser_of_cost", "event_cost": 100000, "event_cost_escalation_pct": 0,
+                      "lessor_contribution": 30000, "lessor_contribution_escalated": False})
+    assert _at(df, "LESSOR_CONTRIBUTION", "2027-01-01")["amount"].tolist() == [-30000.00]
+    assert _at(df, "MR_CLAIM", "2027-01-01")["amount"].tolist() == [-70000.00]          # reserve pays the rest of the cost
+    df, _ = _cbp_run({"lessor_contribution": 30000})                                       # escalated like the rate
+    lc = _at(df, "LESSOR_CONTRIBUTION", "2027-01-01")["amount"].iloc[0]
+    f = fe._factor({"rate_start": pd.Timestamp(MT24.get("Rate_Start_Date") or CBP["Delivery_Date"]), "esc_date": None,
+                    "esc_pct": float(MT24.get("Escalation_Pct") or 0), "esc_freq": MT24.get("Escalation_Frequency"), "params": {}},
+                   {"delivery": pd.Timestamp(CBP["Delivery_Date"])}, pd.Timestamp("2027-01-01"))
+    assert lc == pytest.approx(-30000 * f, abs=0.01)
+    assert _at(df, "MR_BALANCE", "2027-01-01")["amount"].tolist() == [0.00]              # full reimbursement

@@ -322,7 +322,62 @@ def db_rates(lease_id: str):
     ctx = _ctx()
     st = get_store()
     rows = {s: _run(st.table_get, ctx, s)["rows"] for s in ("Leases", "Lease_Events", "Rate_Tables", "Rate_History")}
-    return rates_view(lease_id, rows["Leases"], rows["Lease_Events"], rows["Rate_Tables"], rows["Rate_History"])
+    out = rates_view(lease_id, rows["Leases"], rows["Lease_Events"], rows["Rate_Tables"], rows["Rate_History"])
+    # the rate RUNNING now (this month, per unit) as the forecast computes it — only when the
+    # database is what the session shows (an Excel file viewed instead holds other numbers)
+    for c in out["cards"]:
+        c["running"] = []
+    try:
+        b = _bucket(ctx)
+        res = _H["finance"]() if _H.get("finance") and _active(b) == "database" else None
+        lines = getattr(res, "lines", None)
+        if lines is not None and not lines.empty:
+            today = pd.Timestamp.today().normalize().replace(day=1)
+            acc = lines[(lines["lease_id"].astype(str) == str(lease_id)) & (lines["type"] == "MR_ACCRUAL")]
+            for c in out["cards"]:
+                sub = acc[acc["event_id"].astype(str) == c["event_id"]]
+                if c.get("unit_id"):
+                    sub = sub[sub["unit_id"].astype(str) == c["unit_id"]]
+                sub = sub[pd.to_datetime(sub["month"]) <= today]
+                running = []
+                for uid, g in sub.groupby(sub["unit_id"].astype(str)):
+                    r = g.sort_values("month").iloc[-1]
+                    f = lambda v: None if v is None or pd.isna(v) else float(v)
+                    running.append({"unit_id": uid, "month": pd.Timestamp(r["month"]).strftime("%Y-%m"),
+                                    "rate": f(r["rate"]), "ratio": f(r["ratio"]), "derate": f(r["derate"]),
+                                    "source": None if pd.isna(r["source"]) else str(r["source"]),
+                                    "note": None if pd.isna(r["note"]) else str(r["note"])})
+                c["running"] = running
+    except Exception:
+        pass
+    return out
+
+
+@router.post("/db/rates/{lease_id}/setting")
+def db_rates_setting(lease_id: str, body: dict = Body(...), reload: bool = True):
+    """{event_id, unit_id?, mode: "monthly" | "annual_reconciliation", adjustment_date?} → how the
+    matrix rate is set: every month on that month's FH/FC, or an applied rate per year settled
+    at the annual reconciliation."""
+    ctx = _ctx()
+    mode = str(body.get("mode") or "")
+    if mode not in ("monthly", "annual_reconciliation"):
+        raise HTTPException(400, "mode must be monthly or annual_reconciliation.")
+    st = get_store()
+    evs = [r for r in _run(st.table_get, ctx, "Lease_Events")["rows"]
+           if str(r.get("Lease_ID") or "") == lease_id and str(r.get("Event_ID") or "") == str(body.get("event_id") or "")
+           and str(r.get("Unit_ID") or "") == str(body.get("unit_id") or "")]
+    if not evs:
+        raise HTTPException(404, "No such rate.")
+    links = []
+    for r in evs:
+        adj = body.get("adjustment_date") or r.get("Adjustment_Date")
+        if mode == "annual_reconciliation" and not adj:
+            start = str(r.get("Rate_Start_Date") or "")[:10]
+            adj = f"{int(start[:4]) + 1}{start[4:]}" if len(start) == 10 else None
+        links.append({"sheet": "Lease_Events", "row": {**r, "Adjustment_Method": "ANNUAL_TRUE_UP" if mode != "monthly" else None,
+                                                       "Adjustment_Date": adj if mode != "monthly" else None}})
+    out = _run(st.put_rate_table, ctx, tables=[], links=links)
+    return _after_edit(ctx, out, reload)
 
 
 @router.post("/db/rates/{lease_id}/escalation")

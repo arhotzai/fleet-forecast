@@ -120,6 +120,10 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
             "eol": ({"delivery_condition": _f(ev.get("Delivery_Condition")), "direction": _s(ev.get("EOL_Direction")) or "ONE_WAY"}
                     if _s(ev.get("Payment_Type")).upper() == "EOL" else None),
             "reimbursable": _s(ev.get("Reimbursable")) or None, "reimbursement_cap": _f(ev.get("Reimbursement_Cap")),
+            "reimbursement": str(params.get("reimbursement") or "full"),
+            "event_cost": _f(params.get("event_cost")), "event_cost_escalation_pct": _f(params.get("event_cost_escalation_pct")),
+            "lessor_contribution": _f(params.get("lessor_contribution")),
+            "lessor_contribution_escalated": str(params.get("lessor_contribution_escalated", True)).lower() not in ("false", "0", "no", "fixed"),
             "revisions": [{"effective_from": _d(h.get("Effective_From")).strftime("%Y-%m-%d"), "table_id": _s(h.get("Rate_Table_ID"))} for h in revisions],
             "applied": applied, "years": [str(y) for y in years], "rows": rows,
         })

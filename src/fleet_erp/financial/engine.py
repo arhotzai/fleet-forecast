@@ -100,10 +100,10 @@ LINE_COLUMNS = ["month", "lease_id", "asset_id", "unit_id", "event_id", "type", 
                 # data platform v0.2 (SCHEMA §6) — additive
                 "period_no", "line_type", "balance_after", "tag"]
 _TYPE_ORDER = {"RENT": 0, "MR_ACCRUAL": 1, "ADJ_DEBIT": 2, "ADJ_CREDIT": 2,
-               "MR_CLAIM": 3, "MR_REIMBURSEMENT": 3.5, "MR_PAYMENT": 3.5, "MR_BALANCE": 4, "EOL_COMP": 5}
+               "LESSOR_CONTRIBUTION": 2.9, "MR_CLAIM": 3, "MR_REIMBURSEMENT": 3.5, "MR_PAYMENT": 3.5, "MR_BALANCE": 4, "EOL_COMP": 5}
 # engine type → SCHEMA §5.5 / §7 Line_Type (what an invoice line is matched on)
 LINE_TYPE = {"RENT": "Rent", "MR_ACCRUAL": "MR", "MR_PAYMENT": "Payment", "MR_CLAIM": "Claim",
-             "MR_REIMBURSEMENT": "Reimbursement",
+             "MR_REIMBURSEMENT": "Reimbursement", "LESSOR_CONTRIBUTION": "Contribution",
              "MR_BALANCE": "Balance", "ADJ_DEBIT": "Adjustment", "ADJ_CREDIT": "Adjustment",
              "EOL_COMP": "EOL"}
 
@@ -160,13 +160,17 @@ class _Ctx:
         self._warned_missing: set = set()
         # past shop visits (Event_History, Event_Date ≤ As_Of) → computed claims in history
         self._visits: dict[tuple[str, str], set] = {}
+        self._costs: dict[tuple[str, str, pd.Timestamp], float] = {}     # actual shop-visit cost
         try:
             from fleet_erp.consistency import event_history
             for e in event_history(ds):
                 if e["date"] is not None and e["date"] <= self.as_of:
                     self._visits.setdefault((e["unit_id"], e["event_id"]), set()).add(_ms(e["date"]))
+                    if e.get("cost") is not None:
+                        k = (e["unit_id"], e["event_id"], _ms(e["date"]))
+                        self._costs[k] = self._costs.get(k, 0.0) + float(e["cost"])
         except Exception:
-            self._visits = {}
+            self._visits, self._costs = {}, {}
         self.engines_on: dict[str, list[str]] = {}
 
         # unit → installed tail
@@ -265,6 +269,13 @@ class _Ctx:
                 return fh, fc, "PROJECTED", k != uid
         return None
 
+    def history_cost(self, uid: str, eid: str, m: pd.Timestamp):
+        """Actual cost of the shop visit(s) of this unit/event in month m (Event_History.Cost)."""
+        if eid.upper() == "LLP":
+            vals = [c for (u, e, mm), c in self._costs.items() if u == uid and e.startswith("LLP_") and mm == m]
+            return sum(vals) if vals else None
+        return self._costs.get((uid, eid, m))
+
     def history_visits(self, uid: str, eid: str) -> set:
         if eid.upper() == "LLP":
             return set().union(*[v for (u, e), v in self._visits.items()
@@ -356,6 +367,21 @@ def _rate_fn(lev, fm):
                                    "ratio": low if ratio is None else ratio,
                                    "derate": derate, "params": lev["params"]}))
     return fn, low
+
+
+def _num(v):
+    try:
+        f = float(str(v).replace(",", ".")) if v not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+    return None if f is None or np.isnan(f) else f
+
+
+def _date_or(v, default):
+    try:
+        return pd.Timestamp(v) if v not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _factor(lev, lease, m):
@@ -741,6 +767,7 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
 
     out: list[dict] = []
     bal = opening
+    contributed = False
     if ob is not None:
         out.append(_line(lease, uid, eid, month=_ms(B), type="MR_BALANCE", amount=r2(bal),
                          balance_after=r2(bal), tag="actual", source="HISTORICAL",
@@ -823,17 +850,55 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                                     "matches claim — cash only"))
             if t == "PAYMENT":
                 out.append(led_line(g, "MR_PAYMENT", g["amount"], bal, "cash only"))
-        # computed claim at a shop visit
+        # computed claim at a shop visit (docs/finance/mr_accrual_and_claims.md — reimbursement basis,
+        # lessor contribution)
         if m in sv and not (hist and has_ledger) and sl:
             v = sl[-1]["lev"]
+            p = v["params"] or {}
+            src = sl[-1]["source"]
+            lesser = str(p.get("reimbursement") or "full").lower() == "lesser_of_cost"
+            cost = ctx.history_cost(uid, eid, m) if hist else None
+            cost_src = "actual cost (Event_History)" if cost is not None else ""
+            if cost is None and _num(p.get("event_cost")) is not None:
+                cpct = _num(p.get("event_cost_escalation_pct"))
+                cost = escalate(float(_num(p.get("event_cost"))), _date_or(p.get("event_cost_date"), v["rate_start"] or lease["delivery"]),
+                                None, v["esc_pct"] if cpct is None else cpct, m, "Annual")
+                cost_src = "estimated event cost"
+            left = cost
+            lc = _num(p.get("lessor_contribution"))
+            if lc and not contributed:
+                esc = str(p.get("lessor_contribution_escalated", True)).lower() not in ("false", "0", "no", "fixed")
+                amt = lc * (_factor(v, lease, m) if esc else 1.0)
+                if cost is not None:
+                    amt = min(amt, cost)
+                    left = cost - amt
+                contributed = True
+                out.append(_line(lease, uid, eid, month=m, type="LESSOR_CONTRIBUTION", amount=r2(-amt), source=src,
+                                 period_no=pno, balance_after=r2(bal),
+                                 note="lessor contribution at first shop visit" + (" (escalated)" if esc else " (fixed)")
+                                 + (f"; {cost_src} {r2(cost):.2f}" if cost is not None else "")))
             if v["reimbursable"] and bal > 0:
                 claim = bal if v["cap"] is None else min(bal, v["cap"])
-                src = sl[-1]["source"]
+                why = ""
+                if lesser:
+                    if left is None:
+                        issues.append(("WARNING", f"Lease {lid} {eid} {uid}: reimbursement is the lesser of the event "
+                                                  "cost and the reserve, but no event cost is known — full balance used."))
+                    else:
+                        claim = min(claim, max(left, 0.0))
+                        why = f"lesser of {cost_src} {r2(left):.2f}" + (" (after lessor contribution)" if left != cost else "") \
+                              + f" and reserve {r2(bal):.2f}"
+                if lesser and left is not None:
+                    bal -= claim                                     # the rest stays in the reserve
+                    tail_note = f"; {r2(bal):.2f} stays in the reserve" if bal > 0 else ""
+                else:
+                    tail_note = f"; {r2(bal - claim):.2f} above cap forfeited" if claim < bal else ""
+                    bal = 0.0
                 out.append(_line(lease, uid, eid, month=m, type="MR_CLAIM", amount=r2(-claim),
-                                 source=src, period_no=pno, balance_after=0.0,
-                                 note=("claim at shop visit" + (" (Event_History)" if hist else " (projected)"))
-                                 + (f"; {r2(bal - claim):.2f} above cap forfeited" if claim < bal else "")))
-                bal = 0.0
+                                 source=src, period_no=pno, balance_after=r2(bal),
+                                 note="; ".join(x for x in (
+                                     "claim at shop visit" + (" (Event_History)" if hist else " (projected)"), why) if x)
+                                 + tail_note))
         out.append(_line(lease, uid, eid, month=m, type="MR_BALANCE", amount=r2(bal),
                          source=sl[-1]["source"] if sl else "HISTORICAL", period_no=pno,
                          balance_after=r2(bal), tag=tag_m, note="end-of-month reserve balance"))

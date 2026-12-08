@@ -788,3 +788,27 @@ def test_excel_database_edits_never_touch_saved_database(api):
     assert c.post("/db/start", headers=as_("A")).status_code == 200
     r = c.put("/data/sheets", json=[{"name": "Fleet", "columns": ["Tail"], "rows": [["X"]]}], headers=as_("A"))
     assert r.status_code == 409 and "Lease Manager" in r.json()["detail"]
+
+
+def test_rate_setting_switch_and_running_rate(api):
+    c = api
+    test_rates_by_asset_and_applied_rate(api)
+    r = c.post("/db/rates/3714/setting", json={"event_id": "PRSV", "mode": "monthly"}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    card = c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]
+    assert card["adjustment"]["method"] in (None, "")
+    assert "running" in card                     # computed by the forecast (may be empty without utilisation)
+    r = c.post("/db/rates/3714/setting", json={"event_id": "PRSV", "mode": "annual_reconciliation"}, headers=as_("A"))
+    card = c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]
+    assert card["adjustment"] == {"method": "ANNUAL_TRUE_UP", "date": "2026-01-01"}
+    assert c.post("/db/rates/3714/setting", json={"event_id": "X", "mode": "monthly"}, headers=as_("A")).status_code == 404
+
+
+@needs_test_db
+def test_running_rate_on_test_database(api):
+    c = api
+    _create_db(c, raw=read_test_db())
+    assert c.post("/db/load", headers=as_("A")).status_code == 200
+    cards = c.get("/db/rates/L-CBP-01", headers=as_("A")).json()["cards"]
+    run = [r for x in cards for r in x["running"]]
+    assert run and all(r["rate"] is not None and r["month"] <= pd.Timestamp.today().strftime("%Y-%m") for r in run)
