@@ -196,18 +196,29 @@ def escalation_count(rate_start, escalation_date, month, frequency=None) -> int:
 
 
 def escalation_schedule(params) -> dict[int, float]:
-    """Per-year escalation % from Params ``escalation_schedule`` ({"2027": 4.2, …}): the %
-    applied at escalation dates in that year; other years use Escalation_Pct."""
+    """Per-year escalation % from Params ``escalation_schedule``: {"2027": 4.2} = the % applied at
+    escalation dates in 2027 only; {"2028+": 3.0} = from 2028 onward (until a later "YYYY+" or a
+    single-year entry). Years not covered use Escalation_Pct."""
     raw = (params or {}).get("escalation_schedule") if isinstance(params, dict) else None
-    out: dict[int, float] = {}
+    single: dict[int, float] = {}
+    onward: dict[int, float] = {}
     if isinstance(raw, dict):
         for k, v in raw.items():
+            key = str(k).strip()
             try:
-                y, f = int(str(k)[:4]), _f(v)
+                y, f = int(key[:4]), _f(str(v).replace(",", ".") if isinstance(v, str) else v)
             except ValueError:
                 continue
-            if f is not None:
-                out[y] = f
+            if f is None:
+                continue
+            (onward if key.endswith("+") else single)[y] = f
+    out: dict[int, float] = {}
+    starts = sorted(onward)
+    for i, y0 in enumerate(starts):
+        y1 = starts[i + 1] if i + 1 < len(starts) else 2101
+        for y in range(y0, y1):
+            out[y] = onward[y0]
+    out.update(single)
     return out
 
 

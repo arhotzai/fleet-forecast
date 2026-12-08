@@ -72,7 +72,9 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
                    and _d(h.get("Effective_From")) is not None]
         base_id = _s(ev.get("Rate_Table_ID"))
         first_year = start.year if start is not None else date.today().year
-        last_year = max([until] + [_d(h.get("Effective_From")).year for h in revisions])
+        raw = params.get("escalation_schedule") or {}
+        sched_years = [int(str(k)[:4]) for k in (raw if isinstance(raw, dict) else {}) if str(k)[:4].isdigit()]
+        last_year = max([until] + [_d(h.get("Effective_From")).year for h in revisions] + sched_years)
         years = list(range(first_year, min(last_year, first_year + 30) + 1))
         # cells keyed by (ratio, derate, derate_to) over every table used
         cells: dict[tuple, dict] = {}
@@ -89,6 +91,17 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
                 val = escalate(_f(r.get("Rate")), base_date, esc, pct, at, freq, sched) if base_date is not None else _f(r.get("Rate"))
                 c["rates"][str(y)] = round(val, 2) if val is not None else None
                 c["tables"][str(y)] = tid
+        flat = _f(ev.get("Rate"))
+        if not cells and flat is not None:          # single rate, escalated per year
+            c = {"Ratio": None, "Derate": None, "Derate_To": None, "rates": {}, "tables": {}}
+            for y in years:
+                at = pd.Timestamp(year=y, month=1, day=1)
+                rev = [h for h in hist if _d(h.get("Effective_From")) <= at and _f(h.get("Rate")) is not None
+                       and not _s(h.get("Rate_Table_ID")) and _s(ev.get("Adjustment_Method")) != "ANNUAL_TRUE_UP"]
+                b, bd = (_f(rev[-1].get("Rate")), _d(rev[-1].get("Effective_From"))) if rev else (flat, start)
+                v = escalate(b, bd, esc, pct, at, freq, sched) if bd is not None else b
+                c["rates"][str(y)] = round(v, 2) if v is not None else None
+            cells[(None, None, None)] = c
         rows = sorted(cells.values(), key=lambda c: (c["Derate"] if c["Derate"] is not None else -1, c["Ratio"] or 0))
         cards.append({
             "lease_id": lease_id, "event_id": eid, "unit_id": uid or None,
@@ -102,6 +115,11 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
             "rate_start": start.strftime("%Y-%m-%d") if start is not None else None,
             "adjustment": {"method": _s(ev.get("Adjustment_Method")) or None,
                            "date": _d(ev.get("Adjustment_Date")).strftime("%Y-%m-%d") if _d(ev.get("Adjustment_Date")) is not None else None},
+            "escalation_by_year": {str(y): (sched.get(y, pct) if esc is not None and y >= esc.year else None) for y in years},
+            "raw_schedule": params.get("escalation_schedule") or {},
+            "eol": ({"delivery_condition": _f(ev.get("Delivery_Condition")), "direction": _s(ev.get("EOL_Direction")) or "ONE_WAY"}
+                    if _s(ev.get("Payment_Type")).upper() == "EOL" else None),
+            "reimbursable": _s(ev.get("Reimbursable")) or None, "reimbursement_cap": _f(ev.get("Reimbursement_Cap")),
             "revisions": [{"effective_from": _d(h.get("Effective_From")).strftime("%Y-%m-%d"), "table_id": _s(h.get("Rate_Table_ID"))} for h in revisions],
             "applied": applied, "years": [str(y) for y in years], "rows": rows,
         })

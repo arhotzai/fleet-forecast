@@ -228,6 +228,17 @@ def db_rates(lease_id: str):
     return rates_view(lease_id, rows["Leases"], rows["Lease_Events"], rows["Rate_Tables"], rows["Rate_History"])
 
 
+@router.post("/db/rates/{lease_id}/escalation")
+def db_rates_escalation(lease_id: str, body: dict = Body(...), reload: bool = True):
+    """{event_id, unit_id?, year, pct (null = remove), onward: bool} → escalation for that year /
+    from that year onward."""
+    ctx = _ctx()
+    pct = body.get("pct")
+    return _after_edit(ctx, _run(get_store().set_escalation, ctx, lease_id, body.get("event_id"), body.get("unit_id"),
+                                 body.get("year"), None if pct in (None, "") else float(str(pct).replace(",", ".")),
+                                 bool(body.get("onward"))), reload)
+
+
 @router.post("/db/rate-table")
 def db_rate_table(body: dict = Body(...), reload: bool = True):
     """Save a whole rate table (+ the Lease_Events / Rate_History row that uses it) at once."""

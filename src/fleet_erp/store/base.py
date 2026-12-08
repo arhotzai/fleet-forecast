@@ -603,6 +603,50 @@ class Store(ABC):
         return self._write(ctx, {schema.BY_NAME[s].name: mk(r) for s, r in records.items() if r},
                            action=action, dry_run=dry_run)
 
+    def set_escalation(self, ctx, lease_id: str, event_id: str, unit_id: str | None, year: int,
+                       pct: float | None, onward: bool = False) -> dict:
+        """Escalation % for one year ("2027") or from that year onward ("2027+") on a lease event's
+        Params.escalation_schedule; pct None removes the entry. Every Lease_Events row of that
+        lease / event / unit (all periods) is updated in one change."""
+        try:
+            year = int(year)
+        except (TypeError, ValueError):
+            raise BadRequest("year must be a number, e.g. 2027.")
+        key = f"{year}+" if onward else str(year)
+
+        def mutate(sp, rows, cols):
+            ups = []
+            for k, r in rows.items():
+                d = r["data"]
+                if str(d.get("Lease_ID") or "") != str(lease_id) or str(d.get("Event_ID") or "") != str(event_id) \
+                        or str(d.get("Unit_ID") or "") != str(unit_id or ""):
+                    continue
+                try:
+                    p = json.loads(d.get("Params")) if isinstance(d.get("Params"), str) and d.get("Params").strip() else (d.get("Params") or {})
+                except ValueError:
+                    p = {}
+                if not isinstance(p, dict):
+                    p = {}
+                sch = dict(p.get("escalation_schedule") or {})
+                if onward:        # a new "from … onward" replaces single-year entries after it
+                    sch = {k2: v for k2, v in sch.items() if not (str(k2)[:4].isdigit() and int(str(k2)[:4]) > year)}
+                sch.pop(str(year), None)
+                sch.pop(f"{year}+", None)
+                if pct is not None:
+                    sch[key] = float(pct)
+                p["escalation_schedule"] = sch
+                if not sch:
+                    p.pop("escalation_schedule")
+                nr = {"key": k, "row_no": r["row_no"], "data": {**d, "Params": json.dumps(p) if p else None}}
+                rows[k] = nr
+                ups.append(nr)
+            if not ups:
+                raise NotFound(f"No rate for {lease_id} / {event_id}{' / ' + unit_id if unit_id else ''}.")
+            cols = cols + ([] if "Params" in cols else ["Params"])
+            return ups, [], cols
+        out = self._write(ctx, {"Lease_Events": mutate}, action="escalation")
+        return {"ok": True, "report": out["report"]}
+
     def put_rate_table(self, ctx, table_id: str | None = None, rows: list[dict] | None = None,
                        link: dict | None = None, dry_run: bool = False, *, tables: list[dict] | None = None,
                        links: list[dict] | None = None, lease: dict | None = None) -> dict:
@@ -614,7 +658,7 @@ class Store(ABC):
         Single-table form: table_id + rows + link."""
         tables = list(tables or []) + ([{"table_id": table_id, "rows": rows}] if table_id or rows else [])
         links = list(links or []) + ([link] if link else [])
-        if not tables:
+        if not tables and not links:
             raise BadRequest("No rate table to save.")
         clean = []
         for t in tables:
@@ -639,7 +683,7 @@ class Store(ABC):
             ups, cols = self._merge_rows(sp, existing, cols, built, fcols, lambda s, k: True)
             return ups, dels, cols
 
-        mutators: dict = {"Rate_Tables": table}
+        mutators: dict = {"Rate_Tables": table} if clean else {}      # none = a single rate
         by_sheet: dict[str, list[dict]] = {}
         for ln in links:
             sheet = str((ln or {}).get("sheet") or "")
@@ -672,7 +716,7 @@ class Store(ABC):
                 return ups, [], cols
             mutators["Leases"] = add_lease
         out = self._write(ctx, mutators, action="rate_table", dry_run=dry_run)
-        return {"ok": True, "tables": [tid for tid, _ in clean], "table_id": clean[0][0],
+        return {"ok": True, "tables": [tid for tid, _ in clean], "table_id": clean[0][0] if clean else None,
                 "rows": sum(len(r) for _, r in clean), "report": out["report"],
                 **({"dry_run": True} if dry_run else {})}
 

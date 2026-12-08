@@ -669,3 +669,35 @@ def test_rates_by_asset_and_applied_rate(api):
     ap = c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]["applied"]
     assert [(a["effective_from"], a["rate"]) for a in ap] == [("2025-01-01", 240), ("2026-01-01", 251)]
     assert c.get("/db/rates/3714", headers=as_("B")).status_code == 409          # B has no database
+
+
+def test_update_escalation_year_and_onward(api):
+    c = api
+    test_rates_by_asset_and_applied_rate(api)
+    r = c.post("/db/rates/3714/escalation", json={"event_id": "PRSV", "year": 2027, "pct": 4.2}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    r = c.post("/db/rates/3714/escalation", json={"event_id": "PRSV", "year": 2029, "pct": "3,0", "onward": True}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    card = c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]
+    assert card["raw_schedule"] == {"2027": 4.2, "2029+": 3.0}
+    e = card["escalation_by_year"]
+    assert e["2026"] == 3.5 and e["2027"] == 4.2 and e["2028"] == 3.5
+    # removing a year
+    assert c.post("/db/rates/3714/escalation", json={"event_id": "PRSV", "year": 2027, "pct": None}, headers=as_("A")).status_code == 200
+    assert c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]["raw_schedule"] == {"2029+": 3.0}
+    assert c.post("/db/rates/3714/escalation", json={"event_id": "NOPE", "year": 2027, "pct": 1}, headers=as_("A")).status_code == 404
+
+
+def test_single_rate_and_eol_without_table(api):
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    r = c.post("/db/rate-table", json={"tables": [], "lease": {"Lease_ID": "3714", "Asset_Kind": "AIRCRAFT", "Asset_ID": "SX-DVS"},
+               "links": [{"sheet": "Lease_Events", "row": {"Lease_ID": "3714", "Event_ID": "6Y", "Payment_Type": "EOL", "Method": "FLAT",
+                          "Basis": "MONTH", "Rate": 4800, "Rate_Start_Date": "2025-01-01", "Escalation_Pct": 3, "Delivery_Condition": 30,
+                          "EOL_Direction": "MIRROR"}}]}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    card = c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]
+    assert card["eol"] == {"delivery_condition": 30, "direction": "MIRROR"}
+    assert card["rows"][0]["rates"]["2025"] == 4800
+    assert c.get("/db/table/Rate_Tables", headers=as_("A")).json()["rows"] == []
+    assert c.post("/db/rate-table", json={"tables": [], "links": []}, headers=as_("A")).status_code == 400
