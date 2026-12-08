@@ -572,3 +572,43 @@ def test_start_saves_the_session_workbook(api):
     assert r.json()["from_session"] is True
     rows = c.get("/db/table/Fleet", headers=as_("A")).json()["rows"]
     assert len(rows) > 0
+
+
+# ───────── /db/rate-table: paste a whole table + the lease event that uses it ─────────
+PR_2025 = [(0.5, 409.72), (1.0, 277.42), (1.25, 242.53), (1.5, 229.65), (2.0, 209.43),
+           (2.5, 194.77), (3.0, 189.21), (3.5, 189.21), (4.0, 189.21), (4.5, 189.21)]
+
+
+def test_rate_table_wizard_save_and_replace(api):
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    r = c.post("/db/table/Leases/row", json={"row": {"Lease_ID": "L1", "Asset_Kind": "AIRCRAFT",
+               "Asset_ID": "SX-DVS", "Leased_Owned": "Leased", "Delivery_Date": "2020-01-01",
+               "Redelivery_Date": "2030-12-31", "Currency": "USD"}}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    link = {"sheet": "Lease_Events", "row": {"Lease_ID": "L1", "Event_ID": "PRSV", "Payment_Type": "MR",
+            "Method": "RATIO_CURVE", "Basis": "FH", "Rate_Start_Date": "2025-01-01",
+            "Escalation_Pct": 3.5, "Escalation_Date": "2026-01-01", "Escalation_Frequency": "Annual"}}
+    body = {"table_id": "SX-DVS-PRSV-2025", "rows": [{"Ratio": a, "Rate": b} for a, b in PR_2025], "link": link}
+    r = c.post("/db/rate-table", json=body, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    rows = c.get("/db/table/Rate_Tables", headers=as_("A")).json()["rows"]
+    assert len(rows) == 10 and {x["Rate_Table_ID"] for x in rows} == {"SX-DVS-PRSV-2025"}
+    le = c.get("/db/table/Lease_Events", headers=as_("A")).json()["rows"]
+    assert len(le) == 1 and le[0]["Rate_Table_ID"] == "SX-DVS-PRSV-2025" and le[0]["Method"] == "RATIO_CURVE"
+    # updating the table replaces its rows (no leftovers), the lease event is not duplicated
+    body["rows"] = [{"Ratio": 1.0, "Rate": 280}, {"Ratio": 2.0, "Rate": 210}]
+    assert c.post("/db/rate-table", json=body, headers=as_("A")).status_code == 200
+    rows = c.get("/db/table/Rate_Tables", headers=as_("A")).json()["rows"]
+    assert sorted((x["Ratio"], x["Rate"]) for x in rows) == [(1.0, 280), (2.0, 210)]
+    assert len(c.get("/db/table/Lease_Events", headers=as_("A")).json()["rows"]) == 1
+    # a revised table from a later date goes to Rate_History
+    r = c.post("/db/rate-table", json={"table_id": "SX-DVS-PRSV-2027", "rows": [{"Ratio": 1.0, "Rate": 300}],
+               "link": {"sheet": "Rate_History", "row": {"Lease_ID": "L1", "Event_ID": "PRSV",
+                        "Effective_From": "2027-01-01", "Reason": "Amendment", "Source": "Letter"}}},
+               headers=as_("A"))
+    assert r.status_code == 200, r.text
+    rh = c.get("/db/table/Rate_History", headers=as_("A")).json()["rows"]
+    assert rh[0]["Rate_Table_ID"] == "SX-DVS-PRSV-2027"
+    # user B sees none of it
+    assert c.post("/db/rate-table", json={"table_id": "X", "rows": []}, headers=as_("B")).status_code in (400, 409)

@@ -218,6 +218,14 @@ def db_table(sheet: str, limit: int | None = None, offset: int = 0):
     return _run(get_store().table_get, _ctx(), sheet, limit, max(0, offset))
 
 
+@router.post("/db/rate-table")
+def db_rate_table(body: dict = Body(...), reload: bool = True):
+    """Save a whole rate table (+ the Lease_Events / Rate_History row that uses it) at once."""
+    ctx = _ctx()
+    return _after_edit(ctx, _run(get_store().put_rate_table, ctx, body.get("table_id"),
+                                 body.get("rows"), body.get("link")), reload)
+
+
 @router.post("/db/table/{sheet}/row")
 def db_row_insert(sheet: str, body: dict = Body(...), reload: bool = True):
     ctx = _ctx()

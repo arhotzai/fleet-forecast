@@ -597,6 +597,45 @@ class Store(ABC):
         return self._write(ctx, {schema.BY_NAME[s].name: mk(r) for s, r in records.items() if r},
                            action=action, dry_run=dry_run)
 
+    def put_rate_table(self, ctx, table_id: str, rows: list[dict], link: dict | None = None,
+                       dry_run: bool = False) -> dict:
+        """Save one rate table as a whole (rows not in ``rows`` are removed) and, in the same
+        change, the row that uses it: ``link = {"sheet": "Lease_Events" | "Rate_History",
+        "row": {...}}`` (merged by key). Used by the Data editor's Rate table wizard."""
+        tid = str(table_id or "").strip()
+        if not tid:
+            raise BadRequest("Rate_Table_ID is required.")
+        if not isinstance(rows, list) or not rows:
+            raise BadRequest("The table has no rows.")
+
+        def table(sp, existing, cols):
+            built, fcols = [], []
+            for i, v in enumerate(rows):
+                if not isinstance(v, dict):
+                    raise BadRequest("Each table row must be an object {Ratio, Derate, Rate}.")
+                r, fcols = self._build_row(sp, existing, fcols, {**v, "Rate_Table_ID": tid}, None, i)
+                built.append(r)
+            new_keys = {r["key"] for r in built}
+            dels = [k for k in existing if str(k[0]) == tid and k not in new_keys]
+            ups, cols = self._merge_rows(sp, existing, cols, built, fcols, lambda s, k: True)
+            return ups, dels, cols
+
+        mutators = {"Rate_Tables": table}
+        if link:
+            sheet = str(link.get("sheet") or "")
+            if sheet not in ("Lease_Events", "Rate_History"):
+                raise BadRequest("link.sheet must be Lease_Events or Rate_History.")
+            row = {**(link.get("row") or {}), "Rate_Table_ID": tid}
+
+            def linked(sp, existing, cols):
+                r, fcols = self._build_row(sp, existing, [], row, None, 0)
+                ups, cols = self._merge_rows(sp, existing, cols, [r], fcols, lambda s, k: True)
+                return ups, [], cols
+            mutators[sheet] = linked
+        out = self._write(ctx, mutators, action="rate_table", dry_run=dry_run)
+        return {"ok": True, "table_id": tid, "rows": len(rows), "report": out["report"],
+                **({"dry_run": True} if dry_run else {})}
+
     def _build_row(self, sp, rows, cols, values: dict, base: dict | None, row_no: int,
                    position_key: str | None = None):
         if not isinstance(values, dict):
