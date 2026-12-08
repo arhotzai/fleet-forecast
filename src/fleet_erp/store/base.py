@@ -646,10 +646,11 @@ class Store(ABC):
             if sheet not in ("Lease_Events", "Rate_History"):
                 raise BadRequest("link.sheet must be Lease_Events or Rate_History.")
             by_sheet.setdefault(sheet, []).append(dict(ln.get("row") or {}))
-        if len(clean) == 1:          # one table: every link uses it
+        if len(clean) == 1:          # one table: links that name neither a table nor a rate use it
             for rs in by_sheet.values():
                 for r in rs:
-                    r.setdefault("Rate_Table_ID", clean[0][0])
+                    if "Rate_Table_ID" not in r and r.get("Rate") in (None, ""):
+                        r["Rate_Table_ID"] = clean[0][0]
 
         def merge(rs):
             def m(sp, existing, cols):

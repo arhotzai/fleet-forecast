@@ -640,3 +640,32 @@ def test_rate_table_years_and_lease_from_asset(api):
     body["lease"]["Currency"] = "EUR"
     assert c.post("/db/rate-table", json=body, headers=as_("A")).status_code == 200
     assert c.get("/db/table/Leases", headers=as_("A")).json()["rows"][0]["Currency"] == "USD"
+
+
+def test_rates_by_asset_and_applied_rate(api):
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    body = {"lease": {"Lease_ID": "3714", "Asset_Kind": "AIRCRAFT", "Asset_ID": "SX-DVS", "Leased_Owned": "Leased", "Currency": "USD"},
+            "tables": [{"table_id": "3714-PRSV-2025", "rows": [{"Ratio": a, "Rate": b} for a, b in PR_2025]}],
+            "links": [{"sheet": "Lease_Events", "row": {"Lease_ID": "3714", "Event_ID": "PRSV", "Payment_Type": "MR", "Method": "RATIO_CURVE",
+                       "Basis": "FH", "Rate_Table_ID": "3714-PRSV-2025", "Rate_Start_Date": "2025-01-01", "Escalation_Pct": 3.5,
+                       "Escalation_Date": "2026-01-01", "Escalation_Frequency": "Annual", "Adjustment_Method": "ANNUAL_TRUE_UP",
+                       "Adjustment_Date": "2026-01-01"}},
+                      {"sheet": "Rate_History", "row": {"Lease_ID": "3714", "Event_ID": "PRSV", "Effective_From": "2025-01-01", "Rate": 240,
+                       "Reason": "Contract", "Source": "Invoice", "Notes": "Applied rate"}}]}
+    assert c.post("/db/rate-table", json=body, headers=as_("A")).status_code == 200
+    v = c.get("/db/rates/3714", headers=as_("A")).json()
+    card = v["cards"][0]
+    assert card["adjustment"]["method"] == "ANNUAL_TRUE_UP"
+    r125 = next(r for r in card["rows"] if r["Ratio"] == 1.25)
+    assert r125["rates"]["2025"] == 242.53 and r125["rates"]["2026"] == 251.02
+    assert card["applied"][0]["rate"] == 240
+    # set 2026's applied rate, then change it (key with blank Unit_ID)
+    row = {"Lease_ID": "3714", "Event_ID": "PRSV", "Unit_ID": None, "Effective_From": "2026-01-01", "Rate": 250.5, "Notes": "Applied rate"}
+    assert c.post("/db/table/Rate_History/row", json={"row": row}, headers=as_("A")).status_code == 200
+    r = c.put("/db/table/Rate_History/row", json={"key": {"Lease_ID": "3714", "Event_ID": "PRSV", "Unit_ID": "", "Effective_From": "2026-01-01"},
+              "row": {**row, "Rate": 251}}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    ap = c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]["applied"]
+    assert [(a["effective_from"], a["rate"]) for a in ap] == [("2025-01-01", 240), ("2026-01-01", 251)]
+    assert c.get("/db/rates/3714", headers=as_("B")).status_code == 409          # B has no database

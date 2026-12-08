@@ -218,6 +218,16 @@ def db_table(sheet: str, limit: int | None = None, offset: int = 0):
     return _run(get_store().table_get, _ctx(), sheet, limit, max(0, offset))
 
 
+@router.get("/db/rates/{lease_id}")
+def db_rates(lease_id: str):
+    """Rates by asset: every rate of one lease, per event / unit, by year (escalated as the engine does)."""
+    from fleet_erp.financial.rates_view import rates_view
+    ctx = _ctx()
+    st = get_store()
+    rows = {s: _run(st.table_get, ctx, s)["rows"] for s in ("Leases", "Lease_Events", "Rate_Tables", "Rate_History")}
+    return rates_view(lease_id, rows["Leases"], rows["Lease_Events"], rows["Rate_Tables"], rows["Rate_History"])
+
+
 @router.post("/db/rate-table")
 def db_rate_table(body: dict = Body(...), reload: bool = True):
     """Save a whole rate table (+ the Lease_Events / Rate_History row that uses it) at once."""
