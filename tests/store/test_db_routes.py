@@ -552,10 +552,13 @@ def test_start_empty_then_add_first_aircraft(api):
     assert c.get("/db/status", headers=as_("A")).json()["has_database"] is True
     t = c.get("/db/table/Fleet", headers=as_("A")).json()
     assert t["rows"] == [] and "Tail" in t["columns"]
+    cfg = c.get("/db/table/Config", headers=as_("A")).json()["rows"]
+    assert [x["Setting"] for x in cfg] == ["As_Of_Date"] and cfg[0]["Value"]
     r = c.post("/db/table/Fleet/row", json={"row": {"Tail": "TS-NEW", "Aircraft_Family": "A320ceo"}},
                headers=as_("A"))
     assert r.status_code == 200, r.text
     assert [x["Tail"] for x in c.get("/db/table/Fleet", headers=as_("A")).json()["rows"]] == ["TS-NEW"]
+    assert c.get("/snapshot", headers=as_("A")).json()["date"]     # Fleet page needs a date
     # user B is untouched: still no database, cannot see A's aircraft
     assert c.get("/db/status", headers=as_("B")).json()["has_database"] is False
     assert c.get("/db/table/Fleet", headers=as_("B")).status_code in (404, 409)

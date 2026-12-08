@@ -347,6 +347,14 @@ def _snapshot_date(ds):
     return ""
 
 
+def _snapshot_out(ds) -> dict:
+    """/snapshot and upload answer. No As_Of_Date in Config (e.g. a database started in the
+    app) → today, which is what the engine uses too."""
+    d = _snapshot_date(ds)
+    return {"date": d or _as_of_ts(ds).strftime("%Y-%m-%d"), "airline": STATE["airline"], "loaded": True,
+            **({"date_is_default": True} if not d else {})}
+
+
 def _as_of_ts(ds):
     """The reference date for 'active fleet' = the snapshot / as-of date from Config."""
     d = pd.to_datetime(_snapshot_date(ds), errors="coerce")
@@ -745,7 +753,7 @@ def snapshot():
     ds = _ds()
     if ds is None:
         return {"date": "", "airline": "", "loaded": False}
-    return {"date": _snapshot_date(ds), "airline": STATE["airline"], "loaded": True}
+    return _snapshot_out(ds)
 
 
 @app.get("/fleet/summary")
@@ -998,7 +1006,7 @@ def _load_session_workbook(raw: bytes) -> dict:
     STATE["airline"] = _str(fleet.iloc[0]["Operator"]) if (fleet is not None and not fleet.empty and "Operator" in fleet.columns) else ""
     # SAFETY: nothing is persisted. Data lives only in memory for the active session and
     # is cleared on open/sign-out (see /data/clear). The uploaded file is never stored.
-    return {"date": _snapshot_date(ds), "airline": STATE["airline"], "loaded": True}
+    return _snapshot_out(ds)
 
 
 def _restore_session():

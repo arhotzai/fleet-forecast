@@ -451,7 +451,13 @@ class Store(ABC):
         """Create the user's database with no rows (Data editor 'Start my database')."""
         if self.has_database(ctx):
             return {"ok": True, "created": False}
-        out = self._write(ctx, {}, action="create", create_name=name or "My workspace")
+        today = _now()[:10]
+
+        def config(sp, rows, cols):            # the data snapshot date = the day it was started
+            r, fcols = self._build_row(sp, rows, [], {"Setting": "As_Of_Date", "Value": today}, None, 0)
+            ups, cols = self._merge_rows(sp, rows, cols, [r], fcols, lambda s, k: True)
+            return ups, [], cols
+        out = self._write(ctx, {"Config": config}, action="create", create_name=name or "My workspace")
         return {"ok": True, "created": True, "last_updated_at": out["at"]}
 
     # ---------- erase ----------
