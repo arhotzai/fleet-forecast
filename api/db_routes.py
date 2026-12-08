@@ -20,6 +20,7 @@ import uuid
 import pandas as pd
 from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from fleet_erp.store import Principal, StoreError, get_store, schema
 from fleet_erp.store.workbook import read_workbook
@@ -333,6 +334,86 @@ def db_rates_escalation(lease_id: str, body: dict = Body(...), reload: bool = Tr
     return _after_edit(ctx, _run(get_store().set_escalation, ctx, lease_id, body.get("event_id"), body.get("unit_id"),
                                  body.get("year"), None if pct in (None, "") else float(str(pct).replace(",", ".")),
                                  bool(body.get("onward"))), reload)
+
+
+# ───────────────────────── contracts read by Claude ─────────────────────────
+def _contract_rows(ctx) -> dict:
+    st = get_store()
+    return {s: _run(st.table_get, ctx, s)["rows"] for s in ("Fleet", "Leases", "Lease_Events", "Events", "Components")}
+
+
+@router.post("/contracts/read")
+async def contracts_read(file: UploadFile = File(...), amendment: bool = Form(False), lease_id: str = Form("")):
+    """Upload a lease (or an amendment) → Claude reads it → a PROPOSAL to review. Nothing is saved
+    in the tables until POST /contracts/apply; the document itself is kept (kind Contract)."""
+    from fleet_erp.store import extract
+    from fleet_erp.store.contract_extract import extract_contract
+    ctx = _ctx()
+    if not _run(get_store().has_database, ctx):
+        raise HTTPException(409, "no database")
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Empty file.")
+    if len(data) > _MAX_DOC_BYTES:
+        raise HTTPException(413, "File too large (max 25 MB).")
+    rows = _contract_rows(ctx)
+    s = lambda v: "" if v is None else str(v)
+    hints = {
+        "assets": [{k: r.get(k) for k in ("Tail", "MSN", "Aircraft_Family", "Asset_Kind", "LHENG_ESN", "RHENG_ESN", "APU_SN")}
+                   for r in rows["Fleet"]][:300],
+        "events": sorted({s(r.get("Event_ID")) for r in rows["Events"] if r.get("Event_ID")})[:200],
+        "this_lease_events": [{k: r.get(k) for k in ("Event_ID", "Unit_ID", "Payment_Type", "Method", "Basis", "Escalation_Pct")}
+                              for r in rows["Lease_Events"] if lease_id and s(r.get("Lease_ID")) == lease_id.strip()],
+    }
+    store = get_store()
+    doc = _run(store.doc_put, ctx, data, file.filename or "contract", file.content_type or "",
+               {"kind": "Contract", "lease_id": lease_id.strip(), "asset_id": "", "year": None, "month": None,
+                "notes": "Amendment" if amendment else "Lease agreement"})
+    try:
+        proposal = await run_in_threadpool(extract_contract, data, file.content_type or "", file.filename or "",
+                                           hints, amendment)
+    except (extract.ExtractionUnavailable, extract.ExtractionFailed) as e:
+        _run(store.doc_update, ctx, doc["doc_id"], {"extraction_status": "failed"})
+        raise HTTPException(getattr(e, "status", 502), str(e))
+    _run(store.doc_update, ctx, doc["doc_id"], {"extraction_status": "extracted"})
+    if amendment and proposal.get("document_type") != "amendment":
+        proposal["document_type"] = "amendment"
+    from fleet_erp.financial.contract_apply import lease_id_of
+    return {"doc_id": doc["doc_id"], "file_name": doc.get("file_name"),
+            "lease_id": lease_id.strip() or lease_id_of(proposal.get("asset") or {}), "proposal": proposal}
+
+
+@router.post("/contracts/apply")
+def contracts_apply(body: dict = Body(...), reload: bool = True):
+    """{proposal (as reviewed), lease_id?, doc_id?, dry_run?} → rows saved in one change."""
+    from fleet_erp.financial.contract_apply import build
+    ctx = _ctx()
+    if not _run(get_store().has_database, ctx):
+        raise HTTPException(409, "no database")
+    prop = body.get("proposal")
+    if not isinstance(prop, dict):
+        raise HTTPException(400, "proposal is required.")
+    rows = _contract_rows(ctx)
+    doc_id = str(body.get("doc_id") or "")
+    src = "Contract"
+    if doc_id:
+        try:
+            src = str(_run(get_store().doc_get, ctx, doc_id).get("file_name") or "Contract")[:80]
+        except HTTPException:
+            doc_id = ""
+    try:
+        plan = build(prop, fleet=rows["Fleet"], leases=rows["Leases"], lease_events=rows["Lease_Events"],
+                     lease_id=body.get("lease_id"), source=src)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    dry = bool(body.get("dry_run"))
+    out = _run(get_store().put_rate_table, ctx, tables=plan["tables"], links=plan["links"], lease=plan["lease"], dry_run=dry)
+    out.update({"lease_id": plan["lease_id"], "warnings": plan["warnings"], "plan": plan})
+    if not dry:
+        if doc_id:
+            _run(get_store().doc_update, ctx, doc_id, {"lease_id": plan["lease_id"], "status": "approved", "extraction_status": "reviewed"})
+        out = _after_edit(ctx, out, reload)
+    return out
 
 
 @router.post("/db/rate-table")

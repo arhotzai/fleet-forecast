@@ -1,6 +1,7 @@
 """API: /db/*, /documents* through FastAPI with two users on both backends.
 Isolation: user B can neither read, write, erase nor download user A's rows or files
 through ANY route."""
+import json
 import io
 
 import pandas as pd
@@ -748,3 +749,35 @@ def test_database_reopens_after_backend_restart(api):
     # a user without a database stays empty
     assert c.get("/snapshot", headers=as_("B")).json()["loaded"] is False
     assert c.get("/health").json()["status"] == "ok"
+
+
+def test_contract_read_then_apply(api, monkeypatch):
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "finance"))
+    from test_contract_apply import LEASE
+    from fleet_erp.store import contract_extract
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    seen = {}
+
+    def fake(data, ct, fn, hints, amendment):
+        seen.update(hints=hints, amendment=amendment, fn=fn)
+        return json.loads(json.dumps(LEASE))
+    monkeypatch.setattr(contract_extract, "extract_contract", fake)
+    r = c.post("/contracts/read", files={"file": ("lease.pdf", b"%PDF-1.4 x", "application/pdf")}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["lease_id"] == "3714" and out["proposal"]["events"][0]["Event_ID"] == "PRSV" and seen["amendment"] is False
+    dry = c.post("/contracts/apply", json={"proposal": out["proposal"], "doc_id": out["doc_id"], "dry_run": True}, headers=as_("A"))
+    assert dry.status_code == 200, dry.text
+    assert c.get("/db/table/Lease_Events", headers=as_("A")).json()["rows"] == []        # dry run saves nothing
+    r = c.post("/contracts/apply", json={"proposal": out["proposal"], "doc_id": out["doc_id"]}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    assert "session_error" not in r.json(), r.json().get("session_error")
+    card = {x["event_id"]: x for x in c.get("/db/rates/3714", headers=as_("A")).json()["cards"]}
+    assert card["PRSV"]["adjustment"]["method"] == "ANNUAL_TRUE_UP" and card["PRSV"]["applied"][0]["rate"] == 240
+    assert card["6Y"]["eol"] == {"delivery_condition": 30, "direction": "MIRROR"}
+    assert len(c.get("/fleet/aircraft", headers=as_("A")).json()) == 1
+    docs = c.get("/documents", headers=as_("A")).json()
+    d = next(x for x in (docs if isinstance(docs, list) else docs.get("documents", [])) if x["doc_id"] == out["doc_id"])
+    assert d["lease_id"] == "3714" and d["kind"] == "Contract"

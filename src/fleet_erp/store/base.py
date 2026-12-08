@@ -687,11 +687,13 @@ class Store(ABC):
         by_sheet: dict[str, list[dict]] = {}
         for ln in links:
             sheet = str((ln or {}).get("sheet") or "")
-            if sheet not in ("Lease_Events", "Rate_History"):
-                raise BadRequest("link.sheet must be Lease_Events or Rate_History.")
+            if sheet not in ("Lease_Events", "Rate_History", "Fleet", "Components", "Leases"):
+                raise BadRequest("link.sheet must be Lease_Events, Rate_History, Fleet, Components or Leases.")
             by_sheet.setdefault(sheet, []).append(dict(ln.get("row") or {}))
         if len(clean) == 1:          # one table: links that name neither a table nor a rate use it
-            for rs in by_sheet.values():
+            for sh, rs in by_sheet.items():
+                if sh not in ("Lease_Events", "Rate_History"):
+                    continue
                 for r in rs:
                     if "Rate_Table_ID" not in r and r.get("Rate") in (None, ""):
                         r["Rate_Table_ID"] = clean[0][0]
@@ -707,7 +709,7 @@ class Store(ABC):
             return m
         for sheet, rs in by_sheet.items():
             mutators[sheet] = merge(rs)
-        if lease and str(lease.get("Lease_ID") or "").strip():
+        if lease and str(lease.get("Lease_ID") or "").strip() and "Leases" not in mutators:
             def add_lease(sp, existing, cols):
                 r, fcols = self._build_row(sp, existing, [], lease, None, 0)
                 if r["key"] in existing:      # never overwrite an existing lease
