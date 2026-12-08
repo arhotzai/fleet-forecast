@@ -812,3 +812,21 @@ def test_running_rate_on_test_database(api):
     cards = c.get("/db/rates/L-CBP-01", headers=as_("A")).json()["cards"]
     run = [r for x in cards for r in x["running"]]
     assert run and all(r["rate"] is not None and r["month"] <= pd.Timestamp.today().strftime("%Y-%m") for r in run)
+
+
+def test_correct_a_rate_in_place(api):
+    c = api
+    test_rates_by_asset_and_applied_rate(api)
+    r = c.post("/db/rates/3714/event", json={"event_id": "PRSV", "changes": {"Escalation_Pct": 4, "Reimbursable": "Yes"},
+                                             "params": {"reimbursement": "lesser_of_cost", "event_cost": 2500000,
+                                                        "lessor_contribution": 300000, "lessor_contribution_escalated": False}},
+               headers=as_("A"))
+    assert r.status_code == 200, r.text
+    card = c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]
+    assert card["reimbursement"] == "lesser_of_cost" and card["event_cost"] == 2500000
+    assert card["lessor_contribution"] == 300000 and card["lessor_contribution_escalated"] is False
+    assert card["esc_raw"]["pct"] == 4 and card["base_rows"]
+    r = c.post("/db/rates/3714/event", json={"event_id": "PRSV", "params": {"lessor_contribution": None}}, headers=as_("A"))
+    assert c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]["lessor_contribution"] is None
+    assert c.post("/db/rates/3714/event", json={"event_id": "PRSV", "changes": {"Lease_ID": "x"}},
+                  headers=as_("A")).status_code == 400

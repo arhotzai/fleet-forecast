@@ -353,6 +353,45 @@ def db_rates(lease_id: str):
     return out
 
 
+_EVENT_EDITABLE = {"Payment_Type", "Method", "Basis", "Rate", "Rate_Start_Date", "Escalation_Pct", "Escalation_Date",
+                   "Escalation_Frequency", "Reimbursable", "Reimbursement_Cap", "Delivery_Condition", "EOL_Direction",
+                   "Adjustment_Method", "Adjustment_Date"}
+_PARAM_EDITABLE = {"reimbursement", "event_cost", "event_cost_escalation_pct", "event_cost_date", "lessor_contribution",
+                   "lessor_contribution_escalated", "ratio_lookup", "initial_ratio"}
+
+
+@router.post("/db/rates/{lease_id}/event")
+def db_rates_event(lease_id: str, body: dict = Body(...), reload: bool = True):
+    """Correct a rate's settings in place: {event_id, unit_id?, changes: {column: value},
+    params: {key: value | null}} on every Lease_Events row of that lease / event / unit."""
+    ctx = _ctx()
+    ch = body.get("changes") or {}
+    pa = body.get("params") or {}
+    bad = [k for k in ch if k not in _EVENT_EDITABLE] + [k for k in pa if k not in _PARAM_EDITABLE]
+    if bad:
+        raise HTTPException(400, f"Cannot change {', '.join(bad)} here.")
+    st = get_store()
+    evs = [r for r in _run(st.table_get, ctx, "Lease_Events")["rows"]
+           if str(r.get("Lease_ID") or "") == lease_id and str(r.get("Event_ID") or "") == str(body.get("event_id") or "")
+           and str(r.get("Unit_ID") or "") == str(body.get("unit_id") or "")]
+    if not evs:
+        raise HTTPException(404, "No such rate.")
+    links = []
+    for r in evs:
+        try:
+            p = json.loads(r["Params"]) if isinstance(r.get("Params"), str) and r["Params"].strip() else dict(r.get("Params") or {})
+        except ValueError:
+            p = {}
+        for k, v in pa.items():
+            if v in (None, ""):
+                p.pop(k, None)
+            else:
+                p[k] = v
+        links.append({"sheet": "Lease_Events", "row": {**r, **ch, "Params": json.dumps(p) if p else None}})
+    out = _run(st.put_rate_table, ctx, tables=[], links=links)
+    return _after_edit(ctx, out, reload)
+
+
 @router.post("/db/rates/{lease_id}/setting")
 def db_rates_setting(lease_id: str, body: dict = Body(...), reload: bool = True):
     """{event_id, unit_id?, mode: "monthly" | "annual_reconciliation", adjustment_date?} → how the
