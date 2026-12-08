@@ -150,6 +150,10 @@ _ENUMS_SHEET: dict[str, dict[str, list[str]]] = {
     "Rate_History": {"Reason": ["Contract", "Escalation", "True-up", "Amendment"],
                      "Source": ["Invoice", "Letter", "Calculated"]},
     "MR_Ledger": {"Type": ["Accrual", "Payment", "Claim", "Reimbursement", "Adjustment"]},
+    # Fleet holds aircraft AND leased spare engine / APU rows (values as in the TEST database)
+    "Fleet": {"Asset_Kind": ["Aircraft", "Spare Engine", "APU"],
+              "Status": ["ACTIVE", "SPARE"],
+              "Rent_Type": ["FIXED", "FIXED & PBH/PBC", "LEASED", "OWNED"]},
 }
 # _Lists sheet column → data column it lists values for
 _LISTS_MAP = {"UnitKind": "Unit_Kind", "Driver": "Driver", "LinkType": "Link_Type",

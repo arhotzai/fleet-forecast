@@ -296,7 +296,8 @@ def _aircraft_rows(ds):
     fl = ds.get("Fleet")
     if fl is None or fl.empty or "Asset_Kind" not in fl.columns:
         return fl
-    return fl[fl["Asset_Kind"].astype(str).isin(["Aircraft", "", "nan", "None"]) | fl["Asset_Kind"].isna()]
+    return fl[fl["Asset_Kind"].astype(str).str.strip().str.lower().isin(["aircraft", "", "nan", "none"])
+              | fl["Asset_Kind"].isna()]
 
 
 def _tail_family(ds) -> dict:
@@ -387,7 +388,9 @@ def _rent(ds) -> dict:
     rows = fl.to_dict("records")
 
     def kind_of(r):
-        return _str(r.get("Asset_Kind")) or "Aircraft"
+        k = _str(r.get("Asset_Kind")).upper()          # AIRCRAFT/ENGINE typed in the app = same groups
+        return {"": "Aircraft", "AIRCRAFT": "Aircraft", "ENGINE": "Spare Engine",
+                "SPARE ENGINE": "Spare Engine", "APU": "APU"}.get(k, _str(r.get("Asset_Kind")))
 
     def usd(r):
         return _num(r.get("Monthly_Rent_USD")) or 0
@@ -1828,6 +1831,7 @@ def _fin_assets(ds) -> dict:
     if fleet is not None and not fleet.empty and "Tail" in fleet.columns:
         for r in fleet.to_dict("records"):
             ak = _str(r.get("Asset_Kind")).upper()
+            ak = "ENGINE" if "ENGINE" in ak else ak      # "Spare Engine" rows
             if ak in ("ENGINE", "APU"):           # leased spare rows (rent tracking)
                 add(ak, r.get("Tail"))
                 continue

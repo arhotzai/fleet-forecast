@@ -486,8 +486,8 @@ def run(ds: Dataset) -> Projection:
     # the Fleet sheet may also hold leased spare-engine / APU rows (rent tracking);
     # only actual aircraft rows are projected as airframes.
     if fleet is not None and not fleet.empty and "Asset_Kind" in fleet.columns:
-        fleet = fleet[fleet["Asset_Kind"].astype(str).isin(["Aircraft", "", "nan", "None"])
-                      | fleet["Asset_Kind"].isna()]
+        fleet = fleet[fleet["Asset_Kind"].astype(str).str.strip().str.lower()
+                      .isin(["aircraft", "", "nan", "none"]) | fleet["Asset_Kind"].isna()]
     units = ds.get("Components")
 
     # per-component redelivery date (Extension_Date if the lease is extended, else
@@ -503,7 +503,7 @@ def run(ds: Dataset) -> Projection:
             if pd.isna(_rd):
                 continue
             _key = str(_r.get("Tail") or "").strip()
-            if str(_r.get("Asset_Kind") or "Aircraft") == "Aircraft":
+            if str(_r.get("Asset_Kind") or "Aircraft").strip().lower() in ("aircraft", "nan", "none"):
                 if _key:
                     redeliv_by_unit[_key] = _rd
                 for _col in ("LHENG_ESN", "RHENG_ESN", "APU_SN"):
