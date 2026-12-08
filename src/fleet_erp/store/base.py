@@ -446,6 +446,14 @@ class Store(ABC):
         self.discard_preview(ctx)
         return {"ok": True, "last_updated_at": out["at"], "saved": summary, "report": out["report"]}
 
+    # ---------- start from the app ----------
+    def create_empty(self, ctx, name: str = "My workspace") -> dict:
+        """Create the user's database with no rows (Data editor 'Start my database')."""
+        if self.has_database(ctx):
+            return {"ok": True, "created": False}
+        out = self._write(ctx, {}, action="create", create_name=name or "My workspace")
+        return {"ok": True, "created": True, "last_updated_at": out["at"]}
+
     # ---------- erase ----------
     def erase(self, ctx, confirm) -> dict:
         if confirm != "ERASE":

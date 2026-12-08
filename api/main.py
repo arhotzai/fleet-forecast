@@ -2129,4 +2129,4 @@ _restore_session()
 from api import db_routes  # noqa: E402
 db_routes.include(app, load_session=_load_session_workbook, current_user=_current_user,
                   current_token=_current_token, sessions=SESSIONS, blank_session=_blank_session,
-                  finance=_fin)
+                  finance=_fin, session_bytes=lambda ds: _sheets_to_bytes(_sheets(ds)))

@@ -31,11 +31,12 @@ _H: dict = {}        # hooks bound by include()
 
 
 def include(app, *, load_session, current_user, current_token, sessions, blank_session,
-            finance=None) -> None:
+            finance=None, session_bytes=None) -> None:
     """Bind main.py's session hooks and mount the routes. ``/reconciliation`` is only
     added if the app doesn't already define it (track A's version wins)."""
     _H.update(load_session=load_session, current_user=current_user, current_token=current_token,
-              sessions=sessions, blank_session=blank_session, finance=finance)
+              sessions=sessions, blank_session=blank_session, finance=finance,
+              session_bytes=session_bytes)
     # main.py's GET /notifications (track A, computed on the fly) becomes the "computed"
     # source of ours, which adds the stored ones + read / dismiss state in database mode.
     for r in list(app.router.routes):
@@ -111,6 +112,30 @@ def db_open():
     if not _run(get_store().has_database, ctx):
         return {"has_database": False, "loaded": False}
     return {"has_database": True, **_load_into_session(ctx)}
+
+
+@router.post("/db/start")
+def db_start(body: dict | None = Body(default=None)):
+    """Create the user's database from inside the app: the workbook loaded in this session
+    (same path as Upload → Save to my database), or an empty database if nothing is loaded."""
+    ctx = _ctx()
+    store = get_store()
+    if _run(store.has_database, ctx):
+        return {"ok": True, "created": False, "has_database": True}
+    name = str((body or {}).get("name") or "My workspace")
+    ds = _session_ds(ctx)
+    if ds is not None and _H.get("session_bytes"):
+        wb, ignored = read_workbook(_H["session_bytes"](ds))
+        _run(store.preview, ctx, wb, ignored)
+        out = _run(store.save, ctx, [], name)
+        out["session"] = _load_into_session(ctx)
+        out["from_session"] = True
+    else:
+        out = _run(store.create_empty, ctx, name)
+        _bucket(ctx)["db_loaded"] = True
+        out["from_session"] = False
+    out["has_database"] = True
+    return out
 
 
 @router.post("/db/preview")

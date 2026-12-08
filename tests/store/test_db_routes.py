@@ -537,3 +537,35 @@ def test_app_edit_then_excel_upload_conflicts(api):
             headers=as_("A"))
     log = api.get("/db/audit", headers=as_("A")).json()
     assert '"old": {"Operator": "Op"}' in log[-1]["detail"]
+
+
+# ───────── /db/start: create the database from inside the app ─────────
+def test_start_empty_then_add_first_aircraft(api):
+    c = api
+    assert c.get("/db/status", headers=as_("A")).json()["has_database"] is False
+    r = c.post("/db/start", headers=as_("A"))
+    assert r.status_code == 200, r.text
+    assert r.json()["has_database"] is True and r.json()["from_session"] is False
+    assert c.get("/db/status", headers=as_("A")).json()["has_database"] is True
+    t = c.get("/db/table/Fleet", headers=as_("A")).json()
+    assert t["rows"] == [] and "Tail" in t["columns"]
+    r = c.post("/db/table/Fleet/row", json={"row": {"Tail": "TS-NEW", "Aircraft_Family": "A320ceo"}},
+               headers=as_("A"))
+    assert r.status_code == 200, r.text
+    assert [x["Tail"] for x in c.get("/db/table/Fleet", headers=as_("A")).json()["rows"]] == ["TS-NEW"]
+    # user B is untouched: still no database, cannot see A's aircraft
+    assert c.get("/db/status", headers=as_("B")).json()["has_database"] is False
+    assert c.get("/db/table/Fleet", headers=as_("B")).status_code in (404, 409)
+    # a second start is a no-op
+    assert c.post("/db/start", headers=as_("A")).json()["created"] is False
+
+
+def test_start_saves_the_session_workbook(api):
+    c = api
+    r = c.post("/data/upload", files={"file": ("db.xlsx", sample_bytes(), XLSX)}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    r = c.post("/db/start", headers=as_("A"))
+    assert r.status_code == 200, r.text
+    assert r.json()["from_session"] is True
+    rows = c.get("/db/table/Fleet", headers=as_("A")).json()["rows"]
+    assert len(rows) > 0
