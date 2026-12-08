@@ -42,6 +42,8 @@ MASK_COLUMNS = {"Fleet": {"Operator": "DEMO AIR"}}       # every value in these 
 # owned asset has no rent type; old values are mapped once.
 RENT_TYPES = ["FIXED", "POWER BY FH", "POWER BY DAY", "POWER BY FC"]
 RENT_TYPE_MAP = {"OWNED": None, "LEASED": "FIXED", "FIXED & PBH/PBC": "POWER BY FH"}
+# Lease_Category: entity names / codes are not categories (OA is an entity; DEMO AIR was masking)
+LEASE_CATEGORY_MAP = {"OA": None, "DEMO AIR": None, "Intragroup Leases (OBM,OBN,OBO)": "Intragroup Leases"}
 TAIL_IN_BRACKETS = re.compile(r"\s*\([A-Z0-9]{1,2}-[A-Z0-9]{2,5}\)")   # "(XX-ABC)" notes
 KEEP_ROWS = {"Instructions", "_Lists", "Settings"}      # template keeps these as they are
 
@@ -223,6 +225,17 @@ def build():
                 row[rt].value = None
             elif v in RENT_TYPE_MAP:
                 row[rt].value = RENT_TYPE_MAP[v]
+            owned = lo is not None and str(row[lo].value or "").strip().lower() == "owned"
+            if "Lease_Category" in fh:
+                c = row[fh.index("Lease_Category")]
+                if owned:
+                    c.value = None
+                elif str(c.value or "").strip() in LEASE_CATEGORY_MAP:
+                    c.value = LEASE_CATEGORY_MAP[str(c.value).strip()]
+            # Status (ACTIVE / SPARE) only applies to spare engines and APUs, not aircraft
+            if "Status" in fh and "Asset_Kind" in fh and \
+                    str(row[fh.index("Asset_Kind")].value or "Aircraft").strip().lower() == "aircraft":
+                row[fh.index("Status")].value = None
         # _Lists.RentType + an Excel dropdown on Fleet.Rent_Type
         from openpyxl.utils import get_column_letter
         from openpyxl.worksheet.datavalidation import DataValidation
