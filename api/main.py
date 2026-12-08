@@ -1057,6 +1057,11 @@ def _restore_session():
 
 @app.put("/data/sheets")
 async def put_sheets(sheets: list[dict]):
+    """Excel Database: edits the Excel file viewed in this session. Never the saved database —
+    that changes only through Lease Manager (/db/*), which keeps the audit trail."""
+    if STATE.get("source") == "database" or (STATE.get("db_loaded") and STATE.get("source") != "excel"):
+        raise HTTPException(409, "Your saved database is shown — switch to the Excel file on Overview to edit it here, "
+                                 "or change the saved database in Lease Manager.")
     try:
         raw = _sheets_to_bytes(sheets)
         ds = load(raw)

@@ -781,3 +781,10 @@ def test_contract_read_then_apply(api, monkeypatch):
     docs = c.get("/documents", headers=as_("A")).json()
     d = next(x for x in (docs if isinstance(docs, list) else docs.get("documents", [])) if x["doc_id"] == out["doc_id"])
     assert d["lease_id"] == "3714" and d["kind"] == "Contract"
+
+
+def test_excel_database_edits_never_touch_saved_database(api):
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    r = c.put("/data/sheets", json=[{"name": "Fleet", "columns": ["Tail"], "rows": [["X"]]}], headers=as_("A"))
+    assert r.status_code == 409 and "Lease Manager" in r.json()["detail"]
