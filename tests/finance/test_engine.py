@@ -1,0 +1,301 @@
+"""Finance engine — idle behaviour, analyst worked examples, small end-to-end with the
+real technical projection. All data fictional."""
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+
+from fleet_erp.financial import engine as fe
+from fleet_erp.financial.loader import load as load_model
+from fleet_erp.ingestion.loader import Dataset
+from fleet_erp.technical import engine as tech
+
+
+def _ds(**sheets):
+    return Dataset(sheets={k: pd.DataFrame(v) for k, v in sheets.items()})
+
+
+def _cfg(as_of):
+    return [{"Setting": "As_Of_Date", "Value": as_of}]
+
+
+def _lines(df, typ, **flt):
+    d = df[df["type"] == typ]
+    for k, v in flt.items():
+        d = d[d[k] == v]
+    return d
+
+
+def _hist(unit, start, end, fh, fc):
+    return [{"Tail": unit, "Year": m.year, "Month": m.month, "FHs": fh, "FCs": fc}
+            for m in pd.date_range(start, end, freq="MS")]
+
+
+def _stub_proj(events=None, series=None, dates=None):
+    ev = pd.DataFrame(events or [], columns=["Date", "Unit_ID", "Event_ID", "Trigger"])
+    return SimpleNamespace(events=ev, unit_series=series or [], dates=dates or [])
+
+
+LEASE = dict(Lease_ID="L1", Asset_Kind="ENGINE", Asset_ID="E-1", Lessor="ACME", Leased_Owned="Leased",
+             Currency="USD")
+
+
+# ─────────────────────────── idle ───────────────────────────
+
+def test_idle_without_finance_sheets():
+    ds = _ds(Config=_cfg("2026-10-14"))
+    res = fe.run_full(ds, None)
+    assert not res.active and res.lines.empty and list(res.lines.columns) == fe.LINE_COLUMNS
+    assert fe.run(_ds(), None).empty
+
+
+def test_idle_with_old_placeholder_sheets_and_empty_leases():
+    ds = _ds(Config=_cfg("2026-10-14"),
+             Financial_Scenarios=[{"Financial_Scenario_ID": "X"}], MR_Rates=[{"Rate": 1}],
+             Financial_Rules=[], SV_Cost_Matrix=[], EOL_Terms=[], Financial_Params=[],
+             Leases=pd.DataFrame(columns=["Lease_ID", "Asset_ID"]))
+    res = fe.run_full(ds, None)
+    assert not res.active and res.lines.empty
+
+
+def test_bad_rows_are_issues_not_errors():
+    ds = _ds(Leases=[{"Lease_ID": "L1", "Asset_ID": "E-1", "Delivery_Date": "garbage",
+                      "Redelivery_Date": "2027-01-01"}],
+             Lease_Events=[{"Lease_ID": "NOPE", "Event_ID": "PRSV", "Method": "FLAT", "Rate": 1}])
+    fm = load_model(ds)
+    assert not fm.active
+    assert len(fm.issues) == 2
+
+
+# ─────────────────────── MR (mr_accrual_and_claims.md) ───────────────────────
+
+def test_mr_example1_fourteen_months_one_claim():
+    ds = _ds(Config=_cfg("2026-12-31"),
+             Historic_Utilization=_hist("E-1", "2025-01-01", "2026-12-01", 300, 150),
+             Leases=[{**LEASE, "Delivery_Date": "2025-03-16", "Redelivery_Date": "2026-04-20"}],
+             Lease_Events=[{"Lease_ID": "L1", "Event_ID": "PRSV", "Payment_Type": "MR", "Method": "FLAT",
+                            "Basis": "FH", "Rate": 200, "Rate_Start_Date": "2025-01-01",
+                            "Escalation_Pct": 3, "Escalation_Date": "2026-01-01",
+                            "Reimbursable": "Yes", "Reimbursement_Cap": 800000}])
+    proj = _stub_proj(events=[{"Date": pd.Timestamp("2026-02-28"), "Unit_ID": "E-1",
+                               "Event_ID": "PRSV", "Trigger": "LIMIT"}])
+    df = fe.run(ds, proj)
+    acc = _lines(df, "MR_ACCRUAL")
+    assert len(acc) == 14
+    assert acc.iloc[0]["amount"] == 30967.74
+    assert acc.iloc[0]["units"] == pytest.approx(154.8387, abs=1e-4)
+    assert (acc["source"] == "HISTORICAL").all()
+    claim = _lines(df, "MR_CLAIM")
+    assert len(claim) == 1 and claim.iloc[0]["amount"] == -694567.74
+    assert claim.iloc[0]["month"] == pd.Timestamp("2026-02-01")
+    bal = _lines(df, "MR_BALANCE")
+    assert bal.iloc[-1]["amount"] == 103000.00 and "retained" in bal.iloc[-1]["note"]
+    assert acc["amount"].sum() == pytest.approx(797567.74)
+    # in-month order: accrual → claim → balance
+    feb = df[df["month"] == pd.Timestamp("2026-02-01")]["type"].tolist()
+    assert feb == ["MR_ACCRUAL", "MR_CLAIM", "MR_BALANCE"]
+
+
+def _apu_ds(visit):
+    ds = _ds(Config=_cfg("2026-12-31"),
+             Leases=[{**LEASE, "Asset_Kind": "APU", "Asset_ID": "A-1",
+                      "Delivery_Date": "2025-01-01", "Redelivery_Date": "2025-12-31"}],
+             Lease_Events=[{"Lease_ID": "L1", "Event_ID": "APU", "Payment_Type": "MR", "Method": "FLAT",
+                            "Basis": "MONTH", "Rate": 15000, "Reimbursement_Cap": 100000}])
+    return ds, _stub_proj(events=[{"Date": pd.Timestamp(visit), "Unit_ID": "A-1",
+                                   "Event_ID": "APU", "Trigger": "LIMIT"}])
+
+
+def test_mr_example2_cap_binding_month_basis():
+    df = fe.run(*_apu_ds("2025-08-31"))
+    claim = _lines(df, "MR_CLAIM")
+    assert claim["amount"].tolist() == [-100000.00]   # Reimbursable blank → Yes
+    assert _lines(df, "MR_BALANCE").iloc[-1]["amount"] == 60000.00
+
+
+def test_mr_example3_visit_outside_lease():
+    df = fe.run(*_apu_ds("2026-02-28"))
+    assert _lines(df, "MR_CLAIM").empty
+    assert _lines(df, "MR_BALANCE").iloc[-1]["amount"] == 180000.00
+
+
+def test_rent_escalation_and_owned():
+    ds = _ds(Config=_cfg("2026-01-31"),
+             Leases=[{**LEASE, "Delivery_Date": "2025-01-01", "Redelivery_Date": "2026-03-31",
+                      "Monthly_Rent": 10000, "Rent_Escalation_Pct": 5, "Rent_Escalation_Date": "2026-01-01"},
+                     {**LEASE, "Lease_ID": "L2", "Leased_Owned": "Owned", "Monthly_Rent": 999,
+                      "Delivery_Date": "2025-01-01", "Redelivery_Date": "2026-03-31"}])
+    df = fe.run(ds, None)
+    rent = _lines(df, "RENT")
+    assert set(rent["lease_id"]) == {"L1"} and len(rent) == 15
+    assert rent.iloc[0]["amount"] == 10000.00 and rent.iloc[-1]["amount"] == 10500.00
+    assert rent.iloc[-1]["source"] == "PROJECTED" and rent.iloc[0]["source"] == "HISTORICAL"
+
+
+# ─────────────────────── EOL (eol_compensation.md) ───────────────────────
+
+def _eol(used, direction, method="FLAT", hist=(170, 100)):
+    dates = list(pd.date_range("2026-06-30", "2028-12-31", freq="ME"))
+    i = dates.index(pd.Timestamp("2027-06-30"))
+    series = [{"unit_id": "E-1", "tail": "SPARE", "event_id": "PRSV", "driver": "FC",
+               "series": [0.0] * i + [float(used)] * (len(dates) - i)}]
+    ev = {"Lease_ID": "L1", "Event_ID": "PRSV", "Payment_Type": "EOL", "Method": method, "Basis": "FC",
+          "Rate_Start_Date": "2022-01-01", "Escalation_Pct": 3, "Escalation_Date": "2023-01-01",
+          "Delivery_Condition": 2000, "EOL_Direction": direction}
+    sheets = dict(Config=_cfg("2027-06-30"),
+                  Historic_Utilization=_hist("E-1", "2026-07-01", "2027-06-01", *hist),
+                  Leases=[{**LEASE, "Delivery_Date": "2026-07-01", "Redelivery_Date": "2027-06-30"}])
+    if method == "FLAT":
+        ev["Rate"] = 90
+    else:
+        ev["Rate_Table_ID"] = "T"
+        sheets["Rate_Tables"] = [{"Rate_Table_ID": "T", "Ratio": 1.0, "Rate": 100},
+                                 {"Rate_Table_ID": "T", "Ratio": 2.0, "Rate": 80}]
+    sheets["Lease_Events"] = [ev]
+    df = fe.run(_ds(**sheets), _stub_proj(series=series, dates=dates))
+    return _lines(df, "EOL_COMP")
+
+
+def test_eol_examples():
+    e1 = _eol(5500, "MIRROR")
+    assert e1["amount"].tolist() == [365171.33] and e1.iloc[0]["month"] == pd.Timestamp("2027-06-01")
+    assert _eol(5500, "ONE_WAY")["amount"].tolist() == [365171.33]
+    assert _eol(1200, "MIRROR")["amount"].tolist() == [-83467.73]
+    assert _eol(1200, "ONE_WAY")["amount"].tolist() == [0.00]
+    assert _eol(5500, "MIRROR", "RATIO_CURVE")["amount"].tolist() == [348941.50]
+    assert _eol(5500, "MIRROR", "RATIO_CURVE", hist=(260, 100))["amount"].tolist() == [324596.74]
+
+
+# ─────────────────────── ANNUAL_TRUE_UP (adjustment_ANNUAL_TRUE_UP.md) ───────────────────────
+
+TRUEUP_TABLE = [{"Rate_Table_ID": "C", "Ratio": r, "Rate": v} for r, v in ((1.0, 320), (1.5, 280), (2.0, 250))]
+
+
+def _trueup(h2024, h2025, esc=None):
+    ev = {"Lease_ID": "L1", "Event_ID": "PRSV", "Payment_Type": "MR", "Method": "RATIO_CURVE",
+          "Basis": "FH", "Rate_Table_ID": "C", "Rate_Start_Date": "2024-01-01",
+          "Adjustment_Method": "ANNUAL_TRUE_UP", "Adjustment_Date": "2026-01-01", "Reimbursable": "No"}
+    if esc:
+        ev.update(Escalation_Pct=2, Escalation_Date="2025-07-01")
+    ds = _ds(Config=_cfg("2026-06-30"),
+             Historic_Utilization=_hist("E-1", "2024-01-01", "2024-12-01", *h2024)
+             + _hist("E-1", "2025-01-01", "2026-06-01", *h2025),
+             Rate_Tables=TRUEUP_TABLE,
+             Leases=[{**LEASE, "Delivery_Date": "2025-01-01", "Redelivery_Date": "2026-06-30"}],
+             Lease_Events=[ev])
+    return fe.run(ds, None)
+
+
+def test_trueup_example1_credit():
+    df = _trueup((320, 200), (300, 2000 / 12))
+    acc = _lines(df, "MR_ACCRUAL")
+    assert (acc[acc["month"].dt.year == 2025]["amount"] == 82200.00).all()
+    adj = df[df["type"].isin(["ADJ_DEBIT", "ADJ_CREDIT"])]
+    assert len(adj) == 1
+    assert adj.iloc[0]["type"] == "ADJ_CREDIT" and adj.iloc[0]["amount"] == -43200.00
+    assert adj.iloc[0]["month"] == pd.Timestamp("2026-01-01")
+    # 2026 provisional = 2025 actual (262.00); stub year at the same ratio → no adjustment
+    assert acc[acc["month"] == pd.Timestamp("2026-02-01")]["rate"].iloc[0] == pytest.approx(262.0)
+
+
+def test_trueup_example2_debit_with_escalation():
+    df = _trueup((220, 100), (250, 2500 / 12), esc=True)
+    adj = df[df["type"].isin(["ADJ_DEBIT", "ADJ_CREDIT"])]
+    first = adj[adj["month"] == pd.Timestamp("2026-01-01")]
+    assert first.iloc[0]["type"] == "ADJ_DEBIT" and first.iloc[0]["amount"] == 163620.00
+
+
+# ─────────────── historical vs projected (historical_vs_projected.md, ex. 1) ───────────────
+
+def test_engine_inherits_tail_history_and_projected_derate():
+    derate = [12, 12, 13, 13, 13, 14, 14, 14, 14, 14, 14, 15]
+    months = pd.date_range("2025-11-01", "2026-10-01", freq="MS")
+    ds = _ds(Config=_cfg("2026-10-31"),
+             Fleet=[{"Tail": "T-01", "LHENG_ESN": "E-901"}],
+             Utilization=[{"Unit_ID": "E-901", "Annual_FH": 3600, "Annual_FC": 1800}],
+             Historic_Utilization=[{"Tail": "T-01", "Year": 2026, "Month": 9, "FHs": 310, "FCs": 160}],
+             Derate=[{"Unit_ID": "E-901", "Year": m.year, "Month": m.month, "Derate_Pct": d}
+                     for m, d in zip(months, derate)],
+             Rate_Tables=[{"Rate_Table_ID": "P", "Ratio": r, "Derate": d, "Rate": v}
+                          for r, d, v in ((1.5, 10, 130), (1.5, 15, 120), (2.0, 10, 110), (2.0, 15, 102))],
+             Leases=[{**LEASE, "Asset_ID": "E-901", "Delivery_Date": "2026-09-01",
+                      "Redelivery_Date": "2027-12-31"}],
+             Lease_Events=[{"Lease_ID": "L1", "Event_ID": "PRSV", "Payment_Type": "MR",
+                            "Method": "RATIO_DERATE_POINTS", "Basis": "FH", "Rate_Table_ID": "P"}])
+    proj = _stub_proj(dates=list(pd.date_range("2026-10-31", periods=24, freq="ME")))
+    df = fe.run(ds, proj)
+    acc = _lines(df, "MR_ACCRUAL").set_index("month")
+    sep, nov = acc.loc[pd.Timestamp("2026-09-01")], acc.loc[pd.Timestamp("2026-11-01")]
+    assert sep["amount"] == 32829.00 and sep["source"] == "HISTORICAL"
+    assert nov["amount"] == 31320.00 and nov["source"] == "PROJECTED" and nov["derate"] == 13.5
+
+
+# ─────────────── end-to-end with the real technical projection ───────────────
+
+def _e2e_ds():
+    return _ds(
+        Config=_cfg("2026-01-15"),
+        Fleet=[{"Tail": "T-01", "Aircraft_Family": "TESTAC", "Leased_Owned": "Leased",
+                "Delivery_Date": "2020-01-01", "Redelivery_Date": "2027-06-30",
+                "LHENG_ESN": "E-1", "RHENG_ESN": "E-2"}],
+        Components=[{"Component_ID": "E-1", "Unit_Kind": "ENGINE", "Unit_Type": "TESTENG",
+                     "Installed_On_Tail": "T-01", "Position": "LHENG"},
+                    {"Component_ID": "E-2", "Unit_Kind": "ENGINE", "Unit_Type": "TESTENG",
+                     "Installed_On_Tail": "T-01", "Position": "RHENG"}],
+        Events=[{"Unit_Kind": "ENGINE", "Unit_Type": "TESTENG", "Event_ID": "PRSV",
+                 "Event_Name": "Performance restoration", "Driver": "FC", "Hard_Limit": 3000}],
+        Utilization=[{"Unit_ID": u, "Annual_FH": 3600, "Annual_FC": 1800} for u in ("T-01", "E-1", "E-2")],
+        Unit_Status=[{"Unit_ID": "E-1", "Event_ID": "PRSV", "Driver": "FC", "SLSV_FC": 2500},
+                     {"Unit_ID": "E-2", "Event_ID": "PRSV", "Driver": "FC", "SLSV_FC": 1000}],
+        Leases=[{"Lease_ID": "AC1", "Asset_Kind": "AIRCRAFT", "Asset_ID": "T-01", "Leased_Owned": "Leased",
+                 "Delivery_Date": "2026-02-01", "Redelivery_Date": "2026-12-31", "Monthly_Rent": 100000}],
+        Lease_Events=[
+            {"Lease_ID": "AC1", "Event_ID": "PRSV", "Unit_ID": "E-1", "Payment_Type": "MR",
+             "Method": "FLAT", "Basis": "FH", "Rate": 200, "Rate_Start_Date": "2026-01-01",
+             "Reimbursable": "Yes"},
+            {"Lease_ID": "AC1", "Event_ID": "PRSV", "Unit_ID": "E-2", "Payment_Type": "EOL",
+             "Method": "FLAT", "Basis": "FC", "Rate": 90, "Rate_Start_Date": "2026-01-01",
+             "Delivery_Condition": 500, "EOL_Direction": "MIRROR"}],
+    )
+
+
+def test_end_to_end_accrual_claim_eol():
+    ds = _e2e_ds()
+    proj = tech.run(ds)
+    sv = proj.events[(proj.events["Unit_ID"] == "E-1") & (proj.events["Event_ID"] == "PRSV")]
+    assert pd.Timestamp(sv.iloc[0]["Date"]) == pd.Timestamp("2026-05-31")
+
+    res = fe.run_full(ds, proj)
+    assert res.active
+    df = res.lines
+    acc = _lines(df, "MR_ACCRUAL", unit_id="E-1")
+    assert len(acc) == 11 and (acc["amount"] == 60000.00).all() and (acc["source"] == "PROJECTED").all()
+    claim = _lines(df, "MR_CLAIM")
+    assert claim["amount"].tolist() == [-240000.00]
+    assert claim.iloc[0]["month"] == pd.Timestamp("2026-05-01")
+    assert _lines(df, "MR_BALANCE", unit_id="E-1").iloc[-1]["amount"] == 420000.00
+    eol = _lines(df, "EOL_COMP")
+    # E-2: 1000 FC at snapshot + 150 FC × 11 months (Feb–Dec) = 2650 used; − 500 → 2150 × 90
+    assert eol["amount"].tolist() == [193500.00] and eol.iloc[0]["unit_id"] == "E-2"
+    assert len(_lines(df, "RENT")) == 11 and _lines(df, "RENT")["amount"].sum() == 1100000.00
+
+
+def test_aircraft_lease_without_unit_id_covers_both_engines():
+    ds = _e2e_ds()
+    ds.sheets["Lease_Events"] = pd.DataFrame([{"Lease_ID": "AC1", "Event_ID": "PRSV", "Payment_Type": "MR",
+                                               "Method": "FLAT", "Basis": "FC", "Rate": 10}])
+    df = fe.run(ds, tech.run(ds))
+    assert set(_lines(df, "MR_ACCRUAL")["unit_id"]) == {"E-1", "E-2"}
+
+
+def test_reminders():
+    fm = load_model(_ds(
+        Leases=[{**LEASE, "Delivery_Date": "2025-01-01", "Redelivery_Date": "2027-02-15",
+                 "Monthly_Rent": 1, "Rent_Escalation_Pct": 3, "Rent_Escalation_Date": "2026-01-01"}],
+        Lease_Events=[{"Lease_ID": "L1", "Event_ID": "PRSV", "Method": "FLAT", "Rate": 1,
+                       "Escalation_Pct": 2, "Escalation_Date": "2025-03-01",
+                       "Adjustment_Method": "ANNUAL_TRUE_UP", "Adjustment_Date": "2025-12-15"}]))
+    r = fe.reminders(fm, "2026-12-01", 90)
+    kinds = [(x["date"], x["kind"]) for x in r]
+    assert kinds == [("2026-12-15", "ADJUSTMENT"), ("2027-01-01", "RENT_ESCALATION"),
+                     ("2027-02-15", "REDELIVERY")]

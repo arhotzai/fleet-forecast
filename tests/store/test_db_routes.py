@@ -1,0 +1,539 @@
+"""API: /db/*, /documents* through FastAPI with two users on both backends.
+Isolation: user B can neither read, write, erase nor download user A's rows or files
+through ANY route."""
+import io
+
+import pandas as pd
+import pytest
+from fastapi import Request
+from fastapi.testclient import TestClient
+
+from helpers import USERS, XLSX, make_store, needs_test_db, read_test_db, sample_bytes, to_xlsx
+from api import main
+from fleet_erp import store as store_mod
+from fleet_erp.store.workbook import read_workbook
+
+
+@pytest.fixture(params=["sqlite", "supabase"])
+def api(request, monkeypatch):
+    # The bundled SAMPLE workbook trips track A's C05 (blank SLSV, no Event_History); C-check
+    # blocking is covered in test_store_core, so the API tests run without C-checks.
+    from fleet_erp.store import checks
+    monkeypatch.setattr(checks, "consistency_checks", lambda wb: [])
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)     # never call the real API in tests
+    st, fake = make_store(request.param)
+    store_mod.set_store(st)
+
+    async def fake_user(req: Request):
+        who = req.headers.get("x-test-user", "A")
+        uid, tok = USERS[who]
+        main._current_user.set(uid)
+        main._current_token.set(tok)
+
+    main.app.dependency_overrides[main.require_user] = fake_user
+    for uid, _ in USERS.values():
+        main.SESSIONS.pop(uid, None)
+    client = TestClient(main.app)
+    client.store, client.fake = st, fake
+    try:
+        yield client
+    finally:
+        main.app.dependency_overrides.clear()
+        store_mod.set_store(None)
+        for uid, _ in USERS.values():
+            main.SESSIONS.pop(uid, None)
+
+
+def as_(who):
+    return {"x-test-user": who}
+
+
+def _preview(c, raw, who="A"):
+    return c.post("/db/preview", files={"file": ("db.xlsx", raw, XLSX)}, headers=as_(who))
+
+
+def _create_db(c, who="A", raw=None):
+    r = _preview(c, raw or sample_bytes(), who)
+    assert r.status_code == 200, r.text
+    r = c.post("/db/save", json={"resolutions": []}, headers=as_(who))
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _upload_doc(c, who="A", data=b"%PDF-1.4 secret of A", kind="Invoice"):
+    r = c.post("/documents", files={"file": ("inv.pdf", data, "application/pdf")},
+               data={"kind": kind, "lease_id": "L1", "year": "2026", "month": "3"}, headers=as_(who))
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_session_mode_returns_409(api):
+    st = api.get("/db/status", headers=as_("A")).json()
+    assert st["has_database"] is False and st["counts"] == {}
+    for m, path, kw in [("post", "/db/load", {}), ("get", "/db/export", {}),
+                        ("post", "/db/erase", {"json": {"confirm": "ERASE"}}),
+                        ("get", "/db/table/Fleet", {}),
+                        ("post", "/db/table/Fleet/row", {"json": {"row": {"Tail": "X"}}}),
+                        ("put", "/db/table/Fleet/row", {"json": {"key": {"Tail": "X"}, "row": {}}}),
+                        ("delete", "/db/table/Fleet/row", {"json": {"key": {"Tail": "X"}}}),
+                        ("get", "/db/audit", {}), ("post", "/db/save", {"json": {}})]:
+        r = api.request(m.upper(), path, headers=as_("A"), **kw)
+        assert r.status_code == 409, (path, r.status_code, r.text)
+    # open on an empty account keeps the app empty
+    assert api.post("/db/open", headers=as_("A")).json() == {"has_database": False, "loaded": False}
+
+
+def test_preview_save_load_open_export(api):
+    r = _preview(api, sample_bytes())
+    body = r.json()
+    assert r.status_code == 200 and body["conflicts"] == [] and body["changes"]
+    assert all(set(c) >= {"sheet", "new", "changed", "unchanged"} for c in body["changes"])
+    r = api.post("/db/save", json={"resolutions": []}, headers=as_("A"))
+    assert r.status_code == 200 and r.json()["ok"]
+    st = api.get("/db/status", headers=as_("A")).json()
+    assert st["has_database"] and st["counts"]["Fleet"] > 0 and st["last_updated_at"]
+    # app start: session cleared, then /db/open loads the database
+    api.post("/data/clear", headers=as_("A"))
+    assert api.get("/snapshot", headers=as_("A")).json()["loaded"] is False
+    r = api.post("/db/open", headers=as_("A"))
+    assert r.status_code == 200 and r.json()["loaded"] is True
+    assert api.get("/snapshot", headers=as_("A")).json()["loaded"] is True
+    assert api.post("/db/load", headers=as_("A")).json()["loaded"] is True
+    r = api.get("/db/export", headers=as_("A"))
+    assert r.status_code == 200 and "filename=" in r.headers["content-disposition"]
+    orig, _ = read_workbook(sample_bytes())
+    back, _ = read_workbook(r.content)
+    for k, df in orig.items():
+        pd.testing.assert_frame_equal(back[k], df.dropna(how="all").reset_index(drop=True), obj=k)
+
+
+def test_conflict_resolution_via_api(api):
+    _create_db(api)
+    wb, _ = read_workbook(sample_bytes())
+    fleet = wb["Fleet"].copy()
+    tail = str(fleet.iloc[0]["Tail"])
+    fleet.loc[0, "Operator"] = "Changed Air"
+    r = _preview(api, to_xlsx({"Fleet": fleet}))
+    conf = r.json()["conflicts"]
+    assert [(c["sheet"], c["key"], c["field"]) for c in conf] == [("Fleet", tail, "Operator")]
+    r = api.post("/db/save", json={"resolutions": []}, headers=as_("A"))
+    assert r.status_code == 409 and r.json()["detail"]["unresolved"]
+    r = api.post("/db/save", json={"resolutions": [{"sheet": "Fleet", "key": conf[0]["key"],
+                                                    "choice": "database"}]}, headers=as_("A"))
+    assert r.status_code == 200
+    rows = api.get("/db/table/Fleet", headers=as_("A")).json()["rows"]
+    assert rows[0]["Operator"] != "Changed Air"
+    _preview(api, to_xlsx({"Fleet": fleet}))
+    api.post("/db/save", json={"resolutions": [{"sheet": "Fleet", "key": tail, "choice": "file"}]},
+             headers=as_("A"))
+    assert api.get("/db/table/Fleet", headers=as_("A")).json()["rows"][0]["Operator"] == "Changed Air"
+
+
+def test_table_crud_via_api(api):
+    _create_db(api)
+    t = api.get("/db/table/Fleet", headers=as_("A")).json()
+    assert t["key"] == ["Tail"] and t["columns"] and t["rows"]
+    r = api.post("/db/table/Fleet/row?reload=false", json={"row": {"Tail": "ZZ-NEW", "Operator": "Q"}},
+                 headers=as_("A"))
+    assert r.status_code == 200 and r.json()["ok"] and "report" in r.json()
+    r = api.put("/db/table/Fleet/row?reload=false", json={"key": {"Tail": "ZZ-NEW"},
+                                                          "row": {"Operator": "R"}}, headers=as_("A"))
+    assert r.status_code == 200
+    r = api.request("DELETE", "/db/table/Fleet/row", json={"key": {"Tail": "ZZ-NEW"}}, headers=as_("A"))
+    assert r.status_code == 200 and r.json().get("session", {}).get("loaded") is True
+    assert api.get("/db/table/Nope", headers=as_("A")).status_code == 404
+    r = api.post("/db/table/Fleet/row", json={"row": {"Operator": "no key"}}, headers=as_("A"))
+    assert r.status_code == 422
+
+
+def test_erase_via_api(api):
+    _create_db(api)
+    _upload_doc(api)
+    assert api.post("/db/erase", json={"confirm": "yes"}, headers=as_("A")).status_code == 400
+    r = api.post("/db/erase", json={"confirm": "ERASE"}, headers=as_("A"))
+    assert r.status_code == 200 and r.json()["files_deleted"] == 1
+    st = api.get("/db/status", headers=as_("A")).json()
+    assert st["has_database"] is False and st["documents"] == 0
+    assert api.get("/snapshot", headers=as_("A")).json()["loaded"] is False
+    log = api.store.audit_log(api.store and __import__("helpers").principal("A"))
+    assert len(log) == 1 and log[0]["action"] == "erase"
+    assert api.get("/documents", headers=as_("A")).json() == []
+
+
+def test_documents_session_mode_and_lines(api, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    d = _upload_doc(api)                               # no database → session only
+    assert d["stored"] is False and d["month"] == 3
+    assert "ANTHROPIC_API_KEY" in d["extraction_error"] and d["status"] == "read"   # off "uploaded"
+    assert api.get(f"/documents/{d['doc_id']}/file", headers=as_("A")).content == b"%PDF-1.4 secret of A"
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    r = api.post(f"/documents/{d['doc_id']}/extract", headers=as_("A"))
+    assert r.status_code == 503 and "ANTHROPIC_API_KEY" in r.json()["detail"]
+    r = api.post(f"/documents/{d['doc_id']}/lines", json={"lines": [{"Line_No": 1, "Line_Type": "Rent",
+                                                                      "Amount": 5}]}, headers=as_("A"))
+    assert r.status_code == 200 and r.json()["stored"] is False
+    assert api.get(f"/documents/{d['doc_id']}/lines", headers=as_("A")).json()["lines"][0]["Amount"] == 5
+    assert api.post(f"/documents/{d['doc_id']}/approve", json={}, headers=as_("A")).status_code == 409
+    assert api.get(f"/documents/{d['doc_id']}/approval-preview", headers=as_("A")).status_code == 409
+    assert api.request("DELETE", f"/documents/{d['doc_id']}", headers=as_("A")).json()["ok"]
+    bad = api.post("/documents", files={"file": ("x.pdf", b"x", "application/pdf")},
+                   data={"month": "13"}, headers=as_("A"))
+    assert bad.status_code == 400
+
+
+def test_documents_stored_extract_and_lines(api, monkeypatch):
+    _create_db(api)
+    d = _upload_doc(api)
+    assert d["stored"] is True and d["extraction_status"] == "failed" and d["status"] == "read"
+    assert [x["doc_id"] for x in api.get("/documents", headers=as_("A")).json()] == [d["doc_id"]]
+
+    from fleet_erp.store import extract
+    seen = {}
+
+    def fake_extract(data, ct, name, hints=None, client=None):
+        seen["data"] = data
+        return {"model": "fake", "invoice_no": "INV-1", "invoice_date": None, "issuer": None,
+                "currency": "USD", "warnings": [], "saved": False,
+                "lines": [{"Invoice_No": "INV-1", "Line_No": 1, "Lease_ID": "L1", "Event_ID": "6Y",
+                           "Unit_ID": None, "Year": 2026, "Month": 3, "Line_Type": "MR",
+                           "Quantity": 300, "Quantity_Unit": "FH", "Rate": 100.5, "Amount": 30150,
+                           "Currency": "USD", "Notes": None}]}
+    monkeypatch.setattr(extract, "extract_invoice_lines", fake_extract)
+    r = api.post(f"/documents/{d['doc_id']}/extract", headers=as_("A"))
+    assert r.status_code == 200, r.text
+    lines = r.json()["lines"]
+    assert seen["data"] == b"%PDF-1.4 secret of A" and lines[0]["Doc_ID"] == d["doc_id"]
+    assert lines[0]["Approved"] is False if "Approved" in lines[0] else True
+    assert api.get("/db/status", headers=as_("A")).json()["counts"]["Invoice_Lines"] == 1  # pending lines
+    r = api.post(f"/documents/{d['doc_id']}/lines?reload=false", json={"lines": lines}, headers=as_("A"))
+    assert r.status_code == 200 and r.json()["ok"]
+    t = api.get("/db/table/Invoice_Lines", headers=as_("A")).json()
+    assert t["total"] == 1 and t["rows"][0]["Amount"] == 30150 and t["rows"][0]["Doc_ID"] == d["doc_id"]
+    # re-saving replaces the document's lines
+    lines2 = [dict(lines[0], Line_No=1, Amount=1), dict(lines[0], Line_No=2, Amount=2)]
+    api.post(f"/documents/{d['doc_id']}/lines?reload=false", json={"lines": lines2}, headers=as_("A"))
+    t = api.get("/db/table/Invoice_Lines", headers=as_("A")).json()
+    assert sorted(r["Amount"] for r in t["rows"]) == [1, 2]
+    doc = next(x for x in api.get("/documents", headers=as_("A")).json() if x["doc_id"] == d["doc_id"])
+    assert doc["extraction_status"] == "reviewed" and doc["status"] == "pending_approval"
+    # Documents listed in the Excel export (metadata only)
+    xl = pd.ExcelFile(io.BytesIO(api.get("/db/export", headers=as_("A")).content))
+    assert "Documents" in xl.sheet_names and "Invoice_Lines" in xl.sheet_names
+
+
+def test_isolation_every_route(api, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    _create_db(api, "A")
+    doc = _upload_doc(api, "A")
+    did = doc["doc_id"]
+    assert api.post(f"/documents/{did}/lines?reload=false", json={"lines": [{"Line_No": 1, "Line_Type": "Other",
+                    "Amount": 1}]}, headers=as_("A")).status_code == 200
+    assert [n["id"] for n in api.get("/notifications", headers=as_("A")).json()] == [f"invoice_pending_approval:{did}"]
+    a_counts = api.get("/db/status", headers=as_("A")).json()["counts"]
+
+    # B without a database: nothing of A's is visible, every db route says 409
+    st = api.get("/db/status", headers=as_("B")).json()
+    assert st["has_database"] is False and st["counts"] == {} and st["documents"] == 0
+    assert api.post("/db/load", headers=as_("B")).status_code == 409
+    assert api.get("/db/export", headers=as_("B")).status_code == 409
+    assert api.get("/db/table/Fleet", headers=as_("B")).status_code == 409
+    assert api.post("/db/erase", json={"confirm": "ERASE"}, headers=as_("B")).status_code == 409
+    assert api.get("/documents", headers=as_("B")).json() == []
+    assert api.get(f"/documents/{did}/file", headers=as_("B")).status_code == 404
+    assert api.request("DELETE", f"/documents/{did}", headers=as_("B")).status_code == 404
+    assert api.post(f"/documents/{did}/extract", headers=as_("B")).status_code == 404
+    assert api.post(f"/documents/{did}/lines", json={"lines": []}, headers=as_("B")).status_code == 404
+    assert api.get(f"/documents/{did}/lines", headers=as_("B")).status_code == 404
+    assert api.post(f"/documents/{did}/approve", json={}, headers=as_("B")).status_code == 404
+    assert api.get(f"/documents/{did}/approval-preview", headers=as_("B")).status_code == 404
+    assert api.post(f"/documents/{did}/reject", json={"reason": "x"}, headers=as_("B")).status_code == 404
+    # A's pending preview is not B's
+    _preview(api, sample_bytes(), "A")
+    assert api.post("/db/save", json={}, headers=as_("B")).status_code == 409
+
+    # B with its own database: still only B's data
+    _create_db(api, "B", to_xlsx({"Fleet": pd.DataFrame({"Tail": ["B-ONLY"]})}))
+    assert api.get("/db/status", headers=as_("B")).json()["counts"] == {"Fleet": 1}
+    rows = api.get("/db/table/Fleet", headers=as_("B")).json()["rows"]
+    assert [r["Tail"] for r in rows] == ["B-ONLY"]
+    back, _ = read_workbook(api.get("/db/export", headers=as_("B")).content)
+    assert list(back) == ["Fleet"] and list(back["Fleet"]["Tail"]) == ["B-ONLY"]
+    a_tail = api.get("/db/table/Fleet", headers=as_("A")).json()["rows"][0]["Tail"]
+    # B tries to edit / delete A's key → only B's own table is touched
+    assert api.put("/db/table/Fleet/row?reload=false", json={"key": {"Tail": a_tail}, "row": {"Operator": "hacked"}},
+                   headers=as_("B")).status_code == 404
+    assert api.request("DELETE", "/db/table/Fleet/row?reload=false", json={"key": {"Tail": a_tail}},
+                       headers=as_("B")).status_code == 404
+    assert api.get("/documents", headers=as_("B")).json() == []
+    for path in (f"/documents/{did}/file",):
+        assert api.get(path, headers=as_("B")).status_code == 404
+    assert api.request("DELETE", f"/documents/{did}", headers=as_("B")).status_code == 404
+    assert api.post(f"/documents/{did}/extract", headers=as_("B")).status_code == 404
+    assert api.post(f"/documents/{did}/lines", json={"lines": [{"Line_No": 1}]}, headers=as_("B")).status_code == 404
+    assert api.post(f"/documents/{did}/approve", json={}, headers=as_("B")).status_code == 404
+    assert api.get(f"/documents/{did}/approval-preview", headers=as_("B")).status_code == 404
+    assert api.post(f"/documents/{did}/reject", json={"reason": "x"}, headers=as_("B")).status_code == 404
+    assert api.get("/notifications", headers=as_("B")).json() == []
+    nid = f"invoice_pending_approval:{did}"
+    assert api.post(f"/notifications/{nid}/read", headers=as_("B")).status_code == 404
+    assert api.post(f"/notifications/{nid}/dismiss", headers=as_("B")).status_code == 404
+    # B erases its database: A is untouched
+    assert api.post("/db/erase", json={"confirm": "ERASE"}, headers=as_("B")).status_code == 200
+    assert api.get("/db/status", headers=as_("A")).json()["counts"] == a_counts
+    assert api.get(f"/documents/{did}/file", headers=as_("A")).content == b"%PDF-1.4 secret of A"
+    rows = api.get("/db/table/Fleet", headers=as_("A")).json()["rows"]
+    assert all(r.get("Operator") != "hacked" for r in rows)
+    if api.fake is not None:      # direct table access with B's JWT (RLS)
+        import httpx
+        tid_a = api.store.tenant(__import__("helpers").principal("A"))["id"]
+        cl = httpx.Client(transport=api.fake.transport())
+        h = {"Authorization": "Bearer tok-B", "apikey": "anon-test-key"}
+        r = cl.get(f"https://x/rest/v1/wb_fleet?tenant_id=eq.{tid_a}", headers=h)
+        assert r.json() == []
+        r = cl.post("https://x/rest/v1/wb_fleet", json=[{"tenant_id": tid_a, "k_tail": "EVIL", "data": {}}], headers=h)
+        assert r.status_code == 403
+        r = cl.get(f"https://x/storage/v1/object/fleet-docs/{doc['file_path']}", headers=h)
+        assert r.status_code == 400
+
+
+@needs_test_db
+def test_round_trip_test_database_via_api(api):
+    if api.fake is not None:
+        pytest.skip("covered for the Supabase backend in test_store_core")
+    raw = read_test_db()
+    _create_db(api, "A", raw)
+    out, _ = read_workbook(api.get("/db/export", headers=as_("A")).content)
+    orig, _ = read_workbook(raw)
+    assert list(out) == list(orig)
+    for k, df in orig.items():
+        pd.testing.assert_frame_equal(out[k], df.dropna(how="all").reset_index(drop=True), obj=k)
+    r = api.post("/db/load", headers=as_("A"))
+    assert r.status_code == 200 and r.json()["loaded"] is True
+
+
+# ───────────────────────── invoice workflow (§7.1) ─────────────────────────
+def _db_with_lease(api):
+    wb, _ = read_workbook(sample_bytes())
+    wb["Leases"] = pd.DataFrame([{"Lease_ID": "TL1", "Asset_Kind": "AIRCRAFT", "Asset_ID": "DEMO-02",
+                                  "Lessor": "Acme Leasing", "Leased_Owned": "Leased",
+                                  "Delivery_Date": "2026-01-01", "Redelivery_Date": "2027-12-31",
+                                  "Currency": "USD", "Monthly_Rent": 50000}])
+    wb["Lease_Events"] = pd.DataFrame([{"Lease_ID": "TL1", "Event_ID": "6Y", "Payment_Type": "MR",
+                                        "Method": "FLAT", "Basis": "MONTH", "Rate": 1000}])
+    wb["Historic_Utilization"] = pd.DataFrame({"Tail": ["DEMO-02"], "Month": [3], "Year": [2026],
+                                               "FHs": [250.0], "FCs": [100.0]})
+    _create_db(api, "A", to_xlsx(wb))
+    assert api.post("/db/load", headers=as_("A")).status_code == 200
+
+
+def _fake_reader(monkeypatch, amount):
+    from fleet_erp.store import extract
+
+    def fake(data, ct, name, hints=None, client=None):
+        return {"model": "fake", "invoice_no": "INV-7", "invoice_date": "2026-03-31", "issuer": "Acme Leasing Ltd",
+                "currency": "USD", "warnings": [], "saved": False,
+                "lines": [{"Invoice_No": "INV-7", "Line_No": 1, "Lease_ID": None, "Event_ID": "6Y",
+                           "Unit_ID": "DEMO-02", "Year": 2026, "Month": 3, "Line_Type": "MR",
+                           "Quantity": 1, "Quantity_Unit": "Month", "Rate": amount, "Amount": amount,
+                           "Currency": "USD", "Notes": None, "Reported_FH": 300.0, "Reported_FC": 120.0}]}
+    monkeypatch.setattr(extract, "extract_invoice_lines", fake)
+
+
+def _hist(api):
+    back, _ = read_workbook(api.get("/db/export", headers=as_("A")).content)
+    return back["Historic_Utilization"]
+
+
+@pytest.mark.parametrize("amount", [1000.0, 1234.0])
+def test_upload_reads_allocates_and_approve(api, monkeypatch, amount):
+    _db_with_lease(api)
+    _fake_reader(monkeypatch, amount)
+    hist0 = _hist(api)
+    up = _upload_doc(api, "A", kind="Invoice")
+    did = up["doc_id"]
+    assert up["stored"] and up["status"] == "pending_approval" and up["invoice_no"] == "INV-7"
+    ln = up["lines"][0]
+    assert (ln["Lease_ID"], ln["Event_ID"], ln["Allocation"]) == ("TL1", "6Y", "allocated")
+    assert ln["allocation_confidence"] >= 0.7 and ln["unallocated"] is False
+    assert up["reconciliation"] is not None
+    # nothing reaches the calculations before approval
+    assert api.get("/db/status", headers=as_("A")).json()["counts"].get("MR_Ledger") is None
+    kinds = [n["kind"] for n in api.get("/notifications", headers=as_("A")).json()]
+    assert "invoice_pending_approval" in kinds
+
+    pv = api.get(f"/documents/{did}/approval-preview", headers=as_("A"))
+    assert pv.status_code == 200, pv.text
+    pv = pv.json()
+    assert pv["applied"] is False and len(pv["ledger"]) == 1
+    lg = pv["ledger"][0]
+    assert (lg["lease_id"], lg["event_id"], lg["type"], lg["amount"], lg["currency"]) == \
+        ("TL1", "6Y", "Accrual", amount, "USD") and lg["date"] == "2026-03-01" and lg["reference"]
+    assert pv["balances"] == [{"lease_id": "TL1", "event_id": "6Y", "unit_id": None, "before": 0.0,
+                               "after": amount, "change": amount, "currency": "USD"}]
+    assert isinstance(pv["flagged"], int)
+    assert {c["sheet"] for c in pv["changes"]} == {"Invoice_Lines", "MR_Ledger"}     # never utilisation
+    assert api.get("/db/status", headers=as_("A")).json()["counts"].get("MR_Ledger") is None  # preview applies nothing
+
+    if pv["flagged"]:
+        r = api.post(f"/documents/{did}/approve", json={"post_to_ledger": True}, headers=as_("A"))
+        assert r.status_code == 422 and r.json()["detail"]["flagged"] == pv["flagged"]
+    r = api.post(f"/documents/{did}/approve", json={"post_to_ledger": True, "acknowledge_differences": True},
+                 headers=as_("A"))
+    assert r.status_code == 200, r.text
+    res = r.json()
+    has_diff = bool(res["differences"])
+    assert res["status"] == ("approved_with_difference" if has_diff else "approved")
+    if amount == 1234.0:
+        assert has_diff
+    assert api.get("/db/status", headers=as_("A")).json()["counts"]["MR_Ledger"] == 1
+    lines = api.get(f"/documents/{did}/lines", headers=as_("A")).json()["lines"]
+    assert all(x["Approved"] is True for x in lines)
+    assert {"Calculated_Amount", "Calculated_Rate", "Calculated_Quantity", "Our_FH", "Our_FC",
+            "allocation_confidence", "unallocated"} <= set(lines[0])
+    assert lines[0]["Our_FH"] == 250.0 and lines[0]["Reported_FH"] == 300.0     # compare only
+    rec = api.get("/reconciliation", headers=as_("A")).json()
+    assert rec and all(r["doc_id"] == did and r["doc_status"] == res["status"] for r in rec if r.get("doc_id"))
+    pd.testing.assert_frame_equal(_hist(api), hist0)          # utilisation NEVER changed
+    doc = next(x for x in api.get("/documents", headers=as_("A")).json() if x["doc_id"] == did)
+    assert doc["status"] == res["status"] and doc["approved_by"] == USERS["A"][0] and doc["approved_at"]
+    notes = {n["kind"]: n for n in api.get("/notifications", headers=as_("A")).json()}
+    assert "invoice_pending_approval" not in notes
+    assert ("invoice_difference" in notes) == has_diff
+    # approved invoices are frozen
+    assert api.post(f"/documents/{did}/approve", json={}, headers=as_("A")).status_code == 409
+    assert api.post(f"/documents/{did}/reject", json={"reason": "late"}, headers=as_("A")).status_code == 409
+    assert api.post(f"/documents/{did}/lines", json={"lines": []}, headers=as_("A")).status_code == 409
+    if has_diff:   # never auto-cleared: dismiss only by the user
+        nid = notes["invoice_difference"]["id"]
+        assert api.post(f"/notifications/{nid}/dismiss", headers=as_("A")).status_code == 200
+        assert all(n["id"] != nid for n in api.get("/notifications", headers=as_("A")).json())
+        assert any(n["id"] == nid for n in api.get("/notifications?include_dismissed=true", headers=as_("A")).json())
+
+
+def test_unallocated_blocks_approval_and_reject(api, monkeypatch):
+    _db_with_lease(api)
+    from fleet_erp.store import extract
+    monkeypatch.setattr(extract, "extract_invoice_lines", lambda *a, **k: {
+        "model": "fake", "invoice_no": "INV-9", "invoice_date": None, "issuer": "Unknown Lessor",
+        "currency": "USD", "warnings": [], "saved": False,
+        "lines": [{"Invoice_No": "INV-9", "Line_No": 1, "Unit_ID": "NOT-A-TAIL", "Year": 2026, "Month": 3,
+                   "Line_Type": "MR", "Amount": 10, "Currency": "USD"}]})
+    up = _upload_doc(api, "A")
+    assert up["lines"][0]["Allocation"] == "unallocated" and up["lines"][0]["Lease_ID"] is None
+    did = up["doc_id"]
+    assert api.get(f"/documents/{did}/approval-preview", headers=as_("A")).json()["unallocated"]
+    r = api.post(f"/documents/{did}/approve", json={}, headers=as_("A"))
+    assert r.status_code == 422 and r.json()["detail"]["unallocated"]
+    assert api.post(f"/documents/{did}/reject", json={}, headers=as_("A")).status_code == 400
+    r = api.post(f"/documents/{did}/reject", json={"reason": "not our aircraft"}, headers=as_("A"))
+    assert r.status_code == 200 and r.json()["status"] == "rejected"
+    doc = next(x for x in api.get("/documents", headers=as_("A")).json() if x["doc_id"] == did)
+    assert doc["status"] == "rejected" and doc["reject_reason"] == "not our aircraft"
+    assert api.get(f"/documents/{did}/file", headers=as_("A")).status_code == 200      # file kept
+    assert api.get("/db/status", headers=as_("A")).json()["counts"].get("MR_Ledger") is None
+    assert all(n["kind"] != "invoice_pending_approval" for n in api.get("/notifications", headers=as_("A")).json())
+
+
+def test_session_mode_invoice_read_and_reconcile(api, monkeypatch):
+    r = api.post("/data/upload", files={"file": ("db.xlsx", sample_bytes(), XLSX)}, headers=as_("A"))
+    assert r.status_code == 200
+    _fake_reader(monkeypatch, 1000.0)
+    up = _upload_doc(api, "A")
+    assert up["stored"] is False and up["status"] == "read" and up["lines"] and up["reconciliation"] is not None
+    assert api.post(f"/documents/{up['doc_id']}/approve", json={}, headers=as_("A")).status_code == 409
+    assert api.post(f"/documents/{up['doc_id']}/reject", json={"reason": "x"}, headers=as_("A")).json()["stored"] is False
+
+
+def test_notifications_computed_merge_and_dedupe(api, monkeypatch):
+    monkeypatch.setattr(main.fin_notify, "build_notifications", lambda *a, **k: [
+        {"kind": "redelivery_due", "severity": "warning", "lease_id": "TL1", "asset_id": "DEMO-02",
+         "due_date": "2027-12-31", "title": "Redelivery", "message": "soon"},
+        {"kind": "escalation_due", "severity": "info", "lease_id": "TL1", "asset_id": "DEMO-02",
+         "due_date": "2027-01-01", "title": "Escalation", "message": "soon"}])
+    # session mode: computed only, read state in memory
+    api.post("/data/upload", files={"file": ("db.xlsx", sample_bytes(), XLSX)}, headers=as_("A"))
+    ns = api.get("/notifications", headers=as_("A")).json()
+    assert len(ns) == 2 and all(n["stored"] is False for n in ns)
+    nid = ns[0]["id"]
+    assert api.post(f"/notifications/{nid}/read", headers=as_("A")).json()["read_at"]
+    assert api.post("/notifications/nope/read", headers=as_("A")).status_code == 404
+    # database mode: marking a computed one stores it; stored + computed deduped
+    _db_with_lease(api)
+    ns = api.get("/notifications", headers=as_("A")).json()
+    assert len(ns) == 2
+    r = api.post(f"/notifications/{ns[0]['id']}/dismiss", headers=as_("A"))
+    assert r.status_code == 200 and r.json()["dismissed_at"]
+    ns2 = api.get("/notifications?include_dismissed=true", headers=as_("A")).json()
+    assert len(ns2) == 2 and sum(1 for n in ns2 if n["stored"]) == 1
+    assert len(api.get("/notifications", headers=as_("A")).json()) == 1
+    assert api.get("/notifications", headers=as_("B")).json() == []
+
+
+# ───────────────────────── one write path, generic Data editor (§2.1) ─────────────────────────
+_KEYVAL = {"Year": 2025, "Month": 6, "Line_No": 1, "Period_No": 1, "Ratio": 1.5, "Derate": 10,
+           "Event_Date": "2025-06-01", "Effective_From": "2025-06-01", "As_Of_Date": "2025-06-30",
+           "Date": "2025-06-30", "Type": "Accrual"}
+
+
+def test_db_sheets_registry_and_empty_sheet_columns(api):
+    from fleet_erp.store import schema
+    sheets = api.get("/db/sheets", headers=as_("A")).json()
+    assert [s["name"] for s in sheets] == [sp.name for sp in schema.SHEETS]
+    assert all({"name", "group", "keys"} <= set(s) for s in sheets)
+    _create_db(api, "A", to_xlsx({"Fleet": pd.DataFrame({"Tail": ["T1"]})}))
+    t = api.get("/db/table/Lease_Events", headers=as_("A")).json()     # no rows yet
+    assert t["rows"] == [] and t["key"] == ["Lease_ID", "Event_ID", "Unit_ID", "Period_No"]
+    assert "Escalation_Frequency" in t["columns"] and "Method" in t["columns"]
+    assert "Annual" in t["enums"]["Escalation_Frequency"] and "FLAT" in t["enums"]["Method"]
+    for sheet in ("Lease_Periods", "Rate_History"):
+        assert "Escalation_Frequency" in api.get(f"/db/table/{sheet}", headers=as_("A")).json()["columns"]
+    assert api.get("/db/table/MR_Ledger", headers=as_("A")).json()["enums"]["Type"][0] == "Accrual"
+
+
+def test_crud_every_sheet_then_export(api):
+    from fleet_erp.store import schema
+    _create_db(api, "A", to_xlsx({"Fleet": pd.DataFrame({"Tail": ["T1"]})}))
+    for sp in schema.SHEETS:
+        if sp.by_position:
+            r = api.post(f"/db/table/{sp.name}/row?reload=false", json={"row": {"A": "x", "B": 2}},
+                         headers=as_("A"))
+            assert r.status_code == 200, (sp.name, r.text)
+            k = r.json()["rows"][0]["_key"]
+            assert k == {"_Row": "0"}                      # server-assigned position
+            r = api.put(f"/db/table/{sp.name}/row?reload=false", json={"key": k, "row": {"B": 3}},
+                        headers=as_("A"))
+            assert r.status_code == 200, (sp.name, r.text)
+            continue
+        row = {k: _KEYVAL.get(k, f"{sp.name[:6]}-K") for k in sp.keys}
+        extra = next(c for c in schema.columns(sp.name) + ["Notes"] if c not in sp.keys)
+        row[extra] = "first"
+        r = api.post(f"/db/table/{sp.name}/row?reload=false", json={"row": row}, headers=as_("A"))
+        assert r.status_code == 200, (sp.name, r.text)
+        key = r.json()["rows"][0]["_key"]
+        r = api.put(f"/db/table/{sp.name}/row?reload=false", json={"key": key, "row": {extra: "second"}},
+                    headers=as_("A"))
+        assert r.status_code == 200, (sp.name, r.text)
+        got = api.get(f"/db/table/{sp.name}", headers=as_("A")).json()
+        assert got["total"] >= 1 and any(x["_key"] == key and str(x[extra]) == "second" for x in got["rows"]), sp.name
+    back, _ = read_workbook(api.get("/db/export", headers=as_("A")).content)
+    assert set(back) == {sp.name for sp in schema.SHEETS}
+    assert len(back["Unit_Status"]) == 1 and len(back["Historic_Utilization"]) == 1
+
+
+def test_app_edit_then_excel_upload_conflicts(api):
+    _create_db(api, "A", to_xlsx({"Fleet": pd.DataFrame({"Tail": ["T1"], "Operator": ["Op"]})}))
+    r = api.post("/db/table/Fleet/row?reload=false", json={"row": {"Tail": "T2", "Operator": "App Op"}},
+                 headers=as_("A"))
+    assert r.status_code == 200
+    back, _ = read_workbook(api.get("/db/export", headers=as_("A")).content)
+    assert list(back["Fleet"]["Tail"]) == ["T1", "T2"]                # in-app row is in the export
+    up = to_xlsx({"Fleet": pd.DataFrame({"Tail": ["T2"], "Operator": ["Excel Op"]})})
+    p = _preview(api, up).json()
+    assert [(c["sheet"], c["key"], c["field"], c["file_value"], c["db_value"]) for c in p["conflicts"]] == \
+        [("Fleet", "T2", "Operator", "Excel Op", "App Op")]
+    assert any(x["code"] == "X01" and x["key"] == "T2" for x in p["report"])
+    # audit keeps the old value of an in-app edit
+    api.put("/db/table/Fleet/row?reload=false", json={"key": {"Tail": "T1"}, "row": {"Operator": "New"}},
+            headers=as_("A"))
+    log = api.get("/db/audit", headers=as_("A")).json()
+    assert '"old": {"Operator": "Op"}' in log[-1]["detail"]

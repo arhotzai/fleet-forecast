@@ -1,0 +1,862 @@
+"""
+Repository interface + the backend-independent logic (preview / merge / save / erase /
+export / table CRUD / documents).
+
+A backend implements the small ``_primitive`` methods; everything a route calls lives
+here, so SQLiteStore and SupabaseStore behave identically.
+
+Isolation: every public method takes the caller (``Principal``) — never a tenant id.
+The tenant is resolved from the caller's membership; backends must refuse access to
+any other tenant (Supabase: Postgres RLS with the caller's JWT; SQLite: membership
+check inside the repository on every call).
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import re
+import threading
+import uuid
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+
+import pandas as pd
+
+from fleet_erp.store import checks, schema
+from fleet_erp.store.workbook import (canon, decode_cell, encode_cell, frame_to_rows,
+                                      is_blank, key_dict, key_str, normalize_key, plain_cell,
+                                      row_key, rows_to_frame, same, write_workbook)
+
+NOTIF_COLS = ("id", "kind", "severity", "lease_id", "asset_id", "due_date", "title", "message",
+              "doc_id", "created_at", "read_at", "dismissed_at")
+CHOICES = ("keep_db", "take_file", "take_all_file")
+_ALIASES = {"database": "keep_db", "db": "keep_db", "keep_database": "keep_db", "file": "take_file",
+            "all_file": "take_all_file", "take_all": "take_all_file"}
+_X02_SAMPLE = 20
+
+
+# ───────────────────────── errors ─────────────────────────
+class StoreError(Exception):
+    status = 400
+
+    def __init__(self, message: str, **extra):
+        super().__init__(message)
+        self.message = message
+        self.extra = extra
+
+    def detail(self):
+        return {"message": self.message, **self.extra} if self.extra else self.message
+
+
+class BadRequest(StoreError):
+    status = 400
+
+
+class Forbidden(StoreError):
+    status = 403
+
+
+class NotFound(StoreError):
+    status = 404
+
+
+class NoDatabase(StoreError):
+    status = 409
+
+    def __init__(self, message: str = "no database", **extra):
+        super().__init__(message, **extra)
+
+
+class Conflict(StoreError):
+    status = 409
+
+
+class Invalid(StoreError):
+    status = 422
+
+
+@dataclass(frozen=True)
+class Principal:
+    user_id: str
+    token: str | None = None
+
+
+def _now() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _as_of(rows_by_sheet: dict) -> str | None:
+    for r in rows_by_sheet.get("Config", []):
+        if canon(r["data"].get("Setting")).lower() == "as_of_date":
+            v = canon(r["data"].get("Value"))
+            return v or None
+    return None
+
+
+# ───────────────────────── the store ─────────────────────────
+class Store(ABC):
+    backend = "abstract"
+
+    def __init__(self):
+        self._pending: dict[str, dict] = {}       # user_id -> last preview (file rows)
+        self._plock = threading.Lock()
+
+    # ---------- primitives every backend implements ----------
+    @abstractmethod
+    def tenant(self, ctx: Principal) -> dict | None:
+        """The caller's tenant {id, name, created_at, last_updated_at, as_of_date} or None."""
+
+    @abstractmethod
+    def _create_tenant(self, ctx: Principal, name: str) -> dict: ...
+
+    @abstractmethod
+    def _update_tenant(self, ctx: Principal, tid: str, fields: dict) -> None: ...
+
+    @abstractmethod
+    def _sheet_meta(self, ctx: Principal, tid: str) -> dict[str, dict]:
+        """{sheet: {"position": int, "columns": [..], "row_count": int}}"""
+
+    @abstractmethod
+    def _put_sheet_meta(self, ctx, tid, sheet, position, columns, row_count) -> None: ...
+
+    @abstractmethod
+    def _fetch_rows(self, ctx, tid, sheet) -> list[dict]: ...
+
+    @abstractmethod
+    def _upsert_rows(self, ctx, tid, sheet, rows: list[dict]) -> None: ...
+
+    @abstractmethod
+    def _delete_rows(self, ctx, tid, sheet, keys: list[tuple]) -> None: ...
+
+    @abstractmethod
+    def _audit(self, ctx, tid, action: str, detail: str) -> None: ...
+
+    @abstractmethod
+    def audit_log(self, ctx) -> list[dict]: ...
+
+    @abstractmethod
+    def _erase_rows(self, ctx, tid) -> None:
+        """Delete every row of the tenant (sheets, meta, documents, audit) server-side,
+        leave one audit line, reset last_updated_at/as_of_date. Files are removed by
+        the caller beforehand."""
+
+    @abstractmethod
+    def _doc_insert(self, ctx, tid, doc: dict) -> None: ...
+
+    @abstractmethod
+    def _doc_update(self, ctx, tid, doc_id: str, fields: dict) -> None: ...
+
+    @abstractmethod
+    def _doc_get(self, ctx, tid, doc_id: str) -> dict | None: ...
+
+    @abstractmethod
+    def _doc_list(self, ctx, tid) -> list[dict]: ...
+
+    @abstractmethod
+    def _doc_delete(self, ctx, tid, doc_id: str) -> None: ...
+
+    @abstractmethod
+    def _notif_list(self, ctx, tid) -> list[dict]: ...
+
+    @abstractmethod
+    def _notif_upsert(self, ctx, tid, n: dict) -> None: ...
+
+    @abstractmethod
+    def _notif_update(self, ctx, tid, nid: str, fields: dict) -> None: ...
+
+    @abstractmethod
+    def _file_put(self, ctx, path: str, data: bytes, content_type: str) -> None: ...
+
+    @abstractmethod
+    def _file_get(self, ctx, path: str) -> bytes | None: ...
+
+    @abstractmethod
+    def _file_delete(self, ctx, paths: list[str]) -> None: ...
+
+    # ---------- helpers ----------
+    def _db_tenant(self, ctx) -> dict:
+        t = self.tenant(ctx)
+        if not t or not t.get("last_updated_at"):
+            raise NoDatabase()
+        return t
+
+    def has_database(self, ctx) -> bool:
+        t = self.tenant(ctx)
+        return bool(t and t.get("last_updated_at"))
+
+    @staticmethod
+    def _spec(sheet: str) -> schema.SheetSpec:
+        sp = schema.spec(sheet)
+        if sp is None:
+            raise NotFound(f"Unknown sheet '{sheet}'.")
+        return sp
+
+    def _all_rows(self, ctx, tid, meta, sheets=None) -> dict[str, list[dict]]:
+        names = sheets if sheets is not None else list(meta)
+        return {s: self._fetch_rows(ctx, tid, s) for s in names if s in meta}
+
+    @staticmethod
+    def _frames(meta: dict, rows: dict[str, list[dict]]) -> dict[str, pd.DataFrame]:
+        order = sorted(meta, key=lambda s: meta[s]["position"])
+        return {s: rows_to_frame(meta[s]["columns"], rows.get(s, [])) for s in order}
+
+    # ---------- status / load / export ----------
+    def status(self, ctx) -> dict:
+        t = self.tenant(ctx)
+        has = bool(t and t.get("last_updated_at"))
+        counts = {}
+        docs = 0
+        if t and has:
+            meta = self._sheet_meta(ctx, t["id"])
+            counts = {s: meta[s]["row_count"] for s in sorted(meta, key=lambda s: meta[s]["position"])}
+            docs = len(self._doc_list(ctx, t["id"]))
+        return {"has_database": has, "backend": self.backend,
+                "last_updated_at": t.get("last_updated_at") if t else None,
+                "as_of_date": t.get("as_of_date") if t else None,
+                "counts": counts, "documents": docs}
+
+    def load_workbook(self, ctx) -> dict[str, pd.DataFrame]:
+        t = self._db_tenant(ctx)
+        meta = self._sheet_meta(ctx, t["id"])
+        return self._frames(meta, self._all_rows(ctx, t["id"], meta))
+
+    def export_excel(self, ctx) -> bytes:
+        t = self._db_tenant(ctx)
+        sheets = list(self.load_workbook(ctx).items())
+        docs = self._doc_list(ctx, t["id"])
+        if docs:
+            recs = [[d.get(c.lower()) for c in schema.DOCUMENT_COLUMNS] for d in docs]
+            sheets.append((schema.DOCUMENTS_SHEET,
+                           pd.DataFrame(recs, columns=schema.DOCUMENT_COLUMNS)))
+        return write_workbook(sheets)
+
+    # ---------- preview / save ----------
+    def _diff(self, file: dict, db_rows: dict[str, list[dict]]) -> dict:
+        """file = {sheet: {"columns": [...], "rows": [...]}} (encoded)."""
+        sheets, conflicts, report = {}, [], []
+        for sheet, f in file.items():
+            sp = schema.BY_NAME[sheet]
+            db_index = {r["key"]: r for r in db_rows.get(sheet, [])}
+            seen: dict[tuple, int] = {}
+            new = changed = unchanged = 0
+            for r in f["rows"]:
+                k = r["key"]
+                if k in seen:
+                    report.append(checks.item(
+                        "K01", "error", sheet, key_str(k),
+                        message=f"Duplicate key {key_dict(sp, k)} in the file (rows "
+                                f"{seen[k] + 2} and {r['row_no'] + 2}); a key must be unique."))
+                    continue
+                seen[k] = r["row_no"]
+                if not sp.by_position and all(p == "" for p in k):
+                    report.append(checks.item(
+                        "K01", "error", sheet, "", message=f"Row {r['row_no'] + 2} has an empty "
+                        f"key ({', '.join(sp.keys)})."))
+                    continue
+                d = db_index.get(k)
+                if d is None:
+                    new += 1
+                    continue
+                diffs = [{"field": c, "file_value": plain_cell(r["data"].get(c)),
+                          "db_value": plain_cell(d["data"].get(c))}
+                         for c in f["columns"] if not same(r["data"].get(c), d["data"].get(c))]
+                if not diffs:
+                    unchanged += 1
+                    continue
+                changed += 1
+                for x in diffs:      # one conflict item per differing field
+                    conflicts.append({"sheet": sheet, "key": key_str(k), "key_values": key_dict(sp, k),
+                                      **x})
+                for x in diffs:
+                    report.append(checks.item(
+                        "X01", "conflict", sheet, key_str(k), x["field"], x["file_value"],
+                        x["db_value"], f"{sheet} {key_str(k)}: {x['field']} is "
+                        f"'{x['file_value']}' in the file but '{x['db_value']}' in the database."))
+            missing = [k for k in db_index if k not in seen]
+            if missing:
+                report.append(checks.item(
+                    "X02", "info", sheet, "; ".join(key_str(k) for k in missing[:_X02_SAMPLE]),
+                    message=f"{len(missing)} {sheet} row(s) are in the database but not in the "
+                            f"file — kept (a partial upload never deletes)."))
+            sheets[sheet] = {"new": new, "changed": changed, "unchanged": unchanged,
+                             "db_only": len(missing),
+                             "columns_added": []}
+        return {"sheets": sheets, "conflicts": conflicts, "report": report}
+
+    @staticmethod
+    def _encode_file(file_wb: dict[str, pd.DataFrame]) -> dict:
+        out = {}
+        for name, df in file_wb.items():
+            sp = schema.spec(name)
+            if sp is None or df is None:
+                continue
+            out[sp.name] = {"columns": [str(c) for c in df.columns],
+                            "rows": frame_to_rows(sp, df)}
+        return out
+
+    @staticmethod
+    def _merge_rows(sp: schema.SheetSpec, rows: dict, cols: list, file_rows: list[dict],
+                    file_cols: list[str], decide) -> tuple[list[dict], list[str]]:
+        """THE merge rule, shared by Excel save and in-app edits: new key → insert
+        (appended after the last row, or at its file position into an empty sheet);
+        same key + different value → the file/edit values win only if ``decide(sheet,
+        key)``; columns the file doesn't carry keep the database value; rows missing
+        from the file are untouched. Mutates ``rows``; returns (upserts, columns)."""
+        cols = list(cols) + [c for c in file_cols if c not in cols]
+        empty = not rows
+        next_no = max([r["row_no"] for r in rows.values()] + [-1]) + 1
+        ups, seen = [], set()
+        for r in file_rows:
+            k = r["key"]
+            if k in seen or (not sp.by_position and all(p == "" for p in k)):
+                continue
+            seen.add(k)
+            d = rows.get(k)
+            if d is None:
+                no = r["row_no"] if empty else next_no
+                next_no = max(next_no, no) + 1
+                nr = {"key": k, "row_no": no, "data": dict(r["data"])}
+            else:
+                if all(same(r["data"].get(c), d["data"].get(c)) for c in file_cols):
+                    continue
+                if not decide(sp.name, k):
+                    continue
+                nr = {"key": k, "row_no": d["row_no"], "data": {**d["data"], **r["data"]}}
+            rows[k] = nr
+            ups.append(nr)
+        return ups, cols
+
+    def _file_mutators(self, file: dict, decide) -> dict:
+        def mk(f):
+            def mutate(sp, rows, cols):
+                ups, cols = self._merge_rows(sp, rows, cols, f["rows"], f["columns"], decide)
+                return ups, [], cols
+            return mutate
+        return {sheet: mk(f) for sheet, f in file.items()}
+
+    def preview(self, ctx, file_wb: dict[str, pd.DataFrame], ignored: list[str] | None = None) -> dict:
+        file = self._encode_file(file_wb)
+        if not file:
+            raise Invalid("The workbook has no sheet that can be stored.",
+                          sheets=sorted(file_wb))
+        t = self.tenant(ctx)
+        has = bool(t and t.get("last_updated_at"))
+        meta = self._sheet_meta(ctx, t["id"]) if has else {}
+        db_rows = self._all_rows(ctx, t["id"], meta, list(file)) if has else {}
+        diff = self._diff(file, db_rows)
+        report = diff["report"]
+        if has:   # X01/X02 wording from track A's compare_workbooks when available
+            stored = {s: df for s, df in file_wb.items() if schema.spec(s) is not None}
+            ext = checks.compare(stored, self._frames({s: meta[s] for s in file if s in meta}, db_rows))
+            if ext is not None:
+                report = [r for r in report if r["code"] not in ("X01", "X02")] + ext
+        # consistency of what the database would hold with every file value taken — the
+        # same write path as /db/save and the Data editor, as a dry run
+        try:
+            dry = self._write(ctx, self._file_mutators(file, lambda s, k: True), dry_run=True,
+                              create_name="")
+            report += [r for r in dry["report"] if r["code"] not in ("X01", "X02")]
+        except Invalid as e:
+            report += [r for r in e.extra.get("report", []) if r["code"] not in ("X01", "X02")]
+        with self._plock:
+            self._pending[ctx.user_id] = {"file": file, "at": _now()}
+        changes = [{"sheet": s, **c} for s, c in diff["sheets"].items()]
+        return {"has_database": has, "changes": changes, "sheets": diff["sheets"],
+                "conflicts": diff["conflicts"], "report": report,
+                "blocking": len(checks.blocking(report)), "ignored_sheets": list(ignored or [])}
+
+    def discard_preview(self, ctx) -> None:
+        with self._plock:
+            self._pending.pop(ctx.user_id, None)
+
+    def has_preview(self, ctx) -> bool:
+        return ctx.user_id in self._pending
+
+    def _decider(self, resolutions: list[dict], conflicts: list[dict]):
+        take_all, take_all_sheets, per_row = False, set(), {}
+        for i, r in enumerate(resolutions or []):
+            if not isinstance(r, dict):
+                raise BadRequest(f"resolutions[{i}] must be an object.")
+            choice = str(r.get("choice", "")).strip().lower()
+            choice = _ALIASES.get(choice, choice)
+            if choice not in CHOICES:
+                raise BadRequest(f"resolutions[{i}].choice must be one of {', '.join(CHOICES)} "
+                                 f"(or database / file).")
+            sheet = r.get("sheet")
+            sp = schema.spec(sheet) if sheet else None
+            if sheet and sp is None:
+                raise BadRequest(f"resolutions[{i}]: unknown sheet '{sheet}'.")
+            if choice == "take_all_file":
+                if sp is None:
+                    take_all = True
+                else:
+                    take_all_sheets.add(sp.name)
+                continue
+            if sp is None:
+                raise BadRequest(f"resolutions[{i}]: sheet is required for '{choice}'.")
+            k = normalize_key(sp, r.get("key"))
+            if k is None:
+                raise BadRequest(f"resolutions[{i}]: key does not match {sp.name} key "
+                                 f"({', '.join(sp.keys)}).")
+            per_row[(sp.name, k)] = choice == "take_file"
+        unresolved = []
+        for c in conflicts:
+            sp = schema.BY_NAME[c["sheet"]]
+            k = normalize_key(sp, c["key_values"])
+            if not (take_all or c["sheet"] in take_all_sheets or (c["sheet"], k) in per_row):
+                unresolved.append(c)
+
+        def decide(sheet, key):
+            if (sheet, key) in per_row:
+                return per_row[(sheet, key)]
+            return take_all or sheet in take_all_sheets
+        return decide, unresolved
+
+    def save(self, ctx, resolutions: list[dict] | None = None, tenant_name: str = "") -> dict:
+        with self._plock:
+            pending = self._pending.get(ctx.user_id)
+        if pending is None:
+            raise Conflict("Nothing to save: upload a workbook to /db/preview first.")
+        file = pending["file"]
+        t = self.tenant(ctx)
+        has = bool(t and t.get("last_updated_at"))
+        meta = self._sheet_meta(ctx, t["id"]) if has else {}
+        db_rows = self._all_rows(ctx, t["id"], meta, list(file)) if has else {}
+        diff = self._diff(file, {s: db_rows.get(s, []) for s in file})
+        dup = [r for r in diff["report"] if r["code"] == "K01"]
+        if dup:
+            raise Invalid("Errors must be fixed before saving to the database.", report=dup)
+        decide, unresolved = self._decider(resolutions or [], diff["conflicts"])
+        if unresolved:
+            raise Conflict("Some rows differ between the file and the database: choose "
+                           "keep_db / take_file (per row) or take_all_file.",
+                           unresolved=unresolved)
+        try:
+            out = self._write(ctx, self._file_mutators(file, decide), action="save",
+                              create_name=tenant_name or "My workspace")
+        except Invalid as e:
+            raise Invalid("Errors must be fixed before saving to the database.", **e.extra)
+        summary = {}
+        for c in out["changes"]:
+            s_ = summary.setdefault(c["sheet"], {"inserted": 0, "updated": 0})
+            if c["action"] in ("insert", "update"):
+                s_[{"insert": "inserted", "update": "updated"}[c["action"]]] += 1
+        for sheet in file:
+            summary.setdefault(sheet, {"inserted": 0, "updated": 0})
+        self.discard_preview(ctx)
+        return {"ok": True, "last_updated_at": out["at"], "saved": summary, "report": out["report"]}
+
+    # ---------- erase ----------
+    def erase(self, ctx, confirm) -> dict:
+        if confirm != "ERASE":
+            raise BadRequest('Type ERASE to confirm: body {"confirm": "ERASE"}.')
+        t = self._db_tenant(ctx)
+        tid = t["id"]
+        paths = [d["file_path"] for d in self._doc_list(ctx, tid) if d.get("file_path")]
+        if paths:
+            self._file_delete(ctx, paths)
+        self._erase_rows(ctx, tid)
+        self.discard_preview(ctx)
+        return {"ok": True, "erased": True, "files_deleted": len(paths)}
+
+    # ---------- table CRUD (Data editor) ----------
+    def table_get(self, ctx, sheet, limit: int | None = None, offset: int = 0) -> dict:
+        sp = self._spec(sheet)
+        t = self._db_tenant(ctx)
+        meta = self._sheet_meta(ctx, t["id"])
+        m = meta.get(sp.name)
+        rows = sorted(self._fetch_rows(ctx, t["id"], sp.name), key=lambda r: r["row_no"]) if m else []
+        stored_cols = m["columns"] if m else []
+        cols = stored_cols + [c for c in schema.columns(sp.name) if c not in stored_cols]
+        lists = None
+        if "_Lists" in meta:
+            lists = rows_to_frame(meta["_Lists"]["columns"], self._fetch_rows(ctx, t["id"], "_Lists"))
+        page = rows[offset: offset + limit if limit else None]
+        return {"sheet": sp.name, "key": list(sp.keys), "keys": list(sp.keys), "columns": cols,
+                "enums": schema.enums(sp.name, lists), "total": len(rows),
+                "rows": [{"_key": key_dict(sp, r["key"]),
+                          **{c: plain_cell(r["data"].get(c)) for c in cols}} for r in page]}
+
+    @staticmethod
+    def _coerce(rows: list[dict], col: str, v):
+        """Editor value (JSON) → stored cell, typed like the column's existing cells."""
+        if isinstance(v, str) and v.strip() == "":
+            return None
+        if v is None or not isinstance(v, str):
+            return encode_cell(v)
+        kinds = {type(decode_cell(r["data"].get(col))).__name__ for r in rows[:200]
+                 if r["data"].get(col) is not None}
+        if "Timestamp" in kinds:
+            ts = pd.to_datetime(v, errors="coerce")
+            if not pd.isna(ts):
+                return encode_cell(ts)
+        if kinds & {"int", "float"}:
+            try:
+                f = float(v)
+                return int(f) if f.is_integer() and kinds == {"int"} else f
+            except ValueError:
+                pass
+        return v
+
+    # ---------- THE write path (Excel save, Data editor, invoices) ----------
+    def _write(self, ctx, mutators: dict, action: str = "edit", detail: dict | None = None,
+               dry_run: bool = False, create_name: str | None = None) -> dict:
+        """Apply ``{sheet: mutate(sp, rows, cols) -> (upserts, deleted keys, cols)}`` as ONE
+        change: consistency-checked (errors the change introduces block it), written,
+        sheet metadata + tenant.last_updated_at updated, audited (old values kept).
+        Every write — Excel save, Data editor CRUD, invoice lines / approval — goes
+        through here. ``create_name`` allows creating the database (first save);
+        ``dry_run`` returns the changes + report without writing."""
+        t = self.tenant(ctx)
+        has = bool(t and t.get("last_updated_at"))
+        if not has and create_name is None:
+            raise NoDatabase()
+        meta = self._sheet_meta(ctx, t["id"]) if has else {}
+        all_rows = self._all_rows(ctx, t["id"], meta) if has else {}
+        before = checks.consistency_checks(self._frames(meta, all_rows)) if meta else []
+        new_meta, merged, plan, changes = dict(meta), dict(all_rows), {}, []
+        for sheet, mutate in mutators.items():
+            sp = schema.BY_NAME[sheet]
+            rows = {r["key"]: r for r in all_rows.get(sheet, [])}
+            old_rows = dict(rows)
+            cols = list(meta[sheet]["columns"]) if sheet in meta else []
+            ups, dels, cols = mutate(sp, rows, cols)
+            for k in dels:
+                rows.pop(k, None)
+                changes.append({"sheet": sheet, "key": key_str(k), "action": "delete", "fields": {}})
+            for r in ups:
+                rows[r["key"]] = r
+                old = old_rows.get(r["key"])
+                fields = {c: {"old": plain_cell(old["data"].get(c)) if old else None,
+                              "new": plain_cell(r["data"].get(c))}
+                          for c in r["data"] if old is None or not same(old["data"].get(c), r["data"].get(c))}
+                changes.append({"sheet": sheet, "key": key_str(r["key"]),
+                                "action": "update" if old else "insert", "fields": fields})
+            pos = meta[sheet]["position"] if sheet in meta else \
+                max([m["position"] for m in new_meta.values()] + [-1]) + 1
+            new_meta[sheet] = {"position": pos, "columns": cols, "row_count": len(rows)}
+            merged[sheet] = list(rows.values())
+            plan[sheet] = (ups, dels)
+        after = checks.consistency_checks(self._frames(new_meta, merged))
+        sig = lambda r: (r.get("code"), r.get("sheet"), str(r.get("key")), r.get("field"))  # noqa: E731
+        old = {sig(r) for r in checks.blocking(before)}
+        new_errs = [r for r in checks.blocking(after) if sig(r) not in old]
+        if new_errs:
+            raise Invalid("This change would introduce errors.", report=after)
+        if dry_run:
+            return {"ok": True, "dry_run": True, "changes": changes, "report": after}
+        if t is None:
+            t = self._create_tenant(ctx, create_name or "My workspace")
+        tid = t["id"]
+        out_rows = []
+        for sheet, (ups, dels) in plan.items():
+            if dels:
+                self._delete_rows(ctx, tid, sheet, dels)
+            if ups:
+                self._upsert_rows(ctx, tid, sheet, ups)
+            m = new_meta[sheet]
+            if m != meta.get(sheet):
+                self._put_sheet_meta(ctx, tid, sheet, m["position"], m["columns"], m["row_count"])
+            sp = schema.BY_NAME[sheet]
+            out_rows += [{"_sheet": sheet, "_key": key_dict(sp, r["key"]),
+                          **{c: plain_cell(r["data"].get(c)) for c in m["columns"]}} for r in ups]
+        at = _now()
+        self._update_tenant(ctx, tid, {"last_updated_at": at, "as_of_date": _as_of(merged)})
+        if detail is None:
+            detail = {"changes": [
+                {"sheet": c["sheet"], "key": c["key"], "action": c["action"],
+                 **({"old": {f: v["old"] for f, v in c["fields"].items()}} if c["action"] == "update" else {})}
+                for c in changes[:2000]], "total": len(changes)}
+        self._audit(ctx, tid, action, json.dumps(detail, default=str))
+        return {"ok": True, "at": at, "changes": changes, "report": after, "rows": out_rows}
+
+    def _edit(self, ctx, sheet, mutate) -> dict:
+        sp = self._spec(sheet)
+        return self._write(ctx, {sp.name: mutate})
+
+    def upsert_records(self, ctx, records: dict[str, list[dict]], action: str = "edit",
+                       dry_run: bool = False) -> dict:
+        """Insert-or-merge plain row dicts by key into several sheets (same merge rule)."""
+        def mk(recs):
+            def mutate(sp, rows, cols):
+                file_rows, fcols = [], []
+                for i, rec in enumerate(recs):
+                    r, fcols = self._build_row(sp, rows, fcols, rec, None, i)
+                    file_rows.append(r)
+                ups, cols = self._merge_rows(sp, rows, cols, file_rows, fcols, lambda s, k: True)
+                return ups, [], cols
+            return mutate
+        return self._write(ctx, {schema.BY_NAME[s].name: mk(r) for s, r in records.items() if r},
+                           action=action, dry_run=dry_run)
+
+    def _build_row(self, sp, rows, cols, values: dict, base: dict | None, row_no: int,
+                   position_key: str | None = None):
+        if not isinstance(values, dict):
+            raise BadRequest("row must be an object {column: value}.")
+        existing = list(rows.values())
+        data = dict(base or {})
+        for c, v in values.items():
+            if c == "_key":
+                continue
+            data[str(c)] = self._coerce(existing, str(c), v)
+        cols = cols + [str(c) for c in values if c != "_key" and str(c) not in cols]
+        k = (position_key,) if sp.by_position else row_key(sp, data, row_no)
+        if not sp.by_position and all(p == "" for p in k):
+            raise Invalid(f"{sp.name}: key columns {', '.join(sp.keys)} are required.")
+        return {"key": k, "row_no": row_no, "data": data}, cols
+
+    def table_insert(self, ctx, sheet, values: dict) -> dict:
+        def mutate(sp, rows, cols):
+            pk = str(max([int(k[0]) for k in rows] + [-1]) + 1) if sp.by_position else None
+            r, fcols = self._build_row(sp, rows, [], values, None, 0, pk)
+            if r["key"] in rows:
+                raise Conflict(f"{sp.name} already has a row {key_dict(sp, r['key'])}.")
+            ups, cols = self._merge_rows(sp, rows, cols, [r], fcols, lambda s, k: True)
+            return ups, [], cols
+        return self._edit(ctx, sheet, mutate)
+
+    def table_update(self, ctx, sheet, values: dict, key=None) -> dict:
+        def mutate(sp, rows, cols):
+            src = key if key is not None else (
+                values.get("_key") if isinstance(values, dict) and "_key" in values else values)
+            k = normalize_key(sp, src) if src is not None else None
+            if k is None or k not in rows:
+                raise NotFound(f"{sp.name}: no row with key {src}.")
+            old = rows[k]
+            r, fcols = self._build_row(sp, rows, [], values, old["data"], old["row_no"],
+                                       k[0] if sp.by_position else None)
+            dels = []
+            if r["key"] != k:                      # key change = rename
+                if r["key"] in rows:
+                    raise Conflict(f"{sp.name} already has a row {key_dict(sp, r['key'])}.")
+                rows.pop(k)
+                dels = [k]
+                rows[r["key"]] = {**r, "data": {}}
+            ups, cols = self._merge_rows(sp, rows, cols, [r], list(r["data"]), lambda s, k_: True)
+            return ups, dels, cols
+        return self._edit(ctx, sheet, mutate)
+
+    def table_delete(self, ctx, sheet, key) -> dict:
+        def mutate(sp, rows, cols):
+            k = normalize_key(sp, key)
+            if k is None or k not in rows:
+                raise NotFound(f"{sp.name}: no row with key {key}.")
+            return [], [k], cols
+        return self._edit(ctx, sheet, mutate)
+
+    # ---------- documents ----------
+    def doc_put(self, ctx, data: bytes, file_name: str, content_type: str, meta: dict) -> dict:
+        t = self._db_tenant(ctx)
+        tid = t["id"]
+        kind = str(meta.get("kind") or "Other").strip().title()
+        if kind not in schema.DOCUMENT_KINDS:
+            raise BadRequest(f"kind must be one of {', '.join(schema.DOCUMENT_KINDS)}.")
+        doc_id = str(uuid.uuid4())
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", file_name or "document")[-120:] or "document"
+        path = f"{tid}/{kind.lower()}/{doc_id}/{safe}"
+        doc = {"doc_id": doc_id, "kind": kind, "file_path": path, "file_name": file_name or safe,
+               "content_type": content_type or "application/octet-stream",
+               "size_bytes": len(data), "lease_id": meta.get("lease_id") or None,
+               "asset_id": meta.get("asset_id") or None, "year": meta.get("year"),
+               "month": meta.get("month"), "uploaded_at": _now(), "extraction_status": "none",
+               "status": "uploaded",
+               "notes": meta.get("notes") or None}
+        self._file_put(ctx, path, data, doc["content_type"])
+        try:
+            self._doc_insert(ctx, tid, doc)
+        except Exception:
+            self._file_delete(ctx, [path])
+            raise
+        self._audit(ctx, tid, "document_added", json.dumps({"doc_id": doc_id, "kind": kind,
+                                                            "file_name": doc["file_name"]}))
+        return doc
+
+    def doc_list(self, ctx) -> list[dict]:
+        t = self.tenant(ctx)
+        if not t or not t.get("last_updated_at"):
+            return []
+        return sorted(self._doc_list(ctx, t["id"]), key=lambda d: d.get("uploaded_at") or "")
+
+    def doc_get(self, ctx, doc_id: str) -> dict:
+        t = self._db_tenant(ctx)
+        d = self._doc_get(ctx, t["id"], str(doc_id))
+        if d is None:
+            raise NotFound("Document not found.")
+        return d
+
+    def doc_file(self, ctx, doc_id: str) -> tuple[bytes, dict]:
+        d = self.doc_get(ctx, doc_id)
+        data = self._file_get(ctx, d["file_path"])
+        if data is None:
+            raise NotFound("Document file not found.")
+        return data, d
+
+    def doc_update(self, ctx, doc_id: str, fields: dict) -> dict:
+        t = self._db_tenant(ctx)
+        self.doc_get(ctx, doc_id)
+        self._doc_update(ctx, t["id"], str(doc_id), fields)
+        return self.doc_get(ctx, doc_id)
+
+    def doc_delete(self, ctx, doc_id: str) -> dict:
+        t = self._db_tenant(ctx)
+        d = self.doc_get(ctx, doc_id)
+        self._file_delete(ctx, [d["file_path"]])
+        self._doc_delete(ctx, t["id"], d["doc_id"])
+        self._audit(ctx, t["id"], "document_deleted", json.dumps({"doc_id": d["doc_id"]}))
+        return {"ok": True}
+
+    def invoice_lines(self, ctx, doc_id: str) -> list[dict]:
+        t = self._db_tenant(ctx)
+        d = self.doc_get(ctx, doc_id)
+        rows = sorted(self._fetch_rows(ctx, t["id"], "Invoice_Lines"), key=lambda r: r["row_no"])
+        return [{c: plain_cell(v) for c, v in r["data"].items()} for r in rows
+                if canon(r["data"].get("Doc_ID")) == d["doc_id"]]
+
+    def save_invoice_lines(self, ctx, doc_id: str, lines: list[dict], header: dict | None = None) -> dict:
+        """Replace the Invoice_Lines of one document (Approved = FALSE) and move it to
+        pending_approval. Unapproved lines only feed the reconciliation — never the
+        calculations. An approved invoice cannot be changed."""
+        d = self.doc_get(ctx, doc_id)
+        if d.get("status") in schema.APPROVED_STATUSES:
+            raise Conflict("This invoice is already approved.")
+        if not isinstance(lines, list) or not all(isinstance(x, dict) for x in lines):
+            raise BadRequest("lines must be a list of objects.")
+        t = self._db_tenant(ctx)
+
+        def mutate(sp_, rows, cols):
+            dels = [k for k, r in rows.items() if canon(r["data"].get("Doc_ID")) == d["doc_id"]]
+            cols = cols + [c for c in schema.INVOICE_LINE_COLUMNS if c not in cols]
+            remaining = [r for k, r in rows.items() if k not in set(dels)]
+            no = max([r["row_no"] for r in remaining] + [-1]) + 1
+            ups = []
+            for i, line in enumerate(lines, start=1):
+                if "allocation_confidence" in line and "Allocation_Confidence" not in line:
+                    line = {**line, "Allocation_Confidence": line["allocation_confidence"]}
+                vals = {c: line.get(c) for c in schema.INVOICE_LINE_COLUMNS if c in line}
+                vals["Doc_ID"] = d["doc_id"]
+                vals["Approved"] = False
+                if is_blank(vals.get("Line_No")):
+                    vals["Line_No"] = i
+                r, cols = self._build_row(sp_, {k: rows[k] for k in rows}, cols, vals, None, no + i - 1)
+                if r["key"] in {u["key"] for u in ups}:
+                    raise Invalid(f"Duplicate Line_No {vals['Line_No']} in the lines.")
+                ups.append(r)
+            return ups, [k for k in dels if k not in {u["key"] for u in ups}], cols
+        out = self._edit(ctx, "Invoice_Lines", mutate)
+        fields = {"extraction_status": "reviewed", "status": "pending_approval"}
+        for k in ("invoice_no", "invoice_date", "lessor", "currency", "total_amount", "extraction_status"):
+            if header and header.get(k) not in (None, ""):
+                fields[k] = header[k]
+        if "invoice_date" in fields:      # a date column in Postgres: ISO or nothing
+            raw = str(fields["invoice_date"]).strip()
+            iso = len(raw) >= 10 and raw[4:5] == "-"
+            ts = pd.to_datetime(raw, errors="coerce", dayfirst=not iso)
+            fields["invoice_date"] = None if pd.isna(ts) else ts.strftime("%Y-%m-%d")
+        self._doc_update(ctx, t["id"], d["doc_id"], fields)
+        self.notify(ctx, {"id": f"invoice_pending_approval:{d['doc_id']}", "kind": "invoice_pending_approval",
+                          "severity": "info", "lease_id": d.get("lease_id"), "asset_id": d.get("asset_id"),
+                          "doc_id": d["doc_id"],
+                          "title": f"Invoice {fields.get('invoice_no') or d.get('invoice_no') or d.get('file_name')} "
+                                   f"waiting for approval",
+                          "message": f"{len(lines)} line(s) read; review the allocation and approve or reject."})
+        return {**out, "lines": len(lines), "status": "pending_approval"}
+
+    def approve_invoice(self, ctx, doc_id: str, post_to_ledger: bool = True, apply: bool = True,
+                        differences: list[dict] | None = None, acknowledge: bool = False,
+                        cashflows=None) -> dict:
+        """Approval (SCHEMA §7.1 step 6): lines → Approved, invoiced MR amounts →
+        MR_Ledger (moves the MR balance per component). Utilisation is NEVER changed.
+        ``apply=False`` = the approval preview. With differences, ``acknowledge`` is
+        required and the status becomes approved_with_difference."""
+        from fleet_erp.store import invoices
+        d = self.doc_get(ctx, doc_id)
+        if d.get("status") in schema.APPROVED_STATUSES:
+            raise Conflict("This invoice is already approved.")
+        lines = self.invoice_lines(ctx, doc_id)
+        if not lines:
+            raise Invalid("The invoice has no lines: read it or enter its lines first.")
+        unallocated = [ln for ln in lines if str(ln.get("Line_Type") or "Other") != "Other"
+                       and (is_blank(ln.get("Lease_ID")) or str(ln.get("Allocation") or "") == "unallocated")]
+        wb = self.load_workbook(ctx)
+        ledger = invoices.approval_ledger_rows(lines, wb, cashflows) if post_to_ledger else []
+        diffs = list(differences or [])
+        status = "approved_with_difference" if diffs else "approved"
+        records = {"Invoice_Lines": [{**ln, "Approved": True} for ln in lines]}
+        if ledger:
+            records["MR_Ledger"] = ledger
+        base = {"doc_id": d["doc_id"], "status_after": status, "post_to_ledger": bool(post_to_ledger),
+                "ledger": invoices.ledger_view(ledger), "ledger_rows": ledger,
+                "balances": invoices.balances(ledger, wb), "flagged": len(diffs),
+                "differences": diffs, "unallocated": unallocated}
+        if not apply:
+            res = self.upsert_records(ctx, records, dry_run=True)
+            return {**base, "changes": res["changes"], "report": res["report"], "applied": False}
+        if unallocated:
+            raise Invalid("Allocate every line (lease / event / unit) before approving.",
+                          unallocated=unallocated)
+        if diffs and not acknowledge:
+            raise Invalid(f"The invoice has {len(diffs)} difference(s) against the calculation: "
+                          "approve with acknowledge_differences = true.", flagged=len(diffs),
+                          differences=diffs)
+        res = self.upsert_records(ctx, records, action="invoice_approved")
+        t = self._db_tenant(ctx)
+        self._doc_update(ctx, t["id"], d["doc_id"], {"status": status, "approved_by": ctx.user_id,
+                                                     "approved_at": _now(), "reject_reason": None})
+        self._resolve_pending(ctx, d)
+        if diffs:      # stays flagged permanently — never auto-cleared
+            self.notify(ctx, {"id": f"invoice_difference:{d['doc_id']}", "kind": "invoice_difference",
+                              "severity": "warning", "lease_id": d.get("lease_id"),
+                              "asset_id": d.get("asset_id"), "doc_id": d["doc_id"],
+                              "title": f"Invoice {d.get('invoice_no') or d.get('file_name')} approved "
+                                       f"with {len(diffs)} difference(s)",
+                              "message": "; ".join(str(x.get("message") or x.get("key") or "")
+                                                   for x in diffs[:5])})
+        return {**base, "changes": res["changes"], "report": res["report"], "applied": True,
+                "status": status}
+
+    def _resolve_pending(self, ctx, d):
+        t = self._db_tenant(ctx)
+        nid = f"invoice_pending_approval:{d['doc_id']}"
+        if any(n["id"] == nid for n in self._notif_list(ctx, t["id"])):
+            self._notif_update(ctx, t["id"], nid, {"dismissed_at": _now()})
+
+    def reject_invoice(self, ctx, doc_id: str, reason: str) -> dict:
+        d = self.doc_get(ctx, doc_id)
+        if d.get("status") in schema.APPROVED_STATUSES:
+            raise Conflict("This invoice is already approved.")
+        if not str(reason or "").strip():
+            raise BadRequest("A reason is required to reject an invoice.")
+        t = self._db_tenant(ctx)
+        self._doc_update(ctx, t["id"], d["doc_id"], {"status": "rejected", "reject_reason": str(reason).strip()})
+        self._resolve_pending(ctx, d)
+        self._audit(ctx, t["id"], "invoice_rejected", json.dumps({"doc_id": d["doc_id"], "reason": reason}))
+        return {"ok": True, "status": "rejected", "doc_id": d["doc_id"]}
+
+    # ---------- notifications ----------
+    def notifications(self, ctx) -> list[dict]:
+        t = self.tenant(ctx)
+        if not t or not t.get("last_updated_at"):
+            return []
+        return self._notif_list(ctx, t["id"])
+
+    def notify(self, ctx, n: dict) -> None:
+        t = self._db_tenant(ctx)
+        n = {**n, "created_at": n.get("created_at") or _now()}
+        existing = {x["id"]: x for x in self._notif_list(ctx, t["id"])}
+        if n["id"] in existing:      # keep read/dismissed state of a re-issued notification
+            n = {**n, "created_at": existing[n["id"]]["created_at"],
+                 "read_at": existing[n["id"]].get("read_at"),
+                 "dismissed_at": existing[n["id"]].get("dismissed_at") if n.get("kind") != "invoice_pending_approval" else None}
+        self._notif_upsert(ctx, t["id"], n)
+
+    def notification_mark(self, ctx, nid: str, what: str, computed: dict | None = None) -> dict:
+        """Mark read / dismissed. A computed (not yet stored) notification is stored first."""
+        t = self._db_tenant(ctx)
+        cur = {x["id"]: x for x in self._notif_list(ctx, t["id"])}
+        if nid not in cur:
+            if computed is None:
+                raise NotFound("Notification not found.")
+            self._notif_upsert(ctx, t["id"], {**{c: computed.get(c) for c in NOTIF_COLS},
+                                              "created_at": computed.get("created_at") or _now()})
+        self._notif_update(ctx, t["id"], nid, {f"{what}_at": _now()})
+        return next(x for x in self._notif_list(ctx, t["id"]) if x["id"] == nid)

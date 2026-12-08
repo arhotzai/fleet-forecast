@@ -19,7 +19,7 @@ import time
 
 import numpy as np
 import pandas as pd
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
@@ -36,6 +36,12 @@ from fleet_erp.technical import engine               # noqa: E402
 from fleet_erp.export.excel import build_workbook     # noqa: E402
 from fleet_erp import market as mkt                    # noqa: E402
 from fleet_erp.market import excel as mkt_excel       # noqa: E402
+from fleet_erp import financial as fin                 # noqa: E402
+from fleet_erp.financial import engine as fin_engine   # noqa: E402
+from fleet_erp.financial import loader as fin_loader   # noqa: E402
+from fleet_erp.financial import reconcile as fin_reconcile  # noqa: E402
+from fleet_erp import consistency                      # noqa: E402
+from fleet_erp import notifications as fin_notify      # noqa: E402
 
 # ───────────────────────── auth + per-user isolation ─────────────────────────
 # Each signed-in user gets their OWN in-memory dataset: nobody sees anyone else's
@@ -96,7 +102,9 @@ def _blank_session() -> dict:
     # market / market_prev: uploaded IBA exports (Market Intelligence); market_cfg: the
     # Settings tab of the uploaded fleet database — all in memory only, wiped by /data/clear.
     return {"ds": None, "ds0": None, "proj": None, "airline": "",
-            "market": None, "market_prev": None, "market_cfg": None}
+            "market": None, "market_prev": None, "market_cfg": None,
+            "fin": None,     # cached finance result (lazy; reset on every data change)
+            "eff": None}     # (id(ds), ds with Unit_Status derived from Event_History)
 
 
 class _UserState:
@@ -168,7 +176,15 @@ app = FastAPI(title="Fleet Forecast API", version="1.0",
               dependencies=[Depends(require_user)])
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_credentials=False,
                    allow_methods=["*"], allow_headers=["*"])
-_SAMPLE = os.path.join(_ROOT, "assets", "SAMPLE_fleet_database.xlsx")
+_SAMPLE = os.path.join(_ROOT, "assets", "FLEET_FORECAST_TEST_DATABASE.xlsx")
+# Guide & Templates downloads (built by scripts/build_release_files.py and docs/guide/build_deck.js)
+_GUIDE_FILES = {
+    "sample": (_SAMPLE, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "template": (os.path.join(_ROOT, "assets", "FLEET_FORECAST_TEMPLATE.xlsx"),
+                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "presentation": (os.path.join(_ROOT, "assets", "FLEET_FORECAST_OVERVIEW.pptx"),
+                     "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+}
 _XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 # last-uploaded workbook, cached so a backend restart doesn't lose the session (gitignored)
 _CACHE = os.path.join(_ROOT, "data", ".session_cache.xlsx")
@@ -406,7 +422,21 @@ def _clean_type(t) -> str:
     return s[:-3].rstrip() if s.endswith(" LG") else s
 
 
+def _effective(ds):
+    """Dataset as the engine sees it: Unit_Status SLSV derived from Event_History (single
+    source of truth, SCHEMA §4). Same object when there is no Event_History."""
+    if ds is None:
+        return None
+    cached = STATE.get("eff")
+    if cached and cached[0] is ds:
+        return cached[1]
+    eff = consistency.apply_derived(ds)
+    STATE["eff"] = (ds, eff)
+    return eff
+
+
 def _status_rows(ds) -> list[dict]:
+    ds = _effective(ds)
     us = ds.get("Unit_Status")
     comp = ds.get("Components")
     evdef = ds.get("Events")
@@ -472,6 +502,7 @@ def _status_rows(ds) -> list[dict]:
 
 
 def _power_units(ds) -> list[dict]:
+    ds = _effective(ds)
     comp = ds.get("Components")
     us = ds.get("Unit_Status")
     llp = ds.get("LLP_Registry")
@@ -633,17 +664,39 @@ def _sheets(ds) -> list[dict]:
             continue
         cols = [str(c) for c in df.columns]
         rows = []
+        if name in fin_loader.FINANCE_SHEETS:
+            # contract sheets: a blank stays blank (blank cap ≠ 0 cap) and rates keep
+            # full precision; dates as YYYY-MM-DD.
+            for _, r in df.iterrows():
+                rows.append([_fin_cell(r[c]) for c in df.columns])
+            out.append({"name": name, "columns": cols, "rows": rows})
+            continue
         for _, r in df.iterrows():
             row = []
             for c in df.columns:
                 v = r[c]
                 if isinstance(v, (int, float, np.integer, np.floating)):
-                    row.append(_num(v, 0))
+                    # a blank number must stay blank: blank Max_Annual_FH / SLSV / limits mean
+                    # "none", and turning them into 0 wiped the projection after Edit Data saves
+                    row.append("" if pd.isna(v) else _num(v, 0))
                 else:
                     row.append(_str(v))
             rows.append(row)
         out.append({"name": name, "columns": cols, "rows": rows})
     return out
+
+
+def _fin_cell(v):
+    if isinstance(v, (pd.Timestamp, np.datetime64)):
+        return _date(v)
+    if isinstance(v, (bool, np.bool_)):
+        return bool(v)
+    if isinstance(v, (int, float, np.integer, np.floating)):
+        if pd.isna(v):
+            return ""
+        f = float(v)
+        return int(f) if f.is_integer() else f
+    return _str(v)
 
 
 def _sheets_to_bytes(sheets) -> bytes:
@@ -904,12 +957,19 @@ async def data_upload(file: UploadFile = File(...)):
     raw = await file.read()
     if not raw:
         raise HTTPException(400, "Empty file.")
+    return _load_session_workbook(raw)
+
+
+def _load_session_workbook(raw: bytes) -> dict:
+    """Load workbook bytes into the CURRENT user's session (the Excel upload path; also
+    used by api/db_routes.py to open the user's saved database)."""
     try:
         ds = load(raw)
-        proj = engine.run(ds)
+        proj = engine.run(consistency.apply_derived(ds))
     except Exception as e:
         raise HTTPException(422, f"Could not process workbook: {e}")
     STATE["ds"], STATE["ds0"], STATE["proj"] = ds, ds, proj
+    STATE["fin"] = None
     _mkt_set_settings(raw)
     fleet = ds.get("Fleet")
     STATE["airline"] = _str(fleet.iloc[0]["Operator"]) if (fleet is not None and not fleet.empty and "Operator" in fleet.columns) else ""
@@ -929,10 +989,11 @@ async def put_sheets(sheets: list[dict]):
     try:
         raw = _sheets_to_bytes(sheets)
         ds = load(raw)
-        proj = engine.run(ds)
+        proj = engine.run(consistency.apply_derived(ds))
     except Exception as e:
         raise HTTPException(422, f"Could not apply edits: {e}")
     STATE["ds"], STATE["proj"] = ds, proj
+    STATE["fin"] = None
     _mkt_set_settings(raw)
     return {"ok": True}
 
@@ -1529,14 +1590,521 @@ def market_insights(body: dict | None = None):
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
 
+# ───────────────────────── Finance (leases: rent / MR / EOL) ─────────────────────────
+# Idle unless the workbook has a Leases sheet. Computed lazily from the session's
+# dataset + projection and cached in the session; /data/upload and PUT /data/sheets
+# reset the cache.
+
+def _fin():
+    ds = _ds()
+    if ds is None:
+        return None
+    res = STATE.get("fin")
+    if res is None:
+        res = fin_engine.run_full(ds, STATE.get("proj"))
+        STATE["fin"] = res
+    return res
+
+
+def _fin_json(v):
+    if v is None:
+        return None
+    if isinstance(v, pd.Timestamp):
+        return None if pd.isna(v) else v.strftime("%Y-%m-%d")
+    if isinstance(v, (np.floating, float)):
+        return None if np.isnan(v) else float(v)
+    if isinstance(v, np.integer):
+        return int(v)
+    if isinstance(v, np.bool_):
+        return bool(v)
+    try:
+        if pd.isna(v):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return v
+
+
+@app.get("/finance/methods")
+def finance_methods(category: str | None = None):
+    """Registry of calculation methods + their parameter schemas (drives the app's forms)."""
+    return fin.methods(category)
+
+
+@app.get("/finance/status")
+def finance_status():
+    res = _fin()
+    if res is None or not res.active:
+        return {"active": False, "leases": [],
+                "issues": [] if res is None else [{"level": l, "message": m} for l, m in res.issues]}
+    leases = [{k: _fin_json(v) for k, v in l.items()} for l in res.model.leases]
+    for l in leases:
+        l["events"] = len([e for e in res.model.lease_events if e["lease_id"] == l["lease_id"]])
+    return {"active": True, "leases": leases,
+            "issues": [{"level": l, "message": m} for l, m in res.issues]}
+
+
+def _month_arg(v: str | None, name: str):
+    if not v:
+        return None
+    t = pd.to_datetime(v if len(v) > 7 else f"{v}-01", errors="coerce")
+    if pd.isna(t):
+        raise HTTPException(400, f"{name} must be YYYY-MM or YYYY-MM-DD")
+    return pd.Timestamp(t).normalize().replace(day=1)
+
+
+def _cashflow_df(lease_id=None, lease=None, asset=None, frm=None, to=None) -> pd.DataFrame:
+    res = _fin()
+    if res is None or not res.active or res.lines.empty:
+        return fin_engine.empty_lines()
+    df = res.lines
+    lid = lease_id or lease
+    if lid:
+        df = df[df["lease_id"] == lid]
+    if asset:
+        df = df[(df["asset_id"] == asset) | (df["unit_id"] == asset)]
+    a, b = _month_arg(frm, "from"), _month_arg(to, "to")
+    if a is not None:
+        df = df[df["month"] >= a]
+    if b is not None:
+        df = df[df["month"] <= b]
+    return df
+
+
+@app.get("/finance/cashflows")
+def finance_cashflows(lease_id: str | None = None, lease: str | None = None, asset_id: str | None = None,
+                      asset: str | None = None,
+                      frm: str | None = Query(None, alias="from"), to: str | None = None):
+    """Monthly cash-flow lines. Filters: lease_id (or lease), asset_id (or asset; asset or unit id),
+    from / to (YYYY-MM, inclusive). Each line also carries the SCHEMA §6 fields year,
+    month_no, period_no, line_type, quantity, balance_after and tag."""
+    df = _cashflow_df(lease_id, lease, asset_id or asset, frm, to)
+    if df.empty:
+        return []
+    out = []
+    for r in df.to_dict("records"):
+        row = {k: _fin_json(v) for k, v in r.items()}
+        m = r.get("month")
+        row["year"] = int(m.year) if isinstance(m, pd.Timestamp) else None
+        row["month_no"] = int(m.month) if isinstance(m, pd.Timestamp) else None
+        row["quantity"] = row.get("units")
+        if row.get("period_no") is not None:
+            row["period_no"] = int(row["period_no"])
+        out.append(row)
+    return out
+
+
+def _recon():
+    """Reconciliation of the workbook's Invoice_Lines against COMPUTED cash flows (MR_Ledger
+    actuals ignored — invoice_reconciliation.md). Cached on the finance result."""
+    ds = _ds()
+    if ds is None:
+        return None
+    inv = ds.get("Invoice_Lines")
+    if inv is None or inv.empty:
+        return None
+    res = _fin()
+    if res is None:
+        return None
+    cached = getattr(res, "_recon", None)
+    if cached is not None:
+        return cached
+    if res.active and res.model.ledger:
+        lines = fin_engine.run_full(ds, STATE.get("proj"), use_ledger=False).lines
+    else:
+        lines = res.lines if res.active else fin_engine.empty_lines()
+    inv = inv.copy()
+    inv.columns = [str(c).strip() for c in inv.columns]
+    out = fin_reconcile.reconcile(inv, lines, lease_events=ds.get("Lease_Events"), leases=ds.get("Leases"))
+    res._recon = out
+    return out
+
+
+@app.get("/consistency")
+def consistency_report():
+    """Consistency report for the session workbook: a list of {code, severity, sheet, key, field,
+    file_value, derived_value, db_value, message}. C01–C08, C11, C12 from the workbook; C10 from
+    the cash-flow engine; C09 from invoice reconciliation. Empty list when nothing is loaded."""
+    ds = _ds()
+    if ds is None:
+        return []
+    items = consistency.check(ds)
+    res = _fin()
+    if res is not None and res.active:
+        items += [_jsonify(f) for f in res.flags]
+    rec = _recon()
+    if rec is not None:
+        items += _jsonify(rec["flags"])
+    return items
+
+
+@app.get("/notifications")
+def notifications(today: str | None = None, days: int = 90):
+    """Notifications computed on the fly (session mode, SCHEMA §7.2): off_lease_gap,
+    escalation_due, adjustment_due, redelivery_due, period_ending, invoice_pending_approval,
+    invoice_difference, consistency_error. Storage / read / dismiss = database mode (track B)."""
+    ds = _ds()
+    if ds is None:
+        return []
+    ref = pd.to_datetime(today, errors="coerce") if today else pd.Timestamp.today()
+    if pd.isna(ref):
+        raise HTTPException(400, "today must be a date (YYYY-MM-DD)")
+    report = consistency_report()
+    res = _fin()
+    lines = res.lines if (res is not None and res.active) else None
+    return _jsonify(fin_notify.build_notifications(ds, lines, report, ref, max(0, min(int(days), 3650))))
+
+
+@app.get("/reconciliation")
+def reconciliation(lease_id: str | None = None, year: int | None = None, month: int | None = None,
+                   lease: str | None = None):
+    """Invoice_Lines (from the workbook) vs calculated cash flows (SCHEMA §7): a list of rows
+    {lease_id, event_id, unit_id, year, month, line_type, invoiced_*, calculated_*, difference,
+    difference_pct, currency, status: matched | invoice_only | calculated_only, flagged,
+    result: OK | C09 | UNMATCHED_INVOICE | NOT_INVOICED, message, …}."""
+    rec = _recon()
+    if rec is None:
+        return []
+    lid = lease_id or lease
+    rows = [r for r in rec["rows"]
+            if (not lid or r["lease_id"] == lid) and (year is None or r["year"] == year)
+            and (month is None or r["month"] == month)]
+    return _jsonify(rows)
+
+
+def _jsonify(v):
+    if isinstance(v, dict):
+        return {k: _jsonify(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_jsonify(x) for x in v]
+    return _fin_json(v)
+
+
+@app.get("/finance/reminders")
+def finance_reminders(days: int = 90, start: str | None = None):
+    """Upcoming escalation / adjustment / redelivery dates within `days` of `start`
+    (default today)."""
+    res = _fin()
+    if res is None or not res.active:
+        return []
+    ref = pd.to_datetime(start, errors="coerce") if start else pd.Timestamp.today()
+    if pd.isna(ref):
+        raise HTTPException(400, "start must be a date (YYYY-MM-DD)")
+    return fin_engine.reminders(res.model, ref, max(0, min(int(days), 3650)))
+
+
+# ── Leases tab: read / upsert / delete contract rows in the session workbook ──
+# Finance-only edits change STATE["ds"] sheets (a new Dataset object — the original
+# upload in STATE["ds0"] is left as it was) and reset the finance cache. The technical
+# projection (STATE["proj"]) is NOT re-run: finance sheets are not projection inputs.
+
+_FIN_KINDS = ("AIRCRAFT", "ENGINE", "APU")
+
+
+def _fin_records(df) -> list[dict]:
+    if df is None or df.empty:
+        return []
+    return [{str(k): _fin_cell(v) for k, v in r.items()} for r in df.to_dict("records")]
+
+
+_KIND_OF = {"AIRFRAME": "AIRCRAFT", "AIRCRAFT": "AIRCRAFT", "ENGINE": "ENGINE", "APU": "APU"}
+
+
+def _fin_assets(ds) -> dict:
+    """Assets per kind, their types, and the Event_IDs that apply to each asset / type."""
+    assets = {k: [] for k in _FIN_KINDS}
+    utype: dict[str, tuple[str, str]] = {}      # asset -> (Unit_Type, Unit_Kind)
+
+    def add(kind, aid, ut=None, uk=None):
+        aid = _str(aid)
+        if not aid:
+            return
+        if aid not in assets[kind]:
+            assets[kind].append(aid)
+        if ut and aid not in utype:
+            utype[aid] = (ut, uk)
+
+    fleet = ds.get("Fleet")
+    if fleet is not None and not fleet.empty and "Tail" in fleet.columns:
+        for r in fleet.to_dict("records"):
+            ak = _str(r.get("Asset_Kind")).upper()
+            if ak in ("ENGINE", "APU"):           # leased spare rows (rent tracking)
+                add(ak, r.get("Tail"))
+                continue
+            add("AIRCRAFT", r.get("Tail"), _str(r.get("Aircraft_Family")), "AIRFRAME")
+            for col, k in (("LHENG_ESN", "ENGINE"), ("RHENG_ESN", "ENGINE"), ("APU_SN", "APU")):
+                add(k, r.get(col))
+    comp = ds.get("Components")
+    if comp is not None and not comp.empty:
+        idc = "Component_ID" if "Component_ID" in comp.columns else "Unit_ID"
+        for r in comp.to_dict("records"):
+            uk = _str(r.get("Unit_Kind")).upper()
+            if uk in ("ENGINE", "APU"):
+                add(uk, r.get(idc), _str(r.get("Unit_Type")), uk)
+    by_type: dict[tuple[str, str], list[str]] = {}
+    ev = ds.get("Events")
+    if ev is not None and not ev.empty:
+        for r in ev.to_dict("records"):
+            key = (_str(r.get("Unit_Type")), _str(r.get("Unit_Kind")).upper())
+            eid = _str(r.get("Event_ID"))
+            if eid and eid not in by_type.setdefault(key, []):
+                by_type[key].append(eid)
+    llp_units = set()
+    llp = ds.get("LLP_Registry")
+    if llp is not None and not llp.empty and "Unit_ID" in llp.columns:
+        llp_units = {_str(u) for u in llp["Unit_ID"]}
+    us = ds.get("Unit_Status")
+    per_unit: dict[str, list[str]] = {}
+    if us is not None and not us.empty and {"Unit_ID", "Event_ID"} <= set(us.columns):
+        for u, e in zip(us["Unit_ID"], us["Event_ID"]):
+            per_unit.setdefault(_str(u), []).append(_str(e))
+    events: dict[str, list[str]] = {}
+    for k, ids in assets.items():
+        for a in ids:
+            lst = list(by_type.get(utype.get(a, ("", "")), []))
+            for e in per_unit.get(a, []):
+                if e and e not in lst:
+                    lst.append(e)
+            if k in ("ENGINE", "APU") and a in llp_units and "LLP" not in lst:
+                lst.append("LLP")
+            events[a] = lst
+
+    # types per kind (Unit_Types, Events, Fleet families) + events per type
+    types = {k: [] for k in _FIN_KINDS}
+
+    def add_type(uk, ut):
+        k = _KIND_OF.get(_str(uk).upper())
+        ut = _str(ut)
+        if k and ut and ut not in types[k]:
+            types[k].append(ut)
+
+    llp_types = set()
+    utt = ds.get("Unit_Types")
+    if utt is not None and not utt.empty:
+        for r in utt.to_dict("records"):
+            add_type(r.get("Unit_Kind"), r.get("Unit_Type"))
+            if _str(r.get("LLP_Link_To_Event")) and _KIND_OF.get(_str(r.get("Unit_Kind")).upper()) in ("ENGINE", "APU"):
+                llp_types.add(_str(r.get("Unit_Type")))
+    for (ut, uk) in by_type:
+        add_type(uk, ut)
+    for a, (ut, uk) in utype.items():
+        add_type(uk, ut)
+        if a in llp_units and _KIND_OF.get(uk) in ("ENGINE", "APU"):
+            llp_types.add(ut)
+    events_by_type: dict[str, list[str]] = {}
+    for (ut, uk), ids in by_type.items():
+        lst = events_by_type.setdefault(ut, [])
+        lst += [e for e in ids if e not in lst]
+    for ut in llp_types:
+        lst = events_by_type.setdefault(ut, [])
+        if "LLP" not in lst:
+            lst.append("LLP")
+    for k in types:
+        types[k].sort()
+    return {"assets": assets, "eventsByAsset": events,
+            "assetTypes": {a: ut for a, (ut, _uk) in utype.items()},
+            "types": types, "eventsByType": events_by_type}
+
+
+@app.get("/finance/leases")
+def finance_leases():
+    empty = {"active": False, "leases": [], "rateTables": {},
+             "assets": {k: [] for k in _FIN_KINDS}, "eventsByAsset": {}, "issues": [],
+             "types": {k: [] for k in _FIN_KINDS}, "eventsByType": {}, "assetTypes": {}}
+    ds = _ds()
+    if ds is None:
+        return empty
+    res = _fin()
+    events = _fin_records(ds.get("Lease_Events"))
+    leases = _fin_records(ds.get("Leases"))
+    for l in leases:
+        l["events"] = [e for e in events if _str(e.get("Lease_ID")) == _str(l.get("Lease_ID"))]
+    tables: dict[str, list] = {}
+    for r in _fin_records(ds.get("Rate_Tables")):
+        tid = _str(r.get("Rate_Table_ID"))
+        if tid:
+            tables.setdefault(tid, []).append(
+                {k: r.get(k) for k in ("Ratio", "Derate", "Derate_To", "Rate")})
+    info = _fin_assets(ds)
+    return {"active": bool(res and res.active), "leases": leases, "rateTables": tables,
+            **info,
+            "issues": [{"level": l, "message": m} for l, m in (res.issues if res else [])]}
+
+
+def _fin_value(col, v):
+    """Normalise one incoming cell: blanks → None, dates → YYYY-MM-DD, Params → JSON."""
+    if isinstance(v, str):
+        v = v.strip()
+    if v is None or v == "":
+        return None
+    if col == "Params" and isinstance(v, (dict, list)):
+        import json
+        return json.dumps(v)
+    if col in fin_loader.DATE_COLUMNS:
+        d = pd.to_datetime(v, errors="coerce")
+        if pd.isna(d):
+            raise ValueError(f"{col} '{v}' is not a date")
+        return d.strftime("%Y-%m-%d")
+    return v
+
+
+def _fin_row(cols, data: dict, where: str, errors: list) -> dict:
+    row = {}
+    for k, v in (data or {}).items():
+        try:
+            row[str(k)] = _fin_value(str(k), v)
+        except ValueError as e:
+            errors.append(f"{where}: {e}")
+    for c in cols:
+        row.setdefault(c, None)
+    return row
+
+
+def _fin_sheet(sheets, name) -> pd.DataFrame:
+    df = sheets.get(name)
+    if df is None or not isinstance(df, pd.DataFrame):
+        return pd.DataFrame(columns=fin_loader.SHEET_COLUMNS[name])
+    df = df.copy()
+    for c in fin_loader.SHEET_COLUMNS[name]:
+        if c not in df.columns:
+            df[c] = None
+    return df
+
+
+def _fin_key(series) -> pd.Series:
+    return series.map(lambda v: _str(_fin_cell(v)))
+
+
+def _fin_commit(sheets: dict) -> dict:
+    """Swap in a new Dataset with the edited sheets; reset + recompute finance only."""
+    old = STATE["ds"]
+    STATE["ds"] = Dataset(sheets=sheets, issues=list(old.issues))
+    STATE["fin"] = None
+    res = _fin()
+    return {"ok": True, "active": bool(res and res.active),
+            "issues": [{"level": l, "message": m} for l, m in (res.issues if res else [])]}
+
+
+@app.put("/finance/leases/{lease_id}")
+def finance_lease_put(lease_id: str, body: dict):
+    ds = _ds()
+    if ds is None:
+        raise HTTPException(404, "No data loaded. Upload a workbook first.")
+    body = body or {}
+    errors: list[str] = []
+    lease = _fin_row(fin_loader.SHEET_COLUMNS["Leases"], body.get("lease") or {}, "Lease", errors)
+    lid = _str(lease.get("Lease_ID")) or _str(lease_id)
+    if lid != _str(lease_id):
+        errors.append(f"Lease_ID '{lid}' does not match the URL ('{lease_id}').")
+    lease["Lease_ID"] = lid
+    if not lid:
+        errors.append("Lease_ID is required.")
+    if not _str(lease.get("Asset_ID")):
+        errors.append("Asset_ID is required.")
+    kind = _str(lease.get("Asset_Kind")).upper() or "AIRCRAFT"
+    if kind not in _FIN_KINDS:
+        errors.append(f"Asset_Kind must be one of {', '.join(_FIN_KINDS)}.")
+    lease["Asset_Kind"] = kind
+    # existing asset → Asset_Type auto-filled from the database; a NEW asset (not in
+    # Fleet/Components) needs an Asset_Type and stays contract-only (no projection).
+    if _str(lease.get("Asset_ID")) and kind in _FIN_KINDS:
+        info = _fin_assets(ds)
+        aid = _str(lease.get("Asset_ID"))
+        known = aid in info["assets"][kind]
+        if known and not _str(lease.get("Asset_Type")):
+            lease["Asset_Type"] = info["assetTypes"].get(aid)
+        elif not known and not _str(lease.get("Asset_Type")):
+            errors.append(f"Asset '{aid}' is not in the fleet database: Asset_Type is required "
+                          "for a new asset.")
+    for c in ("Delivery_Date", "Redelivery_Date"):
+        if not lease.get(c):
+            errors.append(f"{c} is required.")
+    if lease.get("Delivery_Date") and lease.get("Redelivery_Date") and \
+            lease["Redelivery_Date"] < lease["Delivery_Date"]:
+        errors.append("Redelivery_Date is before Delivery_Date.")
+
+    events = []
+    for i, e in enumerate(body.get("events") or [], start=1):
+        row = _fin_row(fin_loader.SHEET_COLUMNS["Lease_Events"], e, f"Event {i}", errors)
+        row["Lease_ID"] = lid
+        if not _str(row.get("Event_ID")):
+            errors.append(f"Event {i}: Event_ID is required.")
+        mid = _str(row.get("Method")).upper() or "FLAT"
+        m = fin.get(mid)
+        if m is None or m.category != "RATE":
+            errors.append(f"Event {i}: Method '{mid}' is not a registered rate method.")
+        row["Method"] = mid
+        adj = _str(row.get("Adjustment_Method")).upper()
+        if adj:
+            a = fin.get(adj)
+            if a is None or a.category != "ADJUSTMENT":
+                errors.append(f"Event {i}: Adjustment_Method '{adj}' is not a registered adjustment method.")
+            row["Adjustment_Method"] = adj
+        events.append(row)
+
+    tables = body.get("rateTables") or {}
+    if not isinstance(tables, dict):
+        errors.append("rateTables must be an object {Rate_Table_ID: [rows]}.")
+        tables = {}
+    trows = []
+    for tid, rows in tables.items():
+        if not _str(tid):
+            errors.append("rateTables: empty Rate_Table_ID.")
+            continue
+        for j, r in enumerate(rows or [], start=1):
+            row = _fin_row(fin_loader.SHEET_COLUMNS["Rate_Tables"], r, f"Rate table {tid} row {j}", errors)
+            row["Rate_Table_ID"] = _str(tid)
+            trows.append(row)
+    if errors:
+        raise HTTPException(422, {"errors": errors})
+
+    sheets = dict(ds.sheets)
+    df = _fin_sheet(sheets, "Leases")
+    df = df[_fin_key(df["Lease_ID"]) != lid]
+    sheets["Leases"] = pd.concat([df, pd.DataFrame([lease])], ignore_index=True)
+    df = _fin_sheet(sheets, "Lease_Events")
+    df = df[_fin_key(df["Lease_ID"]) != lid]
+    sheets["Lease_Events"] = pd.concat([df, pd.DataFrame(events, columns=list(df.columns))],
+                                       ignore_index=True) if events else df.reset_index(drop=True)
+    df = _fin_sheet(sheets, "Rate_Tables")
+    if tables:
+        df = df[~_fin_key(df["Rate_Table_ID"]).isin({_str(t) for t in tables})]
+        df = pd.concat([df, pd.DataFrame(trows, columns=list(df.columns))], ignore_index=True) \
+            if trows else df.reset_index(drop=True)
+    sheets["Rate_Tables"] = df
+    sheets["Derate"] = _fin_sheet(sheets, "Derate")
+    return _fin_commit(sheets)
+
+
+@app.delete("/finance/leases/{lease_id}")
+def finance_lease_delete(lease_id: str):
+    ds = _ds()
+    if ds is None:
+        raise HTTPException(404, "No data loaded. Upload a workbook first.")
+    sheets = dict(ds.sheets)
+    leases = _fin_sheet(sheets, "Leases")
+    keep = _fin_key(leases["Lease_ID"]) != _str(lease_id)
+    if keep.all():
+        raise HTTPException(404, f"Unknown lease '{lease_id}'.")
+    sheets["Leases"] = leases[keep].reset_index(drop=True)
+    ev = _fin_sheet(sheets, "Lease_Events")
+    sheets["Lease_Events"] = ev[_fin_key(ev["Lease_ID"]) != _str(lease_id)].reset_index(drop=True)
+    for name in ("Lease_Periods", "Rate_History", "MR_Opening_Balances", "MR_Ledger"):
+        df = sheets.get(name)
+        if isinstance(df, pd.DataFrame) and not df.empty and "Lease_ID" in df.columns:
+            sheets[name] = df[_fin_key(df["Lease_ID"]) != _str(lease_id)].reset_index(drop=True)
+    return _fin_commit(sheets)
+
+
 @app.get("/export/{name}")
 def export(name: str):
     ds = _ds()
-    if name == "sample":
-        if not os.path.exists(_SAMPLE):
-            raise HTTPException(404, "Sample not bundled.")
-        return StreamingResponse(open(_SAMPLE, "rb"), media_type=_XLSX,
-                                 headers={"Content-Disposition": "attachment; filename=SAMPLE_fleet_database.xlsx"})
+    if name in _GUIDE_FILES:
+        path, media = _GUIDE_FILES[name]
+        if not os.path.exists(path):
+            raise HTTPException(404, "File not bundled.")
+        return StreamingResponse(open(path, "rb"), media_type=media,
+                                 headers={"Content-Disposition": f"attachment; filename={os.path.basename(path)}"})
     if ds is None:
         raise HTTPException(404, "No data loaded. Upload a workbook first.")
     if name == "projection":
@@ -1553,3 +2121,12 @@ def export(name: str):
 
 # restore the last session on startup (survives restarts)
 _restore_session()
+
+
+# ── database mode (track B): /db/*, /documents*, /notifications — api/db_routes.py. Kept LAST:
+# it wraps the GET /reconciliation and GET /notifications defined above (adds doc status /
+# stored + read/dismissed state) instead of replacing their logic.
+from api import db_routes  # noqa: E402
+db_routes.include(app, load_session=_load_session_workbook, current_user=_current_user,
+                  current_token=_current_token, sessions=SESSIONS, blank_session=_blank_session,
+                  finance=_fin)

@@ -1,0 +1,689 @@
+"""
+Database-mode routes (SCHEMA.md §8, track B): /db/*, /documents*, and /reconciliation
+when api/main.py doesn't already provide it.
+
+Mounted by api/main.py via ``db_routes.include(app, ...)``; main.py's global
+``require_user`` dependency authenticates every request and pins the caller's user id
++ token in context vars, which this router reads to build the ``Principal``. The store
+(src/fleet_erp/store) only ever acts for that principal.
+
+Session mode (no saved database): /db/* other than /db/status, /db/preview (and
+/db/save, which creates the database) answer 409 "no database"; /documents keeps
+uploads in session memory only (extract works, nothing is stored).
+"""
+from __future__ import annotations
+
+import io
+import json
+import uuid
+
+import pandas as pd
+from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
+
+from fleet_erp.store import Principal, StoreError, get_store, schema
+from fleet_erp.store.workbook import read_workbook
+
+router = APIRouter(tags=["database"])
+_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_MAX_DOC_BYTES = 25 * 1024 * 1024
+_H: dict = {}        # hooks bound by include()
+
+
+def include(app, *, load_session, current_user, current_token, sessions, blank_session,
+            finance=None) -> None:
+    """Bind main.py's session hooks and mount the routes. ``/reconciliation`` is only
+    added if the app doesn't already define it (track A's version wins)."""
+    _H.update(load_session=load_session, current_user=current_user, current_token=current_token,
+              sessions=sessions, blank_session=blank_session, finance=finance)
+    # main.py's GET /notifications (track A, computed on the fly) becomes the "computed"
+    # source of ours, which adds the stored ones + read / dismiss state in database mode.
+    for r in list(app.router.routes):
+        if getattr(r, "path", None) == "/notifications" and "GET" in (getattr(r, "methods", None) or ()):
+            _H["session_notifications"] = r.endpoint
+            app.router.routes.remove(r)
+    app.include_router(router)
+    rec = next((r for r in app.router.routes if getattr(r, "path", None) == "/reconciliation"
+                and "GET" in (getattr(r, "methods", None) or ())), None)
+    if rec is None:
+        app.add_api_route("/reconciliation", reconciliation, methods=["GET"], tags=["database"])
+    else:   # track A's route, wrapped to add doc_id + doc_status to every row
+        _H["session_reconciliation"] = rec.endpoint
+        app.router.routes.remove(rec)
+        app.add_api_route("/reconciliation", reconciliation_with_docs, methods=["GET"], tags=["database"])
+
+
+# ───────────────────────── helpers ─────────────────────────
+def _ctx() -> Principal:
+    uid = _H["current_user"].get() if _H else None
+    if not uid:
+        raise HTTPException(401, "Not authenticated")
+    return Principal(str(uid), _H["current_token"].get())
+
+
+def _bucket(ctx: Principal) -> dict:
+    return _H["sessions"].setdefault(ctx.user_id, _H["blank_session"]())
+
+
+def _run(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except StoreError as e:
+        raise HTTPException(e.status, e.detail())
+
+
+def _load_into_session(ctx: Principal) -> dict:
+    raw = _run(get_store().export_excel, ctx)
+    out = _H["load_session"](raw)
+    _bucket(ctx)["db_loaded"] = True
+    return out
+
+
+def _session_ds(ctx):
+    return _bucket(ctx).get("ds")
+
+
+# ───────────────────────── /db ─────────────────────────
+@router.get("/db/status")
+def db_status():
+    ctx = _ctx()
+    st = _run(get_store().status, ctx)
+    b = _bucket(ctx)
+    st["session_loaded"] = b.get("ds") is not None
+    st["session_from_database"] = bool(b.get("db_loaded")) and b.get("ds") is not None
+    st["pending_preview"] = get_store().has_preview(ctx)
+    return st
+
+
+@router.get("/db/sheets")
+def db_sheets():
+    """The sheet registry (SCHEMA §5) driving the generic Data editor."""
+    _ctx()
+    return [{"name": sp.name, "group": sp.group, "keys": list(sp.keys), "table": sp.table,
+             "positional": sp.by_position, "columns": schema.columns(sp.name)} for sp in schema.SHEETS]
+
+
+@router.post("/db/open")
+def db_open():
+    """Called on app open: loads the database into the session if the user has one;
+    otherwise the app stays empty."""
+    ctx = _ctx()
+    if not _run(get_store().has_database, ctx):
+        return {"has_database": False, "loaded": False}
+    return {"has_database": True, **_load_into_session(ctx)}
+
+
+@router.post("/db/preview")
+async def db_preview(file: UploadFile = File(...)):
+    ctx = _ctx()
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(400, "Empty file.")
+    try:
+        wb, ignored = read_workbook(raw)
+    except Exception as e:
+        raise HTTPException(422, f"Could not read workbook: {e}")
+    return _run(get_store().preview, ctx, wb, ignored)
+
+
+@router.post("/db/save")
+def db_save(body: dict | None = Body(default=None)):
+    body = body or {}
+    ctx = _ctx()
+    res = body.get("resolutions") or []
+    if not isinstance(res, list):
+        raise HTTPException(400, "resolutions must be a list.")
+    out = _run(get_store().save, ctx, res, str(body.get("name") or ""))
+    if body.get("load", False):       # the frontend calls /db/load itself after saving
+        out["session"] = _load_into_session(ctx)
+    return out
+
+
+@router.post("/db/load")
+def db_load():
+    ctx = _ctx()
+    if not _run(get_store().has_database, ctx):
+        raise HTTPException(409, "no database")
+    return {"ok": True, **_load_into_session(ctx)}
+
+
+@router.post("/db/erase")
+def db_erase(body: dict | None = Body(default=None)):
+    ctx = _ctx()
+    out = _run(get_store().erase, ctx, (body or {}).get("confirm"))
+    _H["sessions"][ctx.user_id] = _H["blank_session"]()      # the app is empty again
+    return out
+
+
+@router.get("/db/export")
+def db_export():
+    ctx = _ctx()
+    data = _run(get_store().export_excel, ctx)
+    return StreamingResponse(io.BytesIO(data), media_type=_XLSX, headers={
+        "Content-Disposition": "attachment; filename=fleet_database.xlsx"})
+
+
+@router.get("/db/audit")
+def db_audit():
+    ctx = _ctx()
+    if not _run(get_store().has_database, ctx):
+        raise HTTPException(409, "no database")
+    return _run(get_store().audit_log, ctx)
+
+
+def _after_edit(ctx, out: dict, reload: bool) -> dict:
+    if reload:
+        try:
+            out["session"] = _load_into_session(ctx)
+        except HTTPException as e:       # saved, but the engine could not run on it
+            out["session_error"] = e.detail
+    return out
+
+
+@router.get("/db/table/{sheet}")
+def db_table(sheet: str, limit: int | None = None, offset: int = 0):
+    return _run(get_store().table_get, _ctx(), sheet, limit, max(0, offset))
+
+
+@router.post("/db/table/{sheet}/row")
+def db_row_insert(sheet: str, body: dict = Body(...), reload: bool = True):
+    ctx = _ctx()
+    return _after_edit(ctx, _run(get_store().table_insert, ctx, sheet, body.get("row")), reload)
+
+
+@router.put("/db/table/{sheet}/row")
+def db_row_update(sheet: str, body: dict = Body(...), reload: bool = True):
+    ctx = _ctx()
+    return _after_edit(ctx, _run(get_store().table_update, ctx, sheet, body.get("row"),
+                                 body.get("key")), reload)
+
+
+@router.delete("/db/table/{sheet}/row")
+def db_row_delete(sheet: str, body: dict = Body(...), reload: bool = True):
+    ctx = _ctx()
+    if body.get("key") is None:
+        raise HTTPException(400, 'body {"key": {...}} is required.')
+    return _after_edit(ctx, _run(get_store().table_delete, ctx, sheet, body["key"]), reload)
+
+
+# ───────────────────────── /documents ─────────────────────────
+def _session_docs(ctx) -> dict:
+    return _bucket(ctx).setdefault("docs", {})
+
+
+def _public(d: dict, stored: bool) -> dict:
+    return {**{k: v for k, v in d.items() if not k.startswith("_")}, "stored": stored}
+
+
+def _int_or_none(v, name):
+    if v in (None, ""):
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"{name} must be a number.")
+
+
+def _workbook_for(ctx, stored: bool) -> dict:
+    ds = _session_ds(ctx)
+    if ds is not None:
+        return dict(ds.sheets)
+    if stored:
+        try:
+            return get_store().load_workbook(ctx)
+        except StoreError:
+            return {}
+    return {}
+
+
+def _cashflows(ctx):
+    """COMPUTED cash flows of the session workbook (ledger actuals ignored), or None."""
+    ds = _session_ds(ctx)
+    if ds is None or not _H.get("finance"):
+        return None
+    try:
+        res = _H["finance"]()
+        if res is None or not res.active:
+            return None
+        if getattr(res.model, "ledger", None):
+            from fleet_erp.financial import engine as fin_engine
+            return fin_engine.run_full(ds, _bucket(ctx).get("proj"), use_ledger=False).lines
+        return res.lines
+    except Exception:
+        return None
+
+
+def _reconcile(ctx, lines: list[dict], wb: dict) -> dict:
+    """Track A's reconcile() for one invoice's lines. {rows, flags, differences}."""
+    if not lines:
+        return {"rows": [], "flags": [], "differences": []}
+    try:
+        from fleet_erp.financial import engine as fin_engine
+        from fleet_erp.financial import reconcile as rec
+    except ImportError:
+        return {"rows": [], "flags": [], "differences": [], "error": "reconciliation not available"}
+    cf = _cashflows(ctx)
+    if cf is None:
+        cf = fin_engine.empty_lines()
+    try:
+        out = rec.reconcile(pd.DataFrame(lines), cf, lease_events=wb.get("Lease_Events"), leases=wb.get("Leases"))
+    except Exception as e:
+        return {"rows": [], "flags": [], "differences": [], "error": f"reconciliation failed: {e}"}
+    out = json.loads(json.dumps(out, default=str))
+    rows = out.get("rows") or []
+    return {"rows": rows, "flags": out.get("flags") or [], "summary": out.get("summary"),
+            "differences": [r for r in rows if r.get("flagged")]}
+
+
+def _is_readable(d: dict) -> bool:
+    ct = (d.get("content_type") or "").lower()
+    return d.get("kind") == "Invoice" and (ct in ("application/pdf", "image/png", "image/jpeg", "image/webp")
+                                           or str(d.get("file_name") or "").lower().endswith(".pdf"))
+
+
+def _process_invoice(ctx, d: dict, data: bytes, stored: bool) -> dict:
+    """Read (AI) → allocate → store as pending_approval lines (database mode) → reconcile.
+    Nothing reaches the calculations before approval."""
+    from fleet_erp.store import extract, invoices
+    try:
+        ex = extract.extract_invoice_lines(data, d.get("content_type") or "", d.get("file_name") or "",
+                                           _hints(ctx))
+    except (extract.ExtractionUnavailable, extract.ExtractionFailed) as e:
+        # reading is over (it failed): move off "uploaded" so the UI stops polling; the
+        # lines can be typed in and saved with POST /documents/{id}/lines
+        fields = {"status": "read", "extraction_status": "failed"}
+        if stored:
+            _run(get_store().doc_update, ctx, d["doc_id"], fields)
+        else:
+            d.update(fields)
+        return {"lines": [], "reconciliation": None, "extraction_error": str(e),
+                "extraction_status_code": e.status}
+    wb = _workbook_for(ctx, stored)
+    header = {"invoice_no": ex.get("invoice_no"), "invoice_date": ex.get("invoice_date"),
+              "lessor": ex.get("issuer"), "currency": ex.get("currency"),
+              "total_amount": round(sum(float(x.get("Amount") or 0) for x in ex["lines"]), 2),
+              "extraction_status": "extracted"}
+    lines = invoices.allocate(ex["lines"], {**d, **header}, wb)
+    for ln in lines:
+        ln["Doc_ID"] = d["doc_id"]
+    if stored:
+        _run(get_store().save_invoice_lines, ctx, d["doc_id"], lines, header)
+    else:
+        d.update({k: v for k, v in header.items() if v not in (None, "")})
+        d.update({"status": "read", "extraction_status": "extracted", "_lines": lines})
+    rec = _reconcile(ctx, lines, wb)
+    return {"lines": invoices.enrich(lines, rec["rows"], wb), "reconciliation": rec,
+            "warnings": ex.get("warnings", []),
+            "model": ex.get("model"), **{k: header[k] for k in ("invoice_no", "invoice_date", "lessor",
+                                                                 "currency", "total_amount")}}
+
+
+@router.post("/documents")
+async def documents_upload(file: UploadFile = File(...), kind: str = Form("Invoice"),
+                           lease_id: str = Form(""), asset_id: str = Form(""),
+                           year: str = Form(""), month: str = Form(""), notes: str = Form(""),
+                           auto_read: bool = Form(True)):
+    """Upload a document. Invoices (PDF/image) are read, allocated and reconciled at once."""
+    ctx = _ctx()
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Empty file.")
+    if len(data) > _MAX_DOC_BYTES:
+        raise HTTPException(413, "File too large (max 25 MB).")
+    meta = {"kind": kind, "lease_id": lease_id.strip(), "asset_id": asset_id.strip(),
+            "year": _int_or_none(year, "year"), "month": _int_or_none(month, "month"),
+            "notes": notes.strip()}
+    if meta["month"] is not None and not 1 <= meta["month"] <= 12:
+        raise HTTPException(400, "month must be 1–12.")
+    store = get_store()
+    stored = _run(store.has_database, ctx)
+    if stored:
+        doc = _run(store.doc_put, ctx, data, file.filename or "document", file.content_type or "", meta)
+    else:
+        k = str(kind or "Other").strip().title()
+        if k not in schema.DOCUMENT_KINDS:
+            raise HTTPException(400, f"kind must be one of {', '.join(schema.DOCUMENT_KINDS)}.")
+        doc = {"doc_id": str(uuid.uuid4()), "kind": k, "file_path": None,
+               "file_name": file.filename or "document", "content_type": file.content_type or "",
+               "size_bytes": len(data), "lease_id": meta["lease_id"] or None,
+               "asset_id": meta["asset_id"] or None, "year": meta["year"], "month": meta["month"],
+               "uploaded_at": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds"),
+               "extraction_status": "none", "status": "uploaded", "notes": meta["notes"] or None,
+               "_bytes": data}
+        _session_docs(ctx)[doc["doc_id"]] = doc
+    out = {}
+    if auto_read and _is_readable(doc):
+        out = _process_invoice(ctx, doc, data, stored)
+        if stored:
+            doc = _run(store.doc_get, ctx, doc["doc_id"])
+    return {**_public(doc, stored), **out}
+
+
+@router.get("/documents")
+def documents_list():
+    ctx = _ctx()
+    stored = [_public(d, True) for d in _run(get_store().doc_list, ctx)]
+    return stored + [_public(d, False) for d in _session_docs(ctx).values()]
+
+
+def _doc(ctx, doc_id: str) -> tuple[dict, bool]:
+    sd = _session_docs(ctx).get(doc_id)
+    if sd is not None:
+        return sd, False
+    store = get_store()
+    if not _run(store.has_database, ctx):
+        raise HTTPException(404, "Document not found.")
+    return _run(store.doc_get, ctx, doc_id), True
+
+
+def _doc_bytes(ctx, doc_id: str) -> tuple[bytes, dict, bool]:
+    d, stored = _doc(ctx, doc_id)
+    if not stored:
+        return d["_bytes"], d, False
+    data, d = _run(get_store().doc_file, ctx, doc_id)
+    return data, d, True
+
+
+@router.get("/documents/{doc_id}/file")
+def documents_file(doc_id: str):
+    ctx = _ctx()
+    data, d, _ = _doc_bytes(ctx, doc_id)
+    name = (d.get("file_name") or "document").replace('"', "")
+    return StreamingResponse(io.BytesIO(data), media_type=d.get("content_type") or "application/octet-stream",
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@router.delete("/documents/{doc_id}")
+def documents_delete(doc_id: str):
+    ctx = _ctx()
+    if _session_docs(ctx).pop(doc_id, None) is not None:
+        return {"ok": True}
+    _doc(ctx, doc_id)
+    return _run(get_store().doc_delete, ctx, doc_id)
+
+
+def _hints(ctx) -> dict:
+    ds = _session_ds(ctx)
+    if ds is None:
+        return {}
+    out = {}
+    try:
+        for sheet, cols, key in (("Leases", ("Lease_ID", "Asset_ID", "Asset_Type", "Lessor", "Currency"), "leases"),
+                                 ("Lease_Events", ("Lease_ID", "Event_ID", "Unit_ID", "Payment_Type", "Basis"),
+                                  "lease_events"),
+                                 ("Fleet", ("Tail", "MSN", "LHENG_ESN", "RHENG_ESN", "APU_SN"), "fleet")):
+            df = ds.get(sheet)
+            if df is not None and not df.empty:
+                out[key] = df[[c for c in cols if c in df.columns]].astype(str).drop_duplicates() \
+                    .head(400).to_dict("records")
+    except Exception:
+        pass
+    return out
+
+
+@router.post("/documents/{doc_id}/extract")
+def documents_extract(doc_id: str):
+    """(Re-)read an invoice: extract → allocate → (database mode) pending_approval lines →
+    reconcile. 503 with a clear message when no ANTHROPIC_API_KEY is configured."""
+    ctx = _ctx()
+    data, d, stored = _doc_bytes(ctx, doc_id)
+    if d.get("status") in schema.APPROVED_STATUSES:
+        raise HTTPException(409, "This invoice is already approved.")
+    out = _process_invoice(ctx, d, data, stored)
+    if out.get("extraction_error"):
+        raise HTTPException(out["extraction_status_code"], out["extraction_error"])
+    return {"doc_id": d["doc_id"], "saved": stored, **out}
+
+
+def _doc_lines(ctx, doc_id) -> tuple[list[dict], dict, bool]:
+    d, stored = _doc(ctx, doc_id)
+    if not stored:
+        return list(d.get("_lines") or []), d, False
+    return _run(get_store().invoice_lines, ctx, doc_id), d, True
+
+
+@router.get("/documents/{doc_id}/lines")
+def documents_lines_get(doc_id: str):
+    ctx = _ctx()
+    from fleet_erp.store import invoices
+    lines, d, stored = _doc_lines(ctx, doc_id)
+    wb = _workbook_for(ctx, stored)
+    rec = _reconcile(ctx, lines, wb)
+    return {"doc_id": d["doc_id"], "status": d.get("status"),
+            "lines": invoices.enrich(lines, rec["rows"], wb), "reconciliation": rec}
+
+
+@router.post("/documents/{doc_id}/lines")
+def documents_lines(doc_id: str, body: dict = Body(...), reload: bool = False):
+    """Save reviewed / re-allocated lines (Approved stays FALSE until approval)."""
+    ctx = _ctx()
+    lines = body.get("lines")
+    if not isinstance(lines, list) or not all(isinstance(x, dict) for x in lines):
+        raise HTTPException(400, "lines must be a list of objects.")
+    d, stored = _doc(ctx, doc_id)
+    for ln in lines:
+        ln["Doc_ID"] = d["doc_id"]
+        if ln.get("Lease_ID") and ln.get("Allocation") == "unallocated":
+            ln["Allocation"] = "allocated"           # the user picked it
+    if not stored:
+        if d.get("status") in schema.APPROVED_STATUSES:
+            raise HTTPException(409, "This invoice is already approved.")
+        d["_lines"] = lines
+        d["status"] = "read"
+        return {"ok": True, "stored": False, "lines": len(lines),
+                "reconciliation": _reconcile(ctx, lines, _workbook_for(ctx, False))}
+    out = _run(get_store().save_invoice_lines, ctx, doc_id, lines)
+    out["reconciliation"] = _reconcile(ctx, _run(get_store().invoice_lines, ctx, doc_id), _workbook_for(ctx, True))
+    return _after_edit(ctx, out, reload)
+
+
+def _approval(ctx, doc_id, post_to_ledger: bool, apply: bool, acknowledge: bool = False) -> dict:
+    d, stored = _doc(ctx, doc_id)
+    if not stored:
+        raise HTTPException(409, "no database: invoices can only be approved in database mode")
+    lines = _run(get_store().invoice_lines, ctx, doc_id)
+    rec = _reconcile(ctx, lines, _workbook_for(ctx, True))
+    out = _run(get_store().approve_invoice, ctx, doc_id, post_to_ledger, apply, rec["differences"],
+               acknowledge, _cashflows(ctx))
+    out["reconciliation"] = rec
+    return out
+
+
+@router.get("/documents/{doc_id}/approval-preview")
+def documents_approval_preview(doc_id: str, post_to_ledger: bool = True):
+    """What approving would change (MR_Ledger rows + MR balance change per component);
+    nothing is applied. Utilisation is never changed by an invoice."""
+    return _approval(_ctx(), doc_id, post_to_ledger, apply=False)
+
+
+@router.post("/documents/{doc_id}/approve")
+def documents_approve(doc_id: str, body: dict | None = Body(default=None), reload: bool = True):
+    ctx = _ctx()
+    body = body or {}
+    out = _approval(ctx, doc_id, bool(body.get("post_to_ledger", True)), apply=True,
+                    acknowledge=bool(body.get("acknowledge_differences", False)))
+    return _after_edit(ctx, out, reload)
+
+
+@router.post("/documents/{doc_id}/reject")
+def documents_reject(doc_id: str, body: dict | None = Body(default=None)):
+    ctx = _ctx()
+    reason = str((body or {}).get("reason") or "").strip()
+    d, stored = _doc(ctx, doc_id)
+    if stored:
+        return _run(get_store().reject_invoice, ctx, doc_id, reason)
+    if not reason:
+        raise HTTPException(400, "A reason is required to reject an invoice.")
+    d.update({"status": "rejected", "reject_reason": reason})
+    return {"ok": True, "status": "rejected", "doc_id": d["doc_id"], "stored": False}
+
+
+# ───────────────────────── /notifications ─────────────────────────
+def _computed_notifications(ctx, today=None, days: int = 90) -> list[dict]:
+    """Track A's computed notifications for the session workbook ([] if unavailable)."""
+    ds = _session_ds(ctx)
+    if ds is None:
+        return []
+    if _H.get("session_notifications"):
+        try:
+            res = _H["session_notifications"](today=today, days=days)
+        except HTTPException:
+            raise
+        except Exception:
+            res = []
+        return _norm_notifications(res)
+    try:
+        import importlib
+        fn = getattr(importlib.import_module("fleet_erp.notifications"), "build_notifications")
+    except Exception:
+        return []
+    res = None
+    fin = None
+    try:
+        fin = _H["finance"]() if _H.get("finance") else None
+    except Exception:
+        fin = None
+    for args in ((ds, fin), (ds,), (dict(ds.sheets),)):
+        try:
+            res = fn(*args)
+            break
+        except TypeError:
+            continue
+        except Exception:
+            return []
+    return _norm_notifications(res)
+
+
+def _norm_notifications(res) -> list[dict]:
+    if isinstance(res, pd.DataFrame):
+        res = res.to_dict("records")
+    out = []
+    for n in json.loads(json.dumps(res or [], default=str)):
+        if not isinstance(n, dict) or not n.get("kind"):
+            continue
+        n = {c: n.get(c) for c in ("id", "kind", "severity", "lease_id", "asset_id", "due_date", "title",
+                                   "message", "doc_id", "created_at", "read_at", "dismissed_at")}
+        n["id"] = n["id"] or ":".join(str(n.get(k) or "") for k in ("kind", "lease_id", "asset_id", "due_date"))
+        n["severity"] = n["severity"] or "info"
+        n["title"] = n["title"] or n["kind"].replace("_", " ")
+        out.append(n)
+    return out
+
+
+def _dedupe_key(n):
+    return (n.get("kind"), n.get("lease_id") or "", n.get("asset_id") or "", str(n.get("due_date") or "")[:10])
+
+
+def _all_notifications(ctx, today=None, days: int = 90) -> list[dict]:
+    computed = _computed_notifications(ctx, today, days)
+    if _run(get_store().has_database, ctx):
+        stored = [dict(n, stored=True) for n in _run(get_store().notifications, ctx)]
+    else:
+        state = _bucket(ctx).setdefault("notif_state", {})
+        stored = []
+        computed = [{**n, **state.get(n["id"], {})} for n in computed]
+    seen = {_dedupe_key(n) for n in stored}
+    return stored + [dict(n, stored=False) for n in computed if _dedupe_key(n) not in seen]
+
+
+@router.get("/notifications")
+def notifications(include_dismissed: bool = False, today: str | None = None, days: int = 90):
+    """Notifications: computed (main.py / fleet_erp.notifications) + stored (database mode:
+    invoice_pending_approval, invoice_difference, and computed ones once read/dismissed),
+    deduplicated by kind + lease + asset + due date. Dismissed ones hidden by default."""
+    ctx = _ctx()
+    out = _all_notifications(ctx, today, days)
+    if not include_dismissed:
+        out = [n for n in out if not n.get("dismissed_at")]
+    return sorted(out, key=lambda n: (n.get("read_at") is not None, str(n.get("due_date") or "9999"),
+                                      str(n.get("created_at") or "")))
+
+
+def _mark(nid: str, what: str):
+    ctx = _ctx()
+    allx = {n["id"]: n for n in _all_notifications(ctx)}
+    n = allx.get(nid)
+    if n is None:
+        raise HTTPException(404, "Notification not found.")
+    if _run(get_store().has_database, ctx):
+        return _run(get_store().notification_mark, ctx, nid, what, None if n.get("stored") else n)
+    ts = pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")
+    _bucket(ctx).setdefault("notif_state", {}).setdefault(nid, {})[f"{what}_at"] = ts
+    return {**n, f"{what}_at": ts}
+
+
+@router.post("/notifications/{nid}/read")
+def notification_read(nid: str):
+    return _mark(nid, "read")
+
+
+@router.post("/notifications/{nid}/dismiss")
+def notification_dismiss(nid: str):
+    return _mark(nid, "dismissed")
+
+
+# ───────────────────────── /reconciliation ─────────────────────────
+def _doc_index(ctx) -> dict:
+    idx = {}
+    try:
+        for d in _run(get_store().doc_list, ctx):
+            idx[d["doc_id"]] = d
+    except HTTPException:
+        pass
+    idx.update(_session_docs(ctx))
+    by_no = {str(d.get("invoice_no")): d for d in idx.values() if d.get("invoice_no")}
+    return {**by_no, **idx}
+
+
+def reconciliation_with_docs(lease_id: str | None = None, year: int | None = None,
+                             month: int | None = None, lease: str | None = None):
+    """main.py's GET /reconciliation (track A) + doc_id / doc_status per row."""
+    ctx = _ctx()
+    rows = _H["session_reconciliation"](lease_id=lease_id, year=year, month=month, lease=lease)
+    docs = _doc_index(ctx) if rows else {}
+    for r in rows or []:
+        ref = (r.get("documents") or [None])[0] or (str((r.get("lines") or [""])[0]).split("|")[0] or None)
+        d = docs.get(ref) if ref else None
+        r["doc_id"] = d["doc_id"] if d else r.get("doc_id") or ref
+        r["doc_status"] = d.get("status") if d else None
+    return rows
+
+
+
+def reconciliation(lease_id: str | None = None, year: int | None = None, month: int | None = None):
+    """Invoice vs calculated (SCHEMA §7) via track A's fleet_erp.financial.reconcile —
+    registered only when main.py doesn't define /reconciliation itself."""
+    ctx = _ctx()
+    ds = _session_ds(ctx)
+    if ds is None:
+        raise HTTPException(404, "No data loaded. Upload a workbook or open your database first.")
+    try:
+        from fleet_erp.financial import reconcile as rec
+    except ImportError:
+        raise HTTPException(501, "The reconciliation engine is not available yet.")
+    fn = next((getattr(rec, n) for n in ("reconcile", "reconcile_invoices", "run")
+               if callable(getattr(rec, n, None))), None)
+    if fn is None:
+        raise HTTPException(501, "The reconciliation engine is not available yet.")
+    res = _H["finance"]() if _H.get("finance") else None
+    lines = getattr(res, "lines", None)
+    for args in ((ds, res), (ds,), (lines, ds.get("Invoice_Lines"))):
+        try:
+            out = fn(*args)
+            break
+        except TypeError:
+            continue
+    else:
+        raise HTTPException(500, "Could not run the reconciliation engine.")
+    if isinstance(out, pd.DataFrame):
+        out = out.to_dict("records")
+    if isinstance(out, list):
+        def _get(r, k):
+            return r.get(k, r.get(k.title(), r.get(k.upper())))
+        if lease_id:
+            out = [r for r in out if str(_get(r, "lease_id")) == lease_id]
+        if year is not None:
+            out = [r for r in out if str(_get(r, "year")) in (str(year), f"{year}.0")]
+        if month is not None:
+            out = [r for r in out if str(_get(r, "month")) in (str(month), f"{month}.0")]
+    return json.loads(json.dumps(out, default=str))

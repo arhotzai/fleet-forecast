@@ -33,6 +33,9 @@ class Projection:
     sv_plan_v1: pd.DataFrame = None     # month × aircraft calendar of SV labels
     sv_plan_v2: pd.DataFrame = None     # event × aircraft matrix of dates
     aircraft_frames: dict = None        # {tail: monthly counter DataFrame}
+    # per unit × event monthly SLSV series (read-only output, used by the financial
+    # layer for redelivery condition). Additive only — does not affect the projection.
+    unit_series: list = None
 
 
 def _sv_label(position: str, event: str, is_llp: bool, unit_id: str | None = None) -> str:
@@ -656,7 +659,7 @@ def run(ds: Dataset) -> Projection:
 
     return Projection(events=events_df, unit_status=status_df, dates=dates,
                       horizon_end=end, sv_plan_v1=v1, sv_plan_v2=v2,
-                      aircraft_frames=frames)
+                      aircraft_frames=frames, unit_series=out_series)
 
 
 # ─────────────────────────────────────────────────────────────

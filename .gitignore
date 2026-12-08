@@ -17,3 +17,6 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local database stand-in (FLEET_STORE=sqlite) — user data, never commit
+data/store/
