@@ -38,6 +38,10 @@ RETIRED = ["Financial_Scenarios", "Financial_Rules", "MR_Rates", "SV_Cost_Matrix
            "Financial_Params"]
 RETIRED_COLUMNS = {"Fleet": ["Financial_Scenario_ID"]}
 MASK_COLUMNS = {"Fleet": {"Operator": "DEMO AIR"}}       # every value in these columns is replaced
+# Rent types: FIXED or power-by-the-hour/day/cycle. Owned/Leased lives in Leased_Owned, so an
+# owned asset has no rent type; old values are mapped once.
+RENT_TYPES = ["FIXED", "POWER BY FH", "POWER BY DAY", "POWER BY FC"]
+RENT_TYPE_MAP = {"OWNED": None, "LEASED": "FIXED", "FIXED & PBH/PBC": "POWER BY FH"}
 TAIL_IN_BRACKETS = re.compile(r"\s*\([A-Z0-9]{1,2}-[A-Z0-9]{2,5}\)")   # "(XX-ABC)" notes
 KEEP_ROWS = {"Instructions", "_Lists", "Settings"}      # template keeps these as they are
 
@@ -209,6 +213,31 @@ def build():
                 for row in ws.iter_rows(min_row=2, min_col=hdr.index(col) + 1, max_col=hdr.index(col) + 1):
                     if row[0].value not in (None, ""):
                         row[0].value = fake
+    fl = wb["Fleet"]
+    fh = [c.value for c in fl[1]]
+    if "Rent_Type" in fh:
+        rt, lo = fh.index("Rent_Type"), fh.index("Leased_Owned") if "Leased_Owned" in fh else None
+        for row in fl.iter_rows(min_row=2):
+            v = str(row[rt].value or "").strip().upper()
+            if lo is not None and str(row[lo].value or "").strip().lower() == "owned":
+                row[rt].value = None
+            elif v in RENT_TYPE_MAP:
+                row[rt].value = RENT_TYPE_MAP[v]
+        # _Lists.RentType + an Excel dropdown on Fleet.Rent_Type
+        from openpyxl.utils import get_column_letter
+        from openpyxl.worksheet.datavalidation import DataValidation
+        ls = wb["_Lists"]
+        lh = [c.value for c in ls[1]]
+        lc = lh.index("RentType") + 1 if "RentType" in lh else len([h for h in lh if h]) + 1
+        ls.cell(1, lc, "RentType")
+        for i in range(2, ls.max_row + 2):
+            ls.cell(i, lc, RENT_TYPES[i - 2] if i - 2 < len(RENT_TYPES) else None)
+        L = get_column_letter(lc)
+        fl.data_validations.dataValidation = [d for d in fl.data_validations.dataValidation
+                                              if get_column_letter(rt + 1) not in str(d.sqref)]
+        dv = DataValidation(type="list", formula1=f"=_Lists!${L}$2:${L}${len(RENT_TYPES) + 1}", allow_blank=True)
+        dv.add(f"{get_column_letter(rt + 1)}2:{get_column_letter(rt + 1)}1000")
+        fl.add_data_validation(dv)
     for ws in wb.worksheets:
         if ws.title in ("Instructions", "Settings"):
             continue

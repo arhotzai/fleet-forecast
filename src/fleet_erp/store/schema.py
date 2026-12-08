@@ -153,12 +153,12 @@ _ENUMS_SHEET: dict[str, dict[str, list[str]]] = {
     # Fleet holds aircraft AND leased spare engine / APU rows (values as in the TEST database)
     "Fleet": {"Asset_Kind": ["Aircraft", "Spare Engine", "APU"],
               "Status": ["ACTIVE", "SPARE"],
-              "Rent_Type": ["FIXED", "FIXED & PBH/PBC", "LEASED", "OWNED"]},
+              "Rent_Type": ["FIXED", "POWER BY FH", "POWER BY DAY", "POWER BY FC"]},
 }
 # _Lists sheet column → data column it lists values for
 _LISTS_MAP = {"UnitKind": "Unit_Kind", "Driver": "Driver", "LinkType": "Link_Type",
               "WorkscopeClass": "Workscope_Class", "AircraftStatus": "Status",
-              "LeasedOwned": "Leased_Owned", "Position": "Position"}
+              "LeasedOwned": "Leased_Owned", "Position": "Position", "RentType": "Rent_Type"}
 
 
 def columns(sheet: str) -> list[str]:
