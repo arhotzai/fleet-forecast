@@ -1199,6 +1199,21 @@ def _ai_context(ds) -> str:
     return "\n".join(lines)
 
 
+def _ai_error(e: Exception) -> str:
+    """Plain-language reason an Ask Claude / report request failed."""
+    name, msg = type(e).__name__, str(e)
+    if name == "AuthenticationError" or "invalid x-api-key" in msg:
+        return ("Claude is not connected: the server's Anthropic API key is invalid or was revoked. "
+                "Create a new key in the Claude Console and set ANTHROPIC_API_KEY on the backend (Render → Environment).")
+    if "credit balance" in msg.lower():
+        return "Claude is not available: the Anthropic account behind the server's API key is out of credit."
+    if name == "RateLimitError":
+        return "Claude is busy (rate limit) — try again in a minute."
+    if name in ("APIConnectionError", "APITimeoutError"):
+        return "Could not reach Claude — try again."
+    return f"AI request failed: {e}"
+
+
 @app.post("/ai/ask")
 async def ai_ask(body: dict):
     question = str((body or {}).get("question", "")).strip()
@@ -1240,7 +1255,7 @@ async def ai_ask(body: dict):
             break
         return {"answer": answer.strip() or "No answer produced."}
     except Exception as e:
-        raise HTTPException(502, f"AI request failed: {e}")
+        raise HTTPException(502, _ai_error(e))
 
 
 @app.post("/report")
