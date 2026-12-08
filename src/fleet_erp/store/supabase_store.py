@@ -29,9 +29,9 @@ class SupabaseStore(Store):
                  transport: httpx.BaseTransport | None = None, timeout: float = 60):
         super().__init__()
         self.url = (url or os.environ.get("SUPABASE_URL")
-                    or "https://ypspdmzjfzjvcnihzhxy.supabase.co").rstrip("/")
+                    or "https://nnrgpymqfhotxmsfujms.supabase.co").rstrip("/")
         self.anon_key = anon_key or os.environ.get("SUPABASE_ANON_KEY") or \
-            "sb_publishable_Qv5AxM4xUTlqg7BgKlxC4w_QOfCShGr"
+            "sb_publishable_EGefI_TNzU9x_TSqVo8Q5Q_om1V3pvG"
         self._http = httpx.Client(transport=transport, timeout=timeout)
 
     # ---------- plumbing ----------

@@ -48,9 +48,9 @@ from fleet_erp import notifications as fin_notify      # noqa: E402
 # uploaded fleet. Requests must carry the caller's Supabase access token
 # (Authorization: Bearer …); we verify it against Supabase and key the data by user id.
 SUPABASE_URL = os.environ.get(
-    "SUPABASE_URL", "https://ypspdmzjfzjvcnihzhxy.supabase.co").rstrip("/")
+    "SUPABASE_URL", "https://nnrgpymqfhotxmsfujms.supabase.co").rstrip("/")
 SUPABASE_ANON_KEY = os.environ.get(
-    "SUPABASE_ANON_KEY", "sb_publishable_Qv5AxM4xUTlqg7BgKlxC4w_QOfCShGr")
+    "SUPABASE_ANON_KEY", "sb_publishable_EGefI_TNzU9x_TSqVo8Q5Q_om1V3pvG")
 ALLOWED_ORIGINS = os.environ.get(
     "ALLOWED_ORIGINS",
     "https://fleet-forecast.vercel.app,http://localhost:8080").split(",")

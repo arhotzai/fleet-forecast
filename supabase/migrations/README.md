@@ -1,7 +1,7 @@
 # Supabase migrations — Fleet Forecast data platform (track B)
 
 **Status: NOT applied.** These files are written for the live project
-`ypspdmzjfzjvcnihzhxy` but must only be applied after the user approves (SCHEMA.md §10).
+`nnrgpymqfhotxmsfujms` but must only be applied after the user approves (SCHEMA.md §10).
 
 | file | creates |
 |---|---|
@@ -24,7 +24,7 @@ Option A — Supabase CLI (preferred):
 ```bash
 cd ~/fleet-erp
 supabase login
-supabase link --project-ref ypspdmzjfzjvcnihzhxy
+supabase link --project-ref nnrgpymqfhotxmsfujms
 supabase db push --dry-run      # review: must list exactly the 5 files above
 supabase db push
 ```
