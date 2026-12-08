@@ -11,6 +11,7 @@ everything, exactly like the Streamlit app.
 """
 from __future__ import annotations
 
+import asyncio
 import contextvars
 from starlette.concurrency import run_in_threadpool
 import io
@@ -194,6 +195,9 @@ async def require_user(request: Request):
     SESSIONS.setdefault(uid, _blank_session())
 
 
+_REOPEN_LOCKS: dict = {}
+
+
 async def reopen_database(request: Request):
     """The backend keeps sessions in memory: after a restart / redeploy / idle sleep it is empty
     while the browser still shows the app. Re-open the user's SAVED database once (never an
@@ -202,13 +206,17 @@ async def reopen_database(request: Request):
     if not uid or request.method == "OPTIONS" or request.url.path in ("/data/clear", "/db/open", "/db/erase"):
         return
     b = SESSIONS.setdefault(uid, _blank_session())
-    if b.get("auto_checked") or b.get("ds") is not None:
+    if b.get("ds") is not None:
         return
-    b["auto_checked"] = True
-    try:
-        await run_in_threadpool(db_routes.auto_open, db_routes.Principal(str(uid), _current_token.get()))
-    except Exception:
-        pass
+    lock = _REOPEN_LOCKS.setdefault(uid, asyncio.Lock())
+    async with lock:            # parallel requests wait for the one reopen instead of answering "empty"
+        if b.get("auto_checked") or b.get("ds") is not None:
+            return
+        b["auto_checked"] = True
+        try:
+            await run_in_threadpool(db_routes.auto_open, db_routes.Principal(str(uid), _current_token.get()))
+        except Exception:
+            pass
 
 
 app = FastAPI(title="Fleet Forecast API", version="1.0",
