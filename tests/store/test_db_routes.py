@@ -701,3 +701,36 @@ def test_single_rate_and_eol_without_table(api):
     assert card["rows"][0]["rates"]["2025"] == 4800
     assert c.get("/db/table/Rate_Tables", headers=as_("A")).json()["rows"] == []
     assert c.post("/db/rate-table", json={"tables": [], "links": []}, headers=as_("A")).status_code == 400
+
+
+def test_two_sources_database_and_excel(api):
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200          # empty database
+    c.post("/db/table/Fleet/row", json={"row": {"Tail": "SX-DB1", "MSN": 1, "Aircraft_Family": "A320ceo", "Asset_Kind": "Aircraft"}},
+           headers=as_("A"))
+    n_db = len(c.get("/fleet/aircraft", headers=as_("A")).json() or [])
+    st = c.get("/db/status", headers=as_("A")).json()
+    assert st["source"] == "database" and st["sources"] == {"database": True, "excel": False}
+    r = c.post("/data/upload", files={"file": ("TEST.xlsx", sample_bytes(), XLSX)}, headers=as_("A"))
+    assert r.status_code == 200 and r.json()["source"] == "excel"
+    st = c.get("/db/status", headers=as_("A")).json()
+    assert st["source"] == "excel" and st["excel_name"] == "TEST.xlsx" and st["sources"] == {"database": True, "excel": True}
+    n_x = len(c.get("/fleet/aircraft", headers=as_("A")).json() or [])
+    assert n_x != n_db
+    # switch to the database and back — nothing lost
+    assert c.post("/data/source", json={"source": "database"}, headers=as_("A")).json()["source"] == "database"
+    assert len(c.get("/fleet/aircraft", headers=as_("A")).json() or []) == n_db
+    # an edit to the database while viewing it, then while viewing Excel: Excel stays shown
+    assert c.post("/data/source", json={"source": "excel"}, headers=as_("A")).json()["source"] == "excel"
+    c.post("/db/table/Fleet/row", json={"row": {"Tail": "SX-DB2", "MSN": 2, "Aircraft_Family": "A320ceo", "Asset_Kind": "Aircraft"}},
+           headers=as_("A"))
+    assert c.get("/db/status", headers=as_("A")).json()["source"] == "excel"
+    assert len(c.get("/fleet/aircraft", headers=as_("A")).json() or []) == n_x
+    c.post("/data/source", json={"source": "database"}, headers=as_("A"))
+    assert len(c.get("/fleet/aircraft", headers=as_("A")).json() or []) == n_db + 1
+    # sign-out / reopen forgets the Excel file
+    c.post("/data/clear", headers=as_("A"))
+    c.post("/db/open", headers=as_("A"))
+    st = c.get("/db/status", headers=as_("A")).json()
+    assert st["source"] == "database" and st["sources"]["excel"] is False
+    assert c.post("/data/source", json={"source": "excel"}, headers=as_("A")).status_code == 409

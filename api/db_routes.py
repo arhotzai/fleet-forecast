@@ -73,11 +73,63 @@ def _run(fn, *a, **kw):
         raise HTTPException(e.status, e.detail())
 
 
-def _load_into_session(ctx: Principal) -> dict:
+# Two data sources per signed-in user: the saved database and an uploaded Excel file (memory
+# only — forgotten on sign-out). One is active (what Fleet, Utilisation, projections… show);
+# the other waits in the bucket's "stash" until the user switches.
+SRC_KEYS = ("ds", "ds0", "proj", "fin", "eff", "airline", "market_cfg")
+
+
+def _snap(b: dict) -> dict:
+    return {k: b.get(k) for k in SRC_KEYS}
+
+
+def _active(b: dict) -> str | None:
+    if b.get("ds") is None:
+        return None
+    return b.get("source") or ("database" if b.get("db_loaded") else "excel")
+
+
+def _load_into_session(ctx: Principal, switch: bool = True) -> dict:
+    """Open the database into the session. switch=False (after an edit while the Excel file is
+    being viewed): refresh the database copy but keep showing the Excel file."""
+    b = _bucket(ctx)
+    stash = b.setdefault("stash", {})
+    active = _active(b)
+    if active == "excel":
+        stash["excel"] = _snap(b)
     raw = _run(get_store().export_excel, ctx)
     out = _H["load_session"](raw)
-    _bucket(ctx)["db_loaded"] = True
+    b["db_loaded"], b["source"] = True, "database"
+    if not switch and active == "excel":
+        stash["database"] = _snap(b)
+        b.update(stash.pop("excel"))
+        b["db_loaded"], b["source"] = False, "excel"
+    else:
+        stash.pop("database", None)
     return out
+
+
+def use_excel(ctx: Principal, name: str | None) -> None:
+    """Called after an Excel upload into the session: the database view (if any) waits."""
+    b = _bucket(ctx)
+    b["source"], b["db_loaded"], b["excel_name"] = "excel", False, name or "Excel file"
+
+
+def stash_before_upload(ctx: Principal) -> None:
+    b = _bucket(ctx)
+    if _active(b) == "database":
+        b.setdefault("stash", {})["database"] = _snap(b)
+    else:
+        b.setdefault("stash", {}).pop("excel", None)
+
+
+def _sources(ctx: Principal, has_db: bool) -> dict:
+    b = _bucket(ctx)
+    act = _active(b)
+    stash = b.get("stash") or {}
+    excel = act == "excel" or "excel" in stash
+    return {"source": act, "excel_name": b.get("excel_name") if excel else None,
+            "sources": {"database": has_db, "excel": excel}}
 
 
 def _session_ds(ctx):
@@ -91,7 +143,8 @@ def db_status():
     st = _run(get_store().status, ctx)
     b = _bucket(ctx)
     st["session_loaded"] = b.get("ds") is not None
-    st["session_from_database"] = bool(b.get("db_loaded")) and b.get("ds") is not None
+    st["session_from_database"] = _active(b) == "database"
+    st.update(_sources(ctx, bool(st.get("has_database"))))
     st["pending_preview"] = get_store().has_preview(ctx)
     return st
 
@@ -133,6 +186,7 @@ def db_start(body: dict | None = Body(default=None)):
     else:
         out = _run(store.create_empty, ctx, name)
         _bucket(ctx)["db_loaded"] = True
+        _bucket(ctx)["source"] = "database"
         out["from_session"] = False
     out["has_database"] = True
     return out
@@ -204,10 +258,42 @@ def db_audit():
     return _run(get_store().audit_log, ctx)
 
 
+@router.post("/data/source")
+def data_source(body: dict = Body(...)):
+    """{"source": "database" | "excel"} → show that source (Fleet, Utilisation, projections…)."""
+    ctx = _ctx()
+    want = str(body.get("source") or "").lower()
+    if want not in ("database", "excel"):
+        raise HTTPException(400, "source must be database or excel.")
+    b = _bucket(ctx)
+    stash = b.setdefault("stash", {})
+    act = _active(b)
+    has_db = _run(get_store().has_database, ctx)
+    if want != act:
+        if want == "excel":
+            if "excel" not in stash:
+                raise HTTPException(409, "No Excel file loaded in this session — upload one first.")
+            if act == "database":
+                stash["database"] = _snap(b)
+            b.update(stash.pop("excel"))
+            b["db_loaded"], b["source"] = False, "excel"
+        else:
+            if not has_db:
+                raise HTTPException(409, "no database")
+            if act == "excel":
+                stash["excel"] = _snap(b)
+            if "database" in stash:
+                b.update(stash.pop("database"))
+                b["db_loaded"], b["source"] = True, "database"
+            else:
+                _load_into_session(ctx)
+    return {"ok": True, **_sources(ctx, has_db)}
+
+
 def _after_edit(ctx, out: dict, reload: bool) -> dict:
     if reload:
         try:
-            out["session"] = _load_into_session(ctx)
+            out["session"] = _load_into_session(ctx, switch=False)
         except HTTPException as e:       # saved, but the engine could not run on it
             out["session_error"] = e.detail
     return out

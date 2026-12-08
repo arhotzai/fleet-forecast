@@ -988,7 +988,14 @@ async def data_upload(file: UploadFile = File(...)):
     raw = await file.read()
     if not raw:
         raise HTTPException(400, "Empty file.")
-    return _load_session_workbook(raw)
+    uid = _current_user.get()
+    ctx = db_routes.Principal(str(uid), _current_token.get()) if uid else None
+    if ctx:
+        db_routes.stash_before_upload(ctx)
+    out = _load_session_workbook(raw)
+    if ctx:
+        db_routes.use_excel(ctx, file.filename)
+    return {**out, "source": "excel", "excel_name": file.filename}
 
 
 def _load_session_workbook(raw: bytes) -> dict:
