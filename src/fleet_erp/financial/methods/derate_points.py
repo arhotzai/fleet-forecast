@@ -19,6 +19,10 @@ class RatioDeratePoints(Method):
               help="Used when the engine has no actual or assumed derate. Blank = lowest derate point of the table."),
         Param("default_ratio", "Default FH:FC ratio", "number", unit="FH/FC", default=None,
               help="Used when a month has no cycles and no previous ratio. Blank = lowest table ratio."),
+        Param("ratio_lookup", "FH/FC ratio lookup", "choice", options=["interpolate", "bands"],
+              default="interpolate",
+              help="interpolate = the ratios are points, values in between are interpolated; "
+                   "bands = each ratio starts a from–to band (up to the next ratio), no interpolation."),
     ]
 
     def compute(self, ctx):
@@ -27,4 +31,4 @@ class RatioDeratePoints(Method):
             d = self.param(ctx, "default_derate")
         if d is None:
             d = lowest_derate(ctx["table"])
-        return rate_derate_points(ctx["table"], ctx["ratio"], d)
+        return rate_derate_points(ctx["table"], ctx["ratio"], d, self.param(ctx, "ratio_lookup"))

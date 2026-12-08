@@ -18,7 +18,11 @@ class RatioCurve(Method):
               help="Rate_Tables rows with Ratio and Rate (Derate left blank)."),
         Param("default_ratio", "Default FH:FC ratio", "number", unit="FH/FC", default=None,
               help="Used when a month has no cycles and no previous ratio. Blank = lowest table ratio."),
+        Param("ratio_lookup", "FH/FC ratio lookup", "choice", options=["interpolate", "bands"],
+              default="interpolate",
+              help="interpolate = the ratios are points, values in between are interpolated; "
+                   "bands = each ratio starts a from–to band (up to the next ratio), no interpolation."),
     ]
 
     def compute(self, ctx):
-        return rate_ratio_curve(ctx["table"], ctx["ratio"])
+        return rate_ratio_curve(ctx["table"], ctx["ratio"], self.param(ctx, "ratio_lookup"))

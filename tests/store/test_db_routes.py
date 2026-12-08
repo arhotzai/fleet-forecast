@@ -615,3 +615,28 @@ def test_rate_table_wizard_save_and_replace(api):
     assert rh[0]["Rate_Table_ID"] == "SX-DVS-PRSV-2027"
     # user B sees none of it
     assert c.post("/db/rate-table", json={"table_id": "X", "rows": []}, headers=as_("B")).status_code in (400, 409)
+
+
+def test_rate_table_years_and_lease_from_asset(api):
+    """Wizard: lease created from the aircraft (MSN as Lease_ID), 2025 + 2026 tables in one go."""
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    body = {
+        "lease": {"Lease_ID": "3714", "Asset_Kind": "AIRCRAFT", "Asset_ID": "SX-DVS", "Leased_Owned": "Leased", "Currency": "USD"},
+        "tables": [{"table_id": "3714-PRSV-2025", "rows": [{"Ratio": a, "Rate": b} for a, b in PR_2025]},
+                   {"table_id": "3714-PRSV-2026", "rows": [{"Ratio": a, "Rate": round(b * 1.035, 2)} for a, b in PR_2025]}],
+        "links": [{"sheet": "Lease_Events", "row": {"Lease_ID": "3714", "Event_ID": "PRSV", "Payment_Type": "MR",
+                   "Method": "RATIO_CURVE", "Basis": "FH", "Rate_Table_ID": "3714-PRSV-2025", "Rate_Start_Date": "2025-01-01",
+                   "Escalation_Pct": 3.5, "Escalation_Date": "2026-01-01", "Escalation_Frequency": "Annual",
+                   "Params": '{"ratio_lookup": "interpolate", "escalation_schedule": {"2028": 4.0}}'}},
+                  {"sheet": "Rate_History", "row": {"Lease_ID": "3714", "Event_ID": "PRSV", "Effective_From": "2026-01-01",
+                   "Rate_Table_ID": "3714-PRSV-2026", "Reason": "Contract", "Source": "Letter"}}]}
+    r = c.post("/db/rate-table", json=body, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    assert [x["Lease_ID"] for x in c.get("/db/table/Leases", headers=as_("A")).json()["rows"]] == ["3714"]
+    assert len(c.get("/db/table/Rate_Tables", headers=as_("A")).json()["rows"]) == 20
+    assert len(c.get("/db/table/Rate_History", headers=as_("A")).json()["rows"]) == 1
+    # an existing lease is never overwritten by the wizard
+    body["lease"]["Currency"] = "EUR"
+    assert c.post("/db/rate-table", json=body, headers=as_("A")).status_code == 200
+    assert c.get("/db/table/Leases", headers=as_("A")).json()["rows"][0]["Currency"] == "USD"

@@ -603,43 +603,76 @@ class Store(ABC):
         return self._write(ctx, {schema.BY_NAME[s].name: mk(r) for s, r in records.items() if r},
                            action=action, dry_run=dry_run)
 
-    def put_rate_table(self, ctx, table_id: str, rows: list[dict], link: dict | None = None,
-                       dry_run: bool = False) -> dict:
-        """Save one rate table as a whole (rows not in ``rows`` are removed) and, in the same
-        change, the row that uses it: ``link = {"sheet": "Lease_Events" | "Rate_History",
-        "row": {...}}`` (merged by key). Used by the Data editor's Rate table wizard."""
-        tid = str(table_id or "").strip()
-        if not tid:
-            raise BadRequest("Rate_Table_ID is required.")
-        if not isinstance(rows, list) or not rows:
-            raise BadRequest("The table has no rows.")
+    def put_rate_table(self, ctx, table_id: str | None = None, rows: list[dict] | None = None,
+                       link: dict | None = None, dry_run: bool = False, *, tables: list[dict] | None = None,
+                       links: list[dict] | None = None, lease: dict | None = None) -> dict:
+        """Save rate tables as a whole (a table's rows not sent are removed) and, in the SAME
+        change, the rows that use them: ``links`` = [{"sheet": "Lease_Events" | "Rate_History",
+        "row": {...}}] (merged by key) — e.g. the 2025 table on Lease_Events and the 2026 table
+        on Rate_History from 2026-01-01. ``lease`` = a Leases row created only if its Lease_ID
+        does not exist yet (the lease of an aircraft / engine / APU picked in the wizard).
+        Single-table form: table_id + rows + link."""
+        tables = list(tables or []) + ([{"table_id": table_id, "rows": rows}] if table_id or rows else [])
+        links = list(links or []) + ([link] if link else [])
+        if not tables:
+            raise BadRequest("No rate table to save.")
+        clean = []
+        for t in tables:
+            tid = str((t or {}).get("table_id") or "").strip()
+            trows = (t or {}).get("rows")
+            if not tid:
+                raise BadRequest("Rate_Table_ID is required.")
+            if not isinstance(trows, list) or not trows:
+                raise BadRequest(f"Rate table {tid} has no rows.")
+            clean.append((tid, trows))
 
         def table(sp, existing, cols):
-            built, fcols = [], []
-            for i, v in enumerate(rows):
-                if not isinstance(v, dict):
-                    raise BadRequest("Each table row must be an object {Ratio, Derate, Rate}.")
-                r, fcols = self._build_row(sp, existing, fcols, {**v, "Rate_Table_ID": tid}, None, i)
-                built.append(r)
+            built, fcols, ids = [], [], {tid for tid, _ in clean}
+            for tid, trows in clean:
+                for i, v in enumerate(trows):
+                    if not isinstance(v, dict):
+                        raise BadRequest("Each table row must be an object {Ratio, Derate, Derate_To, Rate}.")
+                    r, fcols = self._build_row(sp, existing, fcols, {**v, "Rate_Table_ID": tid}, None, i)
+                    built.append(r)
             new_keys = {r["key"] for r in built}
-            dels = [k for k in existing if str(k[0]) == tid and k not in new_keys]
+            dels = [k for k in existing if str(k[0]) in ids and k not in new_keys]
             ups, cols = self._merge_rows(sp, existing, cols, built, fcols, lambda s, k: True)
             return ups, dels, cols
 
-        mutators = {"Rate_Tables": table}
-        if link:
-            sheet = str(link.get("sheet") or "")
+        mutators: dict = {"Rate_Tables": table}
+        by_sheet: dict[str, list[dict]] = {}
+        for ln in links:
+            sheet = str((ln or {}).get("sheet") or "")
             if sheet not in ("Lease_Events", "Rate_History"):
                 raise BadRequest("link.sheet must be Lease_Events or Rate_History.")
-            row = {**(link.get("row") or {}), "Rate_Table_ID": tid}
+            by_sheet.setdefault(sheet, []).append(dict(ln.get("row") or {}))
+        if len(clean) == 1:          # one table: every link uses it
+            for rs in by_sheet.values():
+                for r in rs:
+                    r.setdefault("Rate_Table_ID", clean[0][0])
 
-            def linked(sp, existing, cols):
-                r, fcols = self._build_row(sp, existing, [], row, None, 0)
+        def merge(rs):
+            def m(sp, existing, cols):
+                built, fcols = [], []
+                for i, v in enumerate(rs):
+                    r, fcols = self._build_row(sp, existing, fcols, v, None, i)
+                    built.append(r)
+                ups, cols = self._merge_rows(sp, existing, cols, built, fcols, lambda s, k: True)
+                return ups, [], cols
+            return m
+        for sheet, rs in by_sheet.items():
+            mutators[sheet] = merge(rs)
+        if lease and str(lease.get("Lease_ID") or "").strip():
+            def add_lease(sp, existing, cols):
+                r, fcols = self._build_row(sp, existing, [], lease, None, 0)
+                if r["key"] in existing:      # never overwrite an existing lease
+                    return [], [], cols
                 ups, cols = self._merge_rows(sp, existing, cols, [r], fcols, lambda s, k: True)
                 return ups, [], cols
-            mutators[sheet] = linked
+            mutators["Leases"] = add_lease
         out = self._write(ctx, mutators, action="rate_table", dry_run=dry_run)
-        return {"ok": True, "table_id": tid, "rows": len(rows), "report": out["report"],
+        return {"ok": True, "tables": [tid for tid, _ in clean], "table_id": clean[0][0],
+                "rows": sum(len(r) for _, r in clean), "report": out["report"],
                 **({"dry_run": True} if dry_run else {})}
 
     def _build_row(self, sp, rows, cols, values: dict, base: dict | None, row_no: int,

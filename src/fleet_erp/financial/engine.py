@@ -92,7 +92,7 @@ import numpy as np
 import pandas as pd
 
 from fleet_erp.financial import base
-from fleet_erp.financial.interp import escalate, escalation_dates, frequency_months, lowest_ratio
+from fleet_erp.financial.interp import escalate, escalation_dates, escalation_schedule, frequency_months, lowest_ratio
 from fleet_erp.financial.loader import FinanceModel, load as load_model
 
 LINE_COLUMNS = ["month", "lease_id", "asset_id", "unit_id", "event_id", "type", "amount",
@@ -361,7 +361,7 @@ def _rate_fn(lev, fm):
 def _factor(lev, lease, m):
     """Escalation factor for a month start (or a one-off date)."""
     return escalate(1.0, lev["rate_start"] or lease["delivery"], lev["esc_date"],
-                    lev["esc_pct"], m, lev.get("esc_freq"))
+                    lev["esc_pct"], m, lev.get("esc_freq"), escalation_schedule(lev["params"]))
 
 
 def _basis_units(basis, fh, fc):
@@ -559,7 +559,8 @@ def _rh_rate(rh, lev, fm, lease, ratio, derate, at, low):
     freq = rh.get("esc_freq") or lev.get("esc_freq")
     step = frequency_months(freq)
     esc_date = lev["esc_date"] or ((lev["rate_start"] or lease["delivery"]) + pd.DateOffset(months=step or 12))
-    return escalate(b, rh["effective_from"], esc_date, lev["esc_pct"], at, freq)
+    return escalate(b, rh["effective_from"], esc_date, lev["esc_pct"], at, freq,
+                    escalation_schedule(lev["params"]))
 
 
 def _rows_for(rows, lev_unit, uid, n_units):

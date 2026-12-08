@@ -62,6 +62,26 @@ def interp_1d(points, x: float) -> float:
     return pts[-1][1]  # unreachable
 
 
+def step_1d(points, x: float) -> float:
+    """From–to bands given by their lower bounds: the value of the band [xᵢ, xᵢ₊₁) holding x
+    (no interpolation). Below the first bound → first band; above the last → last band."""
+    pts = sorted({float(a): float(b) for a, b in points}.items())
+    if not pts:
+        raise ValueError("step_1d: no points")
+    if x is None or (isinstance(x, float) and math.isnan(x)) or x <= pts[0][0]:
+        return pts[0][1]
+    out = pts[0][1]
+    for a, b in pts:
+        if a <= x:
+            out = b
+    return out
+
+
+def _lookup(ratio_mode: str | None):
+    """FH/FC ratio axis: 'interpolate' (points, default) or 'bands' (from–to, no interpolation)."""
+    return step_1d if str(ratio_mode or "").strip().lower() in ("bands", "band", "step", "from_to") else interp_1d
+
+
 def lowest_derate(table) -> float | None:
     ds = [r["derate"] for r in _rows(table) if r["derate"] is not None]
     return min(ds) if ds else None
@@ -72,13 +92,13 @@ def lowest_ratio(table) -> float | None:
     return min(rs) if rs else None
 
 
-def rate_ratio_curve(table, ratio: float) -> float:
-    """1-D: rate as a function of the FH:FC ratio."""
+def rate_ratio_curve(table, ratio: float, ratio_mode: str | None = None) -> float:
+    """1-D: rate as a function of the FH:FC ratio (points interpolated, or from–to bands)."""
     rows = [r for r in _rows(table) if r["ratio"] is not None]
-    return interp_1d([(r["ratio"], r["rate"]) for r in rows], ratio)
+    return _lookup(ratio_mode)([(r["ratio"], r["rate"]) for r in rows], ratio)
 
 
-def rate_derate_bands(table, ratio: float, derate: float) -> float:
+def rate_derate_bands(table, ratio: float, derate: float, ratio_mode: str | None = None) -> float:
     """Pick the derate band [Derate, Derate_To) containing ``derate`` (the top band's
     upper bound is inclusive; below the lowest band → lowest band, above the highest →
     highest band), then interpolate the ratio within that band."""
@@ -111,10 +131,10 @@ def rate_derate_bands(table, ratio: float, derate: float) -> float:
     sel = [r for r in rows
            if (r["derate"] if r["derate"] is not None else -math.inf) == lo
            and (r["derate_to"] if r["derate_to"] is not None else math.inf) == hi]
-    return interp_1d([(r["ratio"], r["rate"]) for r in sel], ratio)
+    return _lookup(ratio_mode)([(r["ratio"], r["rate"]) for r in sel], ratio)
 
 
-def rate_derate_points(table, ratio: float, derate: float) -> float:
+def rate_derate_points(table, ratio: float, derate: float, ratio_mode: str | None = None) -> float:
     """Bilinear: interpolate the ratio within each derate column, then across derate.
     Both axes clamp at the table edges."""
     rows = [r for r in _rows(table) if r["ratio"] is not None and r["derate"] is not None]
@@ -123,7 +143,7 @@ def rate_derate_points(table, ratio: float, derate: float) -> float:
     cols: dict[float, list[tuple[float, float]]] = {}
     for r in rows:
         cols.setdefault(r["derate"], []).append((r["ratio"], r["rate"]))
-    per_derate = [(d, interp_1d(pts, ratio)) for d, pts in cols.items()]
+    per_derate = [(d, _lookup(ratio_mode)(pts, ratio)) for d, pts in cols.items()]
     return interp_1d(per_derate, derate)
 
 
@@ -175,14 +195,31 @@ def escalation_count(rate_start, escalation_date, month, frequency=None) -> int:
     return sum(1 for d in escalation_dates(escalation_date, frequency, m) if start is None or d > start)
 
 
-def escalate(rate: float, rate_start, escalation_date, pct: float, month, frequency=None) -> float:
+def escalation_schedule(params) -> dict[int, float]:
+    """Per-year escalation % from Params ``escalation_schedule`` ({"2027": 4.2, …}): the %
+    applied at escalation dates in that year; other years use Escalation_Pct."""
+    raw = (params or {}).get("escalation_schedule") if isinstance(params, dict) else None
+    out: dict[int, float] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            try:
+                y, f = int(str(k)[:4]), _f(v)
+            except ValueError:
+                continue
+            if f is not None:
+                out[y] = f
+    return out
+
+
+def escalate(rate: float, rate_start, escalation_date, pct: float, month, frequency=None,
+             schedule: dict[int, float] | None = None) -> float:
     """rate × (1 + pct/100)^k, k = escalation dates passed since ``rate_start``
     (docs/finance/escalation.md). ``pct`` is the percentage applied at EACH escalation date
     (3 = 3 %; with Annual frequency = % per year); blank/0 → unchanged. Blank escalation_date →
     rate_start + one frequency step (a year for Annual / Once). ``frequency`` =
     Escalation_Frequency (Annual default, Semi-annual, Quarterly, Monthly, Once, None)."""
     p = _f(pct)
-    if rate is None or not p:
+    if rate is None or (not p and not schedule):
         return rate
     step = frequency_months(frequency)
     if step is None:
@@ -192,5 +229,14 @@ def escalate(rate: float, rate_start, escalation_date, pct: float, month, freque
         if st is None:
             return rate
         escalation_date = st + pd.DateOffset(months=step or 12)
+    if schedule:       # per-year %: each escalation date uses its year's %, else the default
+        m, start = _ts(month), _ts(rate_start)
+        if m is None:
+            return rate
+        f = 1.0
+        for d in escalation_dates(escalation_date, frequency, m):
+            if start is None or d > start:
+                f *= 1.0 + schedule.get(d.year, p or 0.0) / 100.0
+        return rate * f
     k = escalation_count(rate_start, escalation_date, month, frequency)
     return rate * (1.0 + p / 100.0) ** k

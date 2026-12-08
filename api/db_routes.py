@@ -223,7 +223,8 @@ def db_rate_table(body: dict = Body(...), reload: bool = True):
     """Save a whole rate table (+ the Lease_Events / Rate_History row that uses it) at once."""
     ctx = _ctx()
     return _after_edit(ctx, _run(get_store().put_rate_table, ctx, body.get("table_id"),
-                                 body.get("rows"), body.get("link")), reload)
+                                 body.get("rows"), body.get("link"), tables=body.get("tables"),
+                                 links=body.get("links"), lease=body.get("lease")), reload)
 
 
 @router.post("/db/table/{sheet}/row")
