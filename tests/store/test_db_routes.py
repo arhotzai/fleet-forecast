@@ -734,3 +734,17 @@ def test_two_sources_database_and_excel(api):
     st = c.get("/db/status", headers=as_("A")).json()
     assert st["source"] == "database" and st["sources"]["excel"] is False
     assert c.post("/data/source", json={"source": "excel"}, headers=as_("A")).status_code == 409
+
+
+def test_database_reopens_after_backend_restart(api):
+    from api import main
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    c.post("/db/table/Fleet/row", json={"row": {"Tail": "SX-DB1", "MSN": 1, "Aircraft_Family": "A320ceo", "Asset_Kind": "Aircraft"}},
+           headers=as_("A"))
+    main.SESSIONS.clear()                                  # backend restarted: memory empty
+    assert c.get("/snapshot", headers=as_("A")).json()["loaded"] is True
+    assert len(c.get("/fleet/aircraft", headers=as_("A")).json()) == 1
+    # a user without a database stays empty
+    assert c.get("/snapshot", headers=as_("B")).json()["loaded"] is False
+    assert c.get("/health").json()["status"] == "ok"

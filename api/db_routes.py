@@ -109,6 +109,16 @@ def _load_into_session(ctx: Principal, switch: bool = True) -> dict:
     return out
 
 
+def auto_open(ctx: Principal) -> bool:
+    """Open the saved database into an empty session (after a backend restart)."""
+    if not _H or _bucket(ctx).get("ds") is not None:
+        return False
+    if not get_store().has_database(ctx):
+        return False
+    _load_into_session(ctx)
+    return True
+
+
 def use_excel(ctx: Principal, name: str | None) -> None:
     """Called after an Excel upload into the session: the database view (if any) waits."""
     b = _bucket(ctx)

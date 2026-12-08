@@ -12,6 +12,7 @@ everything, exactly like the Streamlit app.
 from __future__ import annotations
 
 import contextvars
+from starlette.concurrency import run_in_threadpool
 import io
 import os
 import sys
@@ -104,7 +105,8 @@ def _blank_session() -> dict:
     return {"ds": None, "ds0": None, "proj": None, "airline": "",
             "market": None, "market_prev": None, "market_cfg": None,
             "fin": None,     # cached finance result (lazy; reset on every data change)
-            "eff": None}     # (id(ds), ds with Unit_Status derived from Event_History)
+            "eff": None,     # (id(ds), ds with Unit_Status derived from Event_History)
+            "auto_checked": False}   # saved database re-opened after a backend restart?
 
 
 class _UserState:
@@ -192,8 +194,25 @@ async def require_user(request: Request):
     SESSIONS.setdefault(uid, _blank_session())
 
 
+async def reopen_database(request: Request):
+    """The backend keeps sessions in memory: after a restart / redeploy / idle sleep it is empty
+    while the browser still shows the app. Re-open the user's SAVED database once (never an
+    uploaded Excel file — that stays session-only), so every page and Ask Claude keep working."""
+    uid = _current_user.get()
+    if not uid or request.method == "OPTIONS" or request.url.path in ("/data/clear", "/db/open", "/db/erase"):
+        return
+    b = SESSIONS.setdefault(uid, _blank_session())
+    if b.get("auto_checked") or b.get("ds") is not None:
+        return
+    b["auto_checked"] = True
+    try:
+        await run_in_threadpool(db_routes.auto_open, db_routes.Principal(str(uid), _current_token.get()))
+    except Exception:
+        pass
+
+
 app = FastAPI(title="Fleet Forecast API", version="1.0",
-              dependencies=[Depends(require_user)])
+              dependencies=[Depends(require_user), Depends(reopen_database)])
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_credentials=False,
                    allow_methods=["*"], allow_headers=["*"])
 _SAMPLE = os.path.join(_ROOT, "assets", "FLEET_FORECAST_TEST_DATABASE.xlsx")
@@ -748,6 +767,12 @@ def root():
             "loaded": STATE["ds"] is not None, "docs": "/docs"}
 
 
+@app.get("/health")
+def health():
+    """Public: is the service up, and is Ask Claude configured (true/false only — never the key)."""
+    return {"status": "ok", "ai_configured": bool(os.environ.get("ANTHROPIC_API_KEY"))}
+
+
 @app.get("/snapshot")
 def snapshot():
     ds = _ds()
@@ -1043,6 +1068,7 @@ async def data_clear():
     uid, token = _current_user.get(), _current_token.get()
     if uid:
         SESSIONS[uid] = _blank_session()
+        SESSIONS[uid]["auto_checked"] = True       # the app opens the database itself next
         try:                       # best-effort cleanup of any previously-stored file
             if token and httpx is not None:
                 async with httpx.AsyncClient(timeout=15) as client:
