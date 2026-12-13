@@ -351,6 +351,7 @@ def db_rates(lease_id: str):
     # database is what the session shows (an Excel file viewed instead holds other numbers)
     for c in out["cards"]:
         c["running"] = []
+        c["history"] = []
     try:
         b = _bucket(ctx)
         res = _H["finance"]() if _H.get("finance") and _active(b) == "database" else None
@@ -372,6 +373,15 @@ def db_rates(lease_id: str):
                                     "source": None if pd.isna(r["source"]) else str(r["source"]),
                                     "note": None if pd.isna(r["note"]) else str(r["note"])})
                 c["running"] = running
+                # the rate applied in each past year (per unit): one value, or the range when it moved
+                hist = []
+                for (uid, y), g in sub.groupby([sub["unit_id"].astype(str), pd.to_datetime(sub["month"]).dt.year]):
+                    rs = g["rate"].dropna().astype(float)
+                    if rs.empty:
+                        continue
+                    hist.append({"unit_id": uid, "year": int(y), "rate": round(float(rs.iloc[-1]), 2),
+                                 "min": round(float(rs.min()), 2), "max": round(float(rs.max()), 2)})
+                c["history"] = hist
     except Exception:
         pass
     return out

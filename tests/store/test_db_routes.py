@@ -812,6 +812,8 @@ def test_running_rate_on_test_database(api):
     cards = c.get("/db/rates/L-CBP-01", headers=as_("A")).json()["cards"]
     run = [r for x in cards for r in x["running"]]
     assert run and all(r["rate"] is not None and r["month"] <= pd.Timestamp.today().strftime("%Y-%m") for r in run)
+    hist = [h for x in cards for h in x["history"]]
+    assert hist and all(h["year"] <= pd.Timestamp.today().year and h["min"] <= h["rate"] <= h["max"] for h in hist)
 
 
 def test_correct_a_rate_in_place(api):

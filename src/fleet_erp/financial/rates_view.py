@@ -52,7 +52,9 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
     for r in rate_tables:
         if _s(r.get("Rate_Table_ID")) and _f(r.get("Rate")) is not None:
             tables.setdefault(_s(r.get("Rate_Table_ID")), []).append(r)
-    until = until_year or date.today().year + 1
+    # every year from the rate's start to the end of the lease (at least next year)
+    end = _d((lease or {}).get("Redelivery_Date"))
+    until = until_year or max(date.today().year + 1, end.year if end is not None else 0)
     cards = []
     for ev in lease_events:
         if _s(ev.get("Lease_ID")) != lease_id:
