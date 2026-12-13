@@ -1084,12 +1084,25 @@ def _rent_reduction_lines(lease, ctx, rent) -> list[dict]:
     for r in rent:
         by_month[r["month"]] = r["rate"]
     out = []
+    periods = _periods(lease, ctx)
     for seg in pv.segments(ctx.provisions, lease):
-        for ln in pv.reduction_lines(seg, by_month, lease["redelivery"], lease["currency"]):
+        lines = pv.reduction_lines(seg, by_month, lease["redelivery"], lease["currency"])
+        if seg["settlement"] == "end_of_lease" and lines:
+            # built up month by month, settled once in the redelivery month
+            m = _ms(lease["redelivery"])
+            total = r2(sum(ln["amount"] for ln in lines))
+            out.append(_line(lease, seg["unit_id"], None, month=m, type="RENT_REDUCTION", amount=total,
+                             units=r2(sum(ln["units"] for ln in lines)), rate=lines[-1]["rate"],
+                             period_no=_month_period(lease, periods, m),
+                             source="HISTORICAL" if m <= ctx.as_of_month else "PROJECTED",
+                             note=f"rent reduction settled at end of lease: spare {seg['unit_id']} on "
+                                  f"{seg['position'] or 'wing'} {lines[0]['month']:%Y-%m} → {lines[-1]['month']:%Y-%m}"))
+            continue
+        for ln in lines:
             m = ln["month"]
             out.append(_line(lease, seg["unit_id"], None, month=m, type="RENT_REDUCTION", amount=ln["amount"],
                              units=ln["units"], rate=ln["rate"],
-                             period_no=_month_period(lease, _periods(lease, ctx), m),
+                             period_no=_month_period(lease, periods, m),
                              source="HISTORICAL" if m <= ctx.as_of_month else "PROJECTED", note=ln["note"]))
     return out
 

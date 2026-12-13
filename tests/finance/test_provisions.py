@@ -85,3 +85,14 @@ def test_open_installation_runs_on_and_notifies():
 def test_position_names():
     assert [pv.norm_position(x) for x in ("1", "#1", "Left", "LH ENG", "2", "Right engine", "RH", "apu")] == \
         ["LH", "LH", "LH", "LH", "RH", "RH", "RH", "APU"]
+
+
+def test_settled_at_end_of_lease():
+    moves = [{"Unit_ID": "V99001", "Tail": "SX-DVS", "Position": "LH", "Installed_Date": "2026-03-16", "Removed_Date": "2026-05-10"}]
+    df = fe.run(_ds([_prov(settlement="end_of_lease")], moves), None)
+    assert _red(df, "2026-04-01") == 0                                        # nothing off the monthly invoice
+    total = 31000 * 16 / 31 + 31000 + 31000 * 10 / 31
+    assert _red(df, "2031-02-01") == pytest.approx(-total, abs=0.02)          # one settlement in the redelivery month
+    ds = _ds([_prov(settlement="end_of_lease")], [{**moves[0], "Removed_Date": None, "Installed_Date": "2026-11-20"}])
+    n = [x for x in build_notifications(ds, None, [], pd.Timestamp("2026-12-13")) if x["kind"] == "rent_reduction"]
+    assert n and "end of lease" in n[0]["message"]

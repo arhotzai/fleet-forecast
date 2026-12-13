@@ -97,7 +97,9 @@ def build_notifications(workbook, cashflows=None, report=None, today=None,
                                   f"{lease['asset_id']}: rent reduction {'applies since' if started else 'starts'} {since}",
                                   f"Spare {seg['unit_id']} on {seg['position'] or 'wing'} (installed {seg['installed']:%Y-%m-%d}): "
                                   f"rent is reduced by {amt}{until} — lease {lease['lease_id']}. "
-                                  "Check the lessor's rent invoice shows the reduction.",
+                                  + ("Settled at end of lease: keep it in the redelivery settlement."
+                                     if seg.get("settlement") == "end_of_lease"
+                                     else "Check the lessor's rent invoice shows the reduction."),
                                   lease["lease_id"], lease["asset_id"], since,
                                   f"{seg['provision_id']}|{seg['unit_id']}|{seg['installed']:%Y-%m-%d}"))
         except Exception:

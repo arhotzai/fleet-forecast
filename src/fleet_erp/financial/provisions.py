@@ -14,6 +14,8 @@ Types:
     start_rule  "install" (from the installation date) | "days_after" (installation + days)
     days        days after installation before it applies (start_rule days_after)
     spares      [Unit_ID, …] the spares that count; empty = every spare engine / APU in Fleet
+    settlement  "monthly" (off each month's rent invoice) | "end_of_lease" (built up, settled
+                once at redelivery)
   Each installation gives a segment from max(install (+ days), Start_Date, delivery) to
   min(removal, End_Date, redelivery) — both inclusive. Without a removal date the spare is
   still on wing: the segment runs to the end of the provision / lease. Months are prorated by
@@ -150,7 +152,8 @@ def segments(data: dict, lease: dict) -> list[dict]:
             out.append({"provision_id": p["provision_id"], "unit_id": m["unit_id"], "position": m["position"],
                         "installed": m["installed"], "removed": m["removed"], "start": start, "end": end,
                         "open": m["removed"] is None, "basis": pr.get("basis") or "amount",
-                        "amount": _f(pr.get("amount")), "percent": _f(pr.get("percent"))})
+                        "amount": _f(pr.get("amount")), "percent": _f(pr.get("percent")),
+                        "settlement": "end_of_lease" if pr.get("settlement") == "end_of_lease" else "monthly"})
     return sorted(out, key=lambda s: (s["start"], s["unit_id"]))
 
 
