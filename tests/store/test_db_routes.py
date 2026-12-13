@@ -826,6 +826,9 @@ def test_correct_a_rate_in_place(api):
     assert card["reimbursement"] == "lesser_of_cost" and card["event_cost"] == 2500000
     assert card["lessor_contribution"] == 300000 and card["lessor_contribution_escalated"] is False
     assert card["esc_raw"]["pct"] == 4 and card["base_rows"]
+    c.post("/db/rates/3714/event", json={"event_id": "PRSV", "params": {"running_rate": 251.5, "running_rate_date": "2026-01-01"}}, headers=as_("A"))
+    card = c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]
+    assert card["running_rate"] == 251.5 and card["running_rate_date"] == "2026-01-01"
     r = c.post("/db/rates/3714/event", json={"event_id": "PRSV", "params": {"lessor_contribution": None}}, headers=as_("A"))
     assert c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]["lessor_contribution"] is None
     assert c.post("/db/rates/3714/event", json={"event_id": "PRSV", "changes": {"Lease_ID": "x"}},
