@@ -960,3 +960,48 @@ def test_tail_code():
     assert tail_code("SX-DVS") == "DVS" and tail_code("5B-DCA") == "DCA" and tail_code("N123AB") == "3AB"
     assert lease_id_of({"Asset_Kind": "Aircraft", "Registration": "SX-DVS", "MSN": "3714"}) == "DVS"
     assert lease_id_of({"Asset_Kind": "Aircraft", "MSN": "3714"}) == "3714"
+
+
+def test_assistant_uses_lease_tools_and_page(api, monkeypatch):
+    """The assistant panel: page context + conversation reach Claude, lease tools return lease data."""
+    import sys
+    import types
+    from types import SimpleNamespace as NS
+    c = api
+    test_special_provision_rent_reduction(api)
+    seen: list = []
+
+    class FakeMessages:
+        def create(self, **kw):
+            seen.append(list(kw["messages"]))
+            if len(seen) == 1:
+                return NS(stop_reason="tool_use", content=[
+                    NS(type="tool_use", id="t1", name="lease_provisions", input={"lease_id": "3714"}),
+                    NS(type="tool_use", id="t2", name="lease_rates", input={"lease_id": "3714"}),
+                    NS(type="tool_use", id="t3", name="leases", input={}),
+                    NS(type="tool_use", id="t4", name="cashflow_summary", input={"lease_id": "3714"}),
+                    NS(type="tool_use", id="t5", name="notifications", input={})])
+            return NS(stop_reason="end_turn", content=[NS(type="text", text="Rent reduction of $31,000 applies.")])
+
+    fake = types.ModuleType("anthropic")
+    fake.Anthropic = lambda **kw: NS(messages=FakeMessages())
+    hx = types.ModuleType("httpx2")
+    hx.Client = lambda **kw: None
+    monkeypatch.setitem(sys.modules, "anthropic", fake)
+    monkeypatch.setitem(sys.modules, "httpx2", hx)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    r = c.post("/ai/ask", json={"question": "Any savings on this lease?", "page": {"path": "/data-editor", "lease": "3714"},
+                                "history": [{"role": "assistant", "text": "Hi"}, {"role": "user", "text": "hello"},
+                                            {"role": "assistant", "text": "Hello!"}]}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    assert r.json()["answer"] == "Rent reduction of $31,000 applies."
+    first = seen[0]
+    assert "lease=3714" in first[0]["content"]
+    assert [m["role"] for m in first] == ["user", "assistant", "user", "assistant", "user"]
+    assert first[-1]["content"] == "Any savings on this lease?"
+    results = {x["tool_use_id"]: json.loads(x["content"]) if x["content"].startswith(("{", "[")) else x["content"]
+               for x in seen[1][-1]["content"]}
+    assert results["t1"]["reductions"][0]["per_month"] == 31000
+    assert "error" not in results["t2"]
+    assert any(l.get("Lease_ID") == "3714" for l in results["t3"])
+    assert isinstance(results["t4"], list) and isinstance(results["t5"], list)

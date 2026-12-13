@@ -1100,7 +1100,15 @@ _AI_SYSTEM = (
     "for an engine, sorted soonest-first — use this to find which LLP hits first), search_events "
     "(filter projected events), unit_status (current readings for a unit or tail). Always call a "
     "tool rather than saying data is missing. Be concise and specific: cite numbers, tail/serial "
-    "IDs and dates; flag risks. Never invent values — if a tool returns nothing, say so."
+    "IDs and dates; flag risks. Never invent values — if a tool returns nothing, say so.\n"
+    "You are also the lease-finance assistant: leases, rates (MR, escalation), reserves and claims, "
+    "special provisions (rent reductions, replacement engines), cash flows and notifications. Tools: "
+    "leases, lease_rates, lease_reserves, lease_provisions, cashflow_summary, notifications. "
+    "The user may tell you the page they are on and the lease or aircraft open — start from that. "
+    "When you see something worth acting on (money to claim, a rent reduction missing from an invoice, "
+    "an escalation due, an inconsistent rate, missing data), say so plainly and suggest the change and "
+    "where in the app to make it (e.g. Lease Manager → Rates → Edit). You cannot change data yourself: "
+    "never say you changed anything. Keep answers short: a few lines or a small table."
 )
 
 
@@ -1158,7 +1166,53 @@ _TOOLS = [
      "input_schema": {"type": "object", "properties": {"kind": {"type": "string"}, "unit_type": {"type": "string"}, "event": {"type": "string"}, "tail": {"type": "string"}, "unit": {"type": "string"}, "limit": {"type": "integer"}}}},
     {"name": "unit_status", "description": "Current status (since-last, limit, remaining, TSN/CSN) for a unit serial or an aircraft tail.",
      "input_schema": {"type": "object", "properties": {"unit_or_tail": {"type": "string"}}, "required": ["unit_or_tail"]}},
+    {"name": "leases", "description": "All leases: lease ID, asset (tail / serial), lessor, delivery and redelivery dates, rent, currency.",
+     "input_schema": {"type": "object", "properties": {}}},
+    {"name": "lease_rates", "description": "Every rate of one lease (MR per event and unit, escalation, rate by year, rate charged now).",
+     "input_schema": {"type": "object", "properties": {"lease_id": {"type": "string"}}, "required": ["lease_id"]}},
+    {"name": "lease_reserves", "description": "Reserve balances, claims and reimbursements per event / unit of one lease, as of today or a date (YYYY-MM-DD).",
+     "input_schema": {"type": "object", "properties": {"lease_id": {"type": "string"}, "as_of": {"type": "string"}}, "required": ["lease_id"]}},
+    {"name": "lease_provisions", "description": "Special provisions of one lease (rent reductions, replacement engines), engine/APU installations on its aircraft and the rent reductions they give.",
+     "input_schema": {"type": "object", "properties": {"lease_id": {"type": "string"}}, "required": ["lease_id"]}},
+    {"name": "cashflow_summary", "description": "Cash flows totalled by year and line type (rent, MR accrual, claims, reductions…), optionally for one lease or asset and a YYYY-MM range.",
+     "input_schema": {"type": "object", "properties": {"lease_id": {"type": "string"}, "asset_id": {"type": "string"}, "from": {"type": "string"}, "to": {"type": "string"}}}},
+    {"name": "notifications", "description": "Current reminders and alerts (escalations due, rent reductions, redeliveries, invoices to check…).",
+     "input_schema": {"type": "object", "properties": {}}},
 ]
+
+
+def _fin_tool(name, inp):
+    """Lease-finance tools for the assistant — the same data the Lease Manager pages show."""
+    from api import db_routes as dbr
+    lid = str(inp.get("lease_id") or "").strip()
+    if name == "leases":
+        try:
+            rows = dbr.db_table("Leases").get("rows", [])
+        except Exception:
+            rows = (finance_leases() or {}).get("leases", [])
+        keep = ("Lease_ID", "Asset_ID", "Asset_Kind", "Lessor", "Lessee", "Delivery_Date", "Redelivery_Date",
+                "Monthly_Rent", "Currency", "Status")
+        return [{k: r.get(k) for k in keep if k in r} for r in rows][:200]
+    if name == "lease_rates":
+        return dbr.db_rates(lid)
+    if name == "lease_reserves":
+        return dbr.db_reserves(lid, as_of=inp.get("as_of") or None)
+    if name == "lease_provisions":
+        return dbr.db_provisions(lid)
+    if name == "cashflow_summary":
+        df = _cashflow_df(lid or None, None, inp.get("asset_id") or None, inp.get("from"), inp.get("to"))
+        if df is None or df.empty:
+            return []
+        d = df.copy()
+        d["year"] = pd.to_datetime(d["month"]).dt.year
+        g = d.groupby(["year", "type"], as_index=False)["amount"].sum()
+        return [{"year": int(r.year), "type": r.type, "amount": round(float(r.amount), 2)} for r in g.itertuples()]
+    if name == "notifications":
+        res = dbr.notifications()
+        items = res if isinstance(res, list) else (res or {}).get("notifications", [])
+        return [{k: n.get(k) for k in ("kind", "severity", "title", "message", "due_date", "lease_id") if k in n}
+                for n in items][:60]
+    return {"error": "unknown tool"}
 
 
 def _dispatch(name, inp):
@@ -1172,6 +1226,10 @@ def _dispatch(name, inp):
             return _tool_search_events(**inp)
         if name == "unit_status":
             return _tool_unit_status(inp.get("unit_or_tail", ""))
+        if name in ("leases", "lease_rates", "lease_reserves", "lease_provisions", "cashflow_summary", "notifications"):
+            return _fin_tool(name, inp)
+    except HTTPException as e:
+        return {"error": str(e.detail)}
     except Exception as e:
         return {"error": str(e)}
     return {"error": "unknown tool"}
@@ -1232,9 +1290,12 @@ async def ai_ask(body: dict):
     question = str((body or {}).get("question", "")).strip()
     if not question:
         raise HTTPException(400, "Please include a question.")
+    page = (body or {}).get("page") or {}
+    history = [h for h in ((body or {}).get("history") or [])[-10:]
+               if isinstance(h, dict) and h.get("role") in ("user", "assistant") and str(h.get("text") or "").strip()]
     ds = _ds()
     if ds is None:
-        raise HTTPException(400, "Upload a workbook first.")
+        raise HTTPException(400, "Open your database or upload a workbook first.")
     key = os.environ.get("ANTHROPIC_API_KEY")
     if not key:
         raise HTTPException(400, "No ANTHROPIC_API_KEY configured on the server.")
@@ -1247,11 +1308,22 @@ async def ai_ask(body: dict):
         client = anthropic.Anthropic(
             api_key=key,
             http_client=httpx2.Client(headers={"accept-encoding": "identity"}, timeout=90))
-        messages = [{"role": "user", "content": f"{_ai_context(ds)}\n\nQUESTION: {question}"}]
+        where = ""
+        if isinstance(page, dict) and page:
+            where = "\n\nTHE USER IS ON: " + ", ".join(f"{k}={str(v)[:80]}" for k, v in page.items() if v)
+        messages = [{"role": "user", "content": f"{_ai_context(ds)}{where}\n\n(Conversation starts.)"},
+                    {"role": "assistant", "content": "Understood."}]
+        while history and history[0]["role"] == "assistant":
+            history = history[1:]
+        for h in history:
+            messages.append({"role": h["role"], "content": str(h["text"])[:4000]})
+        if messages[-1]["role"] == "user":
+            messages.append({"role": "assistant", "content": "Noted."})
+        messages.append({"role": "user", "content": question})
         answer = ""
-        for _ in range(6):   # tool-use loop
+        for _ in range(8):   # tool-use loop
             msg = client.messages.create(
-                model="claude-opus-4-8", max_tokens=3000,
+                model="claude-opus-5-5", max_tokens=4000,
                 thinking={"type": "adaptive"}, system=_AI_SYSTEM,
                 tools=_TOOLS, messages=messages)
             if msg.stop_reason == "tool_use":
