@@ -15,8 +15,9 @@ def _ds(**sheets):
     return Dataset(sheets={k: pd.DataFrame(v) for k, v in sheets.items()})
 
 
-def _cfg(as_of):
-    return [{"Setting": "As_Of_Date", "Value": as_of}]
+def _cfg(as_of, without_util="Yes"):
+    # the worked examples accrue calendar (MONTH) MR without utilisation
+    return [{"Setting": "As_Of_Date", "Value": as_of}, {"Setting": "MR_Without_Utilisation", "Value": without_util}]
 
 
 def _lines(df, typ, **flt):

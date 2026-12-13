@@ -172,7 +172,8 @@ def test_new_asset_contract_only(client):
     assert "ESN-NEW-1" not in j["assets"]["ENGINE"]            # never enters the fleet/projection
     cf = client.get("/finance/cashflows?lease_id=NEW1").json()
     types = {x["type"] for x in cf}
-    assert {"RENT", "MR_ACCRUAL", "MR_BALANCE"} <= types and not types & {"MR_CLAIM", "EOL_COMP"}
+    # no utilisation → no MR (only rent) unless Config MR_Without_Utilisation = Yes
+    assert "RENT" in types and not types & {"MR_ACCRUAL", "MR_CLAIM", "EOL_COMP"}
     assert all(x["units"] <= 1 for x in cf if x["type"] == "MR_ACCRUAL")   # MONTH basis only
     msgs = " ".join(i["message"] for i in client.get("/finance/status").json()["issues"])
     assert "contract-only" in msgs

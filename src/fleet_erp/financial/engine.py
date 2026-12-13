@@ -154,6 +154,8 @@ class _Ctx:
         d = pd.to_datetime(cfg.get("As_Of_Date"), errors="coerce")
         self.as_of = (pd.Timestamp.today() if pd.isna(d) else pd.Timestamp(d)).normalize()
         self.as_of_month = _ms(self.as_of)        # months ≤ this are HISTORICAL
+        # Config MR_Without_Utilisation = Yes → MONTH-basis MR also accrues in months without utilisation
+        self.month_without_util = str(cfg.get("MR_Without_Utilisation") or "").strip().lower() in ("yes", "true", "1", "y")
         self.issues: list[tuple[str, str]] = []
         self.flags: list[dict] = []
         self.rh_checked: dict = {}
@@ -601,6 +603,9 @@ def _month_rows(lev, lease, uid, ctx, low, issues, start=None, only=None, slices
     """Per lease month (or per given slice): utilisation, ratio, derate, units, escalation factor."""
     rows, prev_ratio, missing = [], None, 0
     apu_k = _f((lev["params"] or {}).get("apu_hr_per_fh")) or 1.0
+    # no accrual before the rate applies (Rate_Start_Date); none either in months without utilisation
+    rs = lev.get("rate_start")
+    first = _ms(rs) if rs is not None else None
     if slices is None:
         slices = [{"month": m, "frac": frac, "d": max(m, lease["delivery"]), "period_no": None}
                   for m, frac in _lease_months(lease)]
@@ -608,8 +613,10 @@ def _month_rows(lev, lease, uid, ctx, low, issues, start=None, only=None, slices
         m, frac = sl["month"], sl["frac"]
         if frac <= 0 or (start is not None and m < start) or (only is not None and m not in only):
             continue
+        if first is not None and m < first:
+            continue
         u = ctx.util(uid, m)
-        if u is None and lev["basis"] != "MONTH":
+        if u is None and not (lev["basis"] == "MONTH" and ctx.month_without_util):
             missing += 1
             continue
         fh, fc, src, inherited = u if u is not None else (

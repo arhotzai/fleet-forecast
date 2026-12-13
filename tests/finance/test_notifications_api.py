@@ -76,7 +76,7 @@ def test_endpoints_idle_without_data(client):
 def test_endpoints_with_platform_sheets(client):
     with open(SAMPLE, "rb") as fh:
         sheets = pd.read_excel(fh, sheet_name=None)
-    sheets["Config"] = pd.DataFrame([{"Setting": "As_Of_Date", "Value": "2026-10-14"}])
+    sheets["Config"] = pd.DataFrame([{"Setting": "As_Of_Date", "Value": "2026-10-14"}, {"Setting": "MR_Without_Utilisation", "Value": "Yes"}])
     sheets["Leases"] = pd.DataFrame([{"Lease_ID": "TL1", "Asset_Kind": "AIRCRAFT", "Asset_ID": "DEMO-02",
                                       "Leased_Owned": "Leased", "Delivery_Date": "2026-01-01",
                                       "Redelivery_Date": "2027-12-31", "Currency": "USD"}])

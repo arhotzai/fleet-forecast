@@ -15,8 +15,9 @@ def _ds(**sheets):
     return Dataset(sheets={k: pd.DataFrame(v) for k, v in sheets.items()})
 
 
-def _cfg(as_of):
-    return [{"Setting": "As_Of_Date", "Value": as_of}]
+def _cfg(as_of, without_util="Yes"):
+    # the worked examples accrue calendar (MONTH) MR without utilisation
+    return [{"Setting": "As_Of_Date", "Value": as_of}, {"Setting": "MR_Without_Utilisation", "Value": without_util}]
 
 
 def _hist(unit, start, end, fh, fc):
@@ -404,3 +405,11 @@ def test_lessor_contribution_fixed_and_escalated():
                    {"delivery": pd.Timestamp(CBP["Delivery_Date"])}, pd.Timestamp("2027-01-01"))
     assert lc == pytest.approx(-30000 * f, abs=0.01)
     assert _at(df, "MR_BALANCE", "2027-01-01")["amount"].tolist() == [0.00]              # full reimbursement
+
+
+def test_mr_only_from_rate_start_and_with_utilisation():
+    ev = {**MT24, "Rate_Start_Date": "2026-01-01"}
+    hist = _hist("TS-CBP", "2026-03-01", "2026-05-01", 300, 150)
+    df = fe.run(_ds(Config=_cfg("2026-10-14", without_util="No"), Leases=[CBP], Lease_Events=[ev], Historic_Utilization=hist), None)
+    months = sorted(_at_type := df[df["type"] == "MR_ACCRUAL"]["month"].dt.strftime("%Y-%m").unique())
+    assert months == ["2026-03", "2026-04", "2026-05"]          # not from delivery, not without utilisation
