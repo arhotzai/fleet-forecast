@@ -1014,20 +1014,21 @@ def test_utilisation_upload_template_read_save(api):
     r = c.get("/db/utilisation/template", headers=as_("A"))
     assert r.status_code == 200
     tpl = pd.read_excel(_io.BytesIO(r.content))
-    assert list(tpl.columns) == ["Tail / Serial", "Kind", "From", "To", "FH", "FC", "TSN", "CSN"]
-    assert len(tpl) > 0 and set(tpl["Kind"]) <= {"Aircraft", "Engine", "APU"} and tpl["FH"].isna().all()
-    unit = str(tpl[tpl["Kind"] == "Engine"].iloc[0]["Tail / Serial"])
+    assert list(tpl.columns) == ["Tail / Serial", "From", "To", "FH", "FC", "TSN", "CSN"]
+    assert len(tpl) > 0 and tpl["FH"].isna().all()
+    from api import db_routes as _dbr
+    unit = next(u["Unit"] for u in _dbr._util_units(_dbr.Principal(USERS["A"][0], USERS["A"][1])) if u["Kind"] == "Engine")
     # a workbook with another tab first: the utilisation tab is found
     buf = _io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         pd.DataFrame({"x": [1]}).to_excel(xw, sheet_name="Notes", index=False)
-        pd.DataFrame([{"ESN": unit, "Kind": "Engine", "Start": "16/01/2026", "End": "15/02/2026", "FH": 310, "FC": 155,
+        pd.DataFrame([{"ESN": unit, "Start": "16/01/2026", "End": "15/02/2026", "FH": 310, "FC": 155,
                        "TSN": 41000, "CSN": 20000}]).to_excel(xw, sheet_name="Util Jan", index=False)
     r = c.post("/db/utilisation/read", files={"file": ("u.xlsx", buf.getvalue(), XLSX)}, headers=as_("A"))
     assert r.status_code == 200, r.text
     got = r.json()
     assert got["sheet"] == "Util Jan" and got["sheets"] == ["Notes", "Util Jan"]
-    assert got["rows"] == [{"Unit": unit, "Kind": "Engine", "From": "2026-01-16", "To": "2026-02-15",
+    assert got["rows"] == [{"Unit": unit, "From": "2026-01-16", "To": "2026-02-15",
                             "FH": 310.0, "FC": 155.0, "TSN": 41000.0, "CSN": 20000.0}]
     r = c.post("/db/utilisation/save", json={"rows": got["rows"], "update_status": True}, headers=as_("A"))
     assert r.status_code == 200, r.text

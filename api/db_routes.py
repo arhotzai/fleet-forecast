@@ -1313,9 +1313,8 @@ async def claims_read(file: UploadFile = File(...), lease_id: str = Form(""), ev
 # One row per unit and period: Tail (aircraft) or serial (engine / APU), From, To, FH, FC, TSN, CSN.
 # Saved into Historic_Utilization by calendar month (a longer period is split by days); the
 # latest TSN / CSN can also update the unit's Unit_Status rows.
-_UTIL_HEAD = ["Tail / Serial", "Kind", "From", "To", "FH", "FC", "TSN", "CSN"]
+_UTIL_HEAD = ["Tail / Serial", "From", "To", "FH", "FC", "TSN", "CSN"]
 _UTIL_COLS = {"Unit": ("tail / serial", "tail", "serial", "esn", "s/n", "sn", "unit", "registration", "reg", "aircraft", "msn"),
-              "Kind": ("kind", "type of unit", "unit kind", "asset"),
               "From": ("from", "start", "period start", "date from"),
               "To": ("to", "end", "period end", "date to", "until"),
               "FH": ("fh", "flight hour", "hours", "hrs"),
@@ -1363,13 +1362,13 @@ def db_utilisation_template():
     """Sample utilisation file: one row per aircraft, engine and APU of the database, figures blank."""
     ctx = _ctx()
     units = _util_units(ctx)
-    df = pd.DataFrame([{"Tail / Serial": u["Unit"], "Kind": u["Kind"], "From": None, "To": None,
+    df = pd.DataFrame([{"Tail / Serial": u["Unit"], "From": None, "To": None,
                         "FH": None, "FC": None, "TSN": None, "CSN": None} for u in units], columns=_UTIL_HEAD)
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         df.to_excel(xw, sheet_name="Utilisation", index=False)
         ws = xw.sheets["Utilisation"]
-        for col, w in zip("ABCDEFGH", (18, 10, 12, 12, 10, 10, 12, 12)):
+        for col, w in zip("ABCDEFG", (18, 12, 12, 10, 10, 12, 12)):
             ws.column_dimensions[col].width = w
         ws.freeze_panes = "A2"
     return StreamingResponse(io.BytesIO(buf.getvalue()), media_type=_XLSX, headers={
@@ -1436,9 +1435,7 @@ def _read_utilisation(data: bytes, name: str, sheet: str | None) -> dict:
         if d1 < d0:
             issues.append(f"Row {i + 2}: {uid} To is before From — skipped.")
             continue
-        kind = g("Kind")
-        kind = "" if kind is None or (not isinstance(kind, str) and pd.isna(kind)) else str(kind).strip()
-        rows.append({"Unit": uid, "Kind": kind, "From": d0.strftime("%Y-%m-%d"), "To": d1.strftime("%Y-%m-%d"),
+        rows.append({"Unit": uid, "From": d0.strftime("%Y-%m-%d"), "To": d1.strftime("%Y-%m-%d"),
                      "FH": fh, "FC": fc, "TSN": tsn, "CSN": csn})
     return {"sheets": names, "sheet": pick, "rows": rows, "issues": issues}
 
@@ -1491,9 +1488,11 @@ def db_utilisation_save(body: dict = Body(...), reload: bool = True):
     rows = [r for r in (body.get("rows") or []) if r.get("Unit") and (r.get("From") or r.get("To"))]
     if not rows:
         raise HTTPException(400, "No rows to save.")
+    # the kind (aircraft / engine / APU) comes from the database: tails and serials are unique
+    kinds = {u["Unit"].upper(): u["Kind"] for u in _util_units(ctx)}
     hist: list[dict] = []
     for r in rows:
-        hist += utilisation_months(r)
+        hist += utilisation_months({**r, "Kind": kinds.get(str(r["Unit"]).strip().upper(), r.get("Kind") or "")})
     recs: dict = {"Historic_Utilization": hist}
     if body.get("update_status"):
         latest: dict[str, dict] = {}
