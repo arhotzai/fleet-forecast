@@ -9,6 +9,7 @@
 | `20261207000200_workbook_tables.sql` | one table per Excel sheet (`wb_config` … `wb_mr_ledger`, `invoice_lines`) with RLS select/insert/update/delete. **Generated** from `src/fleet_erp/store/schema.py` |
 | `20261207000300_documents.sql` | `documents` (metadata + invoice workflow status; file in Storage) and `notifications`, both with RLS |
 | `20261207000400_erase.sql` | `erase_tenant(p_tenant)` (owner only; leaves one audit line) |
+| `20261213000100_provisions.sql` | `wb_lease_provisions`, `wb_unit_movements` (special provisions, engine / APU installations) + `erase_tenant()` covering them. Until it runs, these two read as empty and saving to them says to run it |
 | `20261207000500_storage.sql` | private bucket `fleet-docs` + `storage.objects` policies on `<tenant_id>/…` |
 
 Every tenant table: `tenant_id` in the primary key, `updated_at`, RLS on, policy

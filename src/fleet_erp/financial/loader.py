@@ -40,6 +40,7 @@ SHEET_COLUMNS: dict[str, list[str]] = {
     "Rate_History": ["Lease_ID", "Event_ID", "Unit_ID", "Effective_From", "Period_No", "Rate",
                      "Rate_Table_ID", "Basis", "Currency", "Escalation_Frequency", "Reason", "Source",
                      "Notes"],
+    "Lease_Provisions": ["Lease_ID", "Provision_ID", "Type", "Start_Date", "End_Date", "Params", "Notes"],
     "MR_Opening_Balances": ["Lease_ID", "Event_ID", "Unit_ID", "As_Of_Date", "Balance", "Currency", "Notes"],
     "MR_Ledger": ["Lease_ID", "Event_ID", "Unit_ID", "Date", "Type", "Reference", "Amount", "Currency",
                   "Notes"],
@@ -53,7 +54,7 @@ SHEET_COLUMNS: dict[str, list[str]] = {
 FINANCE_SHEETS = tuple(SHEET_COLUMNS)
 DATE_COLUMNS = {"Delivery_Date", "Redelivery_Date", "Rent_Escalation_Date", "Rate_Start_Date",
                 "Escalation_Date", "Adjustment_Date", "Period_Start", "Period_End", "Effective_From",
-                "As_Of_Date", "Date"}
+                "As_Of_Date", "Date", "Start_Date", "End_Date", "Installed_Date", "Removed_Date"}
 LEDGER_TYPES = ("ACCRUAL", "PAYMENT", "CLAIM", "REIMBURSEMENT", "ADJUSTMENT")
 INVOICE_LINE_TYPES = ("RENT", "MR", "EOL", "ADJUSTMENT", "OTHER")
 

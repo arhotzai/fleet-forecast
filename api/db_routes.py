@@ -1124,6 +1124,138 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
     return {"lease_id": lease_id, "items": sorted(items.values(), key=lambda x: (x["event_id"], x["unit_id"] or ""))}
 
 
+# ───────────────────────── special provisions ─────────────────────────
+def _prov_data(ctx):
+    from fleet_erp.financial import provisions as pv
+    st = get_store()
+    t = {s: _run(st.table_get, ctx, s)["rows"] for s in ("Lease_Provisions", "Unit_Movements", "Fleet", "Components", "Leases")}
+    return pv, t, pv.load(t)
+
+
+@router.get("/db/provisions/{lease_id}")
+def db_provisions(lease_id: str):
+    """Special provisions of a lease + the engine / APU installations on its aircraft + the
+    rent reductions they give (per installation: from, to, per month, total to date)."""
+    ctx = _ctx()
+    pv, t, data = _prov_data(ctx)
+    lr = next((r for r in t["Leases"] if str(r.get("Lease_ID") or "") == lease_id), None)
+    if lr is None:
+        raise HTTPException(404, "No such lease.")
+    def d(v):
+        t = pd.to_datetime(v, errors="coerce") if v not in (None, "") else pd.NaT
+        return None if pd.isna(t) else pd.Timestamp(t).normalize()
+    lease = {"lease_id": lease_id, "asset_id": str(lr.get("Asset_ID") or ""), "delivery": d(lr.get("Delivery_Date")),
+             "redelivery": d(lr.get("Redelivery_Date")), "currency": str(lr.get("Currency") or "USD")}
+    today = pd.Timestamp.today().normalize()
+    # the rent of each month from the forecast (when the saved database is shown), else the lease's rent
+    rent: dict = {}
+    try:
+        res = _H["finance"]() if _H.get("finance") and _active(_bucket(ctx)) == "database" else None
+        lines = getattr(res, "lines", None)
+        if lines is not None and not lines.empty:
+            rl = lines[(lines["lease_id"].astype(str) == lease_id) & (lines["type"] == "RENT")]
+            rent = {pd.Timestamp(m): float(r) for m, r in zip(rl["month"], rl["rate"]) if r is not None and not pd.isna(r)}
+    except Exception:
+        rent = {}
+    flat = None
+    try:
+        flat = float(lr.get("Monthly_Rent")) if lr.get("Monthly_Rent") not in (None, "") else None
+    except (TypeError, ValueError):
+        flat = None
+    segs = []
+    for sg in pv.segments(data, lease):
+        horizon = lease["redelivery"] or (today + pd.DateOffset(years=1))
+        by_month = rent or ({m: flat for m, _f in pv.monthly(sg, horizon)} if flat else {})
+        lines = pv.reduction_lines(sg, by_month, horizon, lease["currency"])
+        done = [x for x in lines if x["month"] <= today]
+        f = lambda v: None if v is None else v.strftime("%Y-%m-%d")
+        segs.append({"provision_id": sg["provision_id"], "unit_id": sg["unit_id"], "position": sg["position"],
+                     "installed": f(sg["installed"]), "removed": f(sg["removed"]), "start": f(sg["start"]),
+                     "end": f(sg["end"]) if not sg["open"] else None, "open": sg["open"],
+                     "active": sg["start"] <= today and (sg["end"] is None or sg["end"] >= today or sg["open"]),
+                     "per_month": lines[-1]["rate"] if lines else None,
+                     "to_date": round(-sum(x["amount"] for x in done), 2),
+                     "this_month": round(-sum(x["amount"] for x in lines if x["month"] == today.replace(day=1)), 2)})
+    provs = [{**{k: r.get(k) for k in ("Lease_ID", "Provision_ID", "Type", "Start_Date", "End_Date", "Notes")},
+              "params": pv.params(r.get("Params"))}
+             for r in t["Lease_Provisions"] if str(r.get("Lease_ID") or "") == lease_id]
+    moves = [r for r in t["Unit_Movements"] if str(r.get("Tail") or "") == lease["asset_id"]]
+    spares = [{"unit_id": u, "kind": k} for u, k in sorted(data["spares"].items())]
+    return {"lease_id": lease_id, "tail": lease["asset_id"], "currency": lease["currency"], "types": pv.PROVISION_TYPES,
+            "provisions": provs, "movements": moves, "spares": spares, "reductions": segs}
+
+
+_MOVE_COLS = {"Unit_ID": ("esn", "serial", "unit", "engine", "apu", "s/n", "sn", "unit_id", "component"),
+              "Tail": ("tail", "aircraft", "registration", "reg", "a/c", "ac", "msn"),
+              "Position": ("position", "pos", "slot"),
+              "Installed_Date": ("install", "on date", "on wing", "fitted", "installation", "date on"),
+              "Removed_Date": ("remov", "off date", "off wing", "date off"),
+              "Notes": ("note", "remark", "comment", "reason")}
+
+
+def _read_movements(data: bytes, name: str) -> tuple[list[dict], list[str]]:
+    import io
+    if name.lower().endswith((".csv", ".txt")):
+        frames = {"csv": pd.read_csv(io.BytesIO(data), sep=None, engine="python")}
+    else:
+        frames = pd.read_excel(io.BytesIO(data), sheet_name=None)
+    best, cols = None, {}
+    for _n, df in frames.items():
+        m: dict = {}
+        for c in df.columns:
+            lc = str(c).strip().lower()
+            for k, keys in _MOVE_COLS.items():
+                if k not in m and any(x in lc for x in keys):
+                    m[k] = c
+                    break
+        if "Unit_ID" in m and "Installed_Date" in m and (best is None or len(m) > len(cols)):
+            best, cols = df, m
+    if best is None:
+        return [], ["No sheet with an engine / APU serial and an installation date column was found."]
+    rows, issues = [], []
+    for i, r in best.iterrows():
+        g = lambda k: r.get(cols[k]) if k in cols else None
+        uid = "" if pd.isna(g("Unit_ID")) else str(g("Unit_ID")).strip()
+        on = pd.to_datetime(g("Installed_Date"), errors="coerce", dayfirst=True)
+        if not uid or pd.isna(on):
+            continue
+        off = pd.to_datetime(g("Removed_Date"), errors="coerce", dayfirst=True) if "Removed_Date" in cols else pd.NaT
+        tail = "" if "Tail" not in cols or pd.isna(g("Tail")) else str(g("Tail")).strip()
+        if not tail:
+            issues.append(f"Row {i + 2}: {uid} has no aircraft — skipped.")
+            continue
+        rows.append({"Unit_ID": uid, "Tail": tail,
+                     "Position": "" if "Position" not in cols or pd.isna(g("Position")) else str(g("Position")).strip(),
+                     "Installed_Date": on.strftime("%Y-%m-%d"),
+                     "Removed_Date": None if pd.isna(off) else off.strftime("%Y-%m-%d"),
+                     "Notes": "" if "Notes" not in cols or pd.isna(g("Notes")) else str(g("Notes")).strip()})
+    return rows, issues
+
+
+@router.post("/db/movements/read")
+async def db_movements_read(file: UploadFile = File(...)):
+    """An installations / removals file (Excel or CSV) → rows to review. Nothing is saved."""
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Empty file.")
+    try:
+        rows, issues = await run_in_threadpool(_read_movements, data, file.filename or "")
+    except Exception as e:
+        raise HTTPException(400, f"Could not read the file: {e}")
+    return {"rows": rows, "issues": issues}
+
+
+@router.post("/db/movements/save")
+def db_movements_save(body: dict = Body(...), reload: bool = True):
+    """{rows: [{Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes}]} → merged into
+    Unit_Movements by (Unit_ID, Installed_Date)."""
+    ctx = _ctx()
+    rows = [r for r in (body.get("rows") or []) if r.get("Unit_ID") and r.get("Installed_Date")]
+    if not rows:
+        raise HTTPException(400, "No rows to save.")
+    return _after_edit(ctx, _run(get_store().upsert_records, ctx, {"Unit_Movements": rows}, "movements"), reload)
+
+
 @router.post("/claims/read")
 async def claims_read(file: UploadFile = File(...), lease_id: str = Form(""), event_id: str = Form("")):
     """Upload a claim invoice: kept with the lease in Documents; Claude reads the date, amount and

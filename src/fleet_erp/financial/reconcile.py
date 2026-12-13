@@ -52,7 +52,7 @@ def _tol(kind: str, calc_value: float | None) -> float:
         return BAND["rate"] + 1e-9
     return max(BAND["qty_abs"], c * BAND["qty_pct"] / 100.0) + 1e-9
 
-_ENGINE_TYPE = {"RENT": "Rent", "MR_ACCRUAL": "MR", "MR_CLAIM": "Claim", "EOL_COMP": "EOL",
+_ENGINE_TYPE = {"RENT": "Rent", "RENT_REDUCTION": "Rent", "MR_ACCRUAL": "MR", "MR_CLAIM": "Claim", "EOL_COMP": "EOL",
                 "ADJ_DEBIT": "Adjustment", "ADJ_CREDIT": "Adjustment"}
 _MATCHABLE = {"Rent", "MR", "Claim", "EOL", "Adjustment"}
 
@@ -127,7 +127,9 @@ def _calc_rows(cashflows_df) -> list[dict]:
             continue
         out.append({"lease_id": _s(r.get("lease_id")), "event_id": _s(r.get("event_id")),
                     "unit_id": _s(r.get("unit_id")), "year": int(y), "month": int(mo), "line_type": lt,
-                    "quantity": _n(r.get("units", r.get("quantity"))), "rate": _n(r.get("rate")),
+                    # a rent reduction nets the month's rent; its days are not extra rent quantity
+                    "quantity": None if typ == "RENT_REDUCTION" else _n(r.get("units", r.get("quantity"))),
+                    "rate": _n(r.get("rate")),
                     "amount": _n(r.get("amount")) or 0.0, "currency": _s(r.get("currency")),
                     "tag": _s(r.get("tag")), "used": False})
     return out

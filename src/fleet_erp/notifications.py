@@ -4,7 +4,8 @@ Notifications (docs/data-platform/SCHEMA.md §7.2) — computed on the fly, pure
 ``build_notifications(workbook, cashflows, report, today, horizon_days=90)`` → list of
 {id, kind, severity, lease_id, asset_id, due_date, title, message, key}.
 
-Kinds: off_lease_gap, escalation_due, adjustment_due, redelivery_due, period_ending,
+Kinds: rent_reduction (special provision: a spare engine / APU on wing reduces the rent),
+off_lease_gap, escalation_due, adjustment_due, redelivery_due, period_ending,
 invoice_pending_approval, invoice_difference, consistency_error. Date-driven kinds reuse
 ``financial.engine.reminders`` (Escalation_Frequency aware) for [today, today + horizon].
 ``id`` is a stable hash of (kind, lease, due date, key), so the database layer (track B) can
@@ -20,7 +21,7 @@ import pandas as pd
 HORIZON_DAYS = 90                 # look-ahead for date-driven notifications
 _SEVERITY = {"off_lease_gap": "warning", "escalation_due": "info", "adjustment_due": "info",
              "redelivery_due": "warning", "period_ending": "info", "invoice_pending_approval": "info",
-             "invoice_difference": "warning", "consistency_error": "error"}
+             "invoice_difference": "warning", "consistency_error": "error", "rent_reduction": "warning"}
 _REMINDER_KIND = {"RENT_ESCALATION": "escalation_due", "RATE_ESCALATION": "escalation_due",
                   "ADJUSTMENT": "adjustment_due", "REDELIVERY": "redelivery_due",
                   "PERIOD_END": "period_ending"}
@@ -73,6 +74,32 @@ def build_notifications(workbook, cashflows=None, report=None, today=None,
                 title = f"{r['lease_id']}: {what} on {r['date']}" + (f" ({r['event_id']})" if r.get("event_id") else "")
                 out.append(_n(kind, title, r.get("note") or what, r["lease_id"], r.get("asset_id"), r["date"],
                               f"{r['kind']}|{r.get('event_id') or ''}|{r.get('period_no') or ''}"))
+        except Exception:
+            pass
+
+    # special provision: rent reduction while a spare engine / APU is installed — active now or
+    # starting within the horizon (money the contract saves: the rent invoice must show it)
+    if fm is not None and fm.active:
+        try:
+            from fleet_erp.financial import provisions as pv
+            data = pv.load(workbook if hasattr(workbook, "get") else _Wb(workbook))
+            end_h = today + pd.Timedelta(days=int(horizon_days))
+            for lease in fm.leases:
+                for seg in pv.segments(data, lease):
+                    if seg["start"] > end_h or (seg["end"] is not None and seg["end"] < today):
+                        continue
+                    amt = (f"{seg['percent']:g}% of the rent" if seg["basis"] == "percent" and seg["percent"] is not None
+                           else f"{seg['amount']:,.2f} {lease['currency']} per month" if seg["amount"] is not None else "")
+                    since = seg["start"].strftime("%Y-%m-%d")
+                    until = f" until {seg['end']:%Y-%m-%d}" if seg["end"] is not None and not seg["open"] else " while it stays on wing"
+                    started = seg["start"] <= today
+                    out.append(_n("rent_reduction",
+                                  f"{lease['asset_id']}: rent reduction {'applies since' if started else 'starts'} {since}",
+                                  f"Spare {seg['unit_id']} on {seg['position'] or 'wing'} (installed {seg['installed']:%Y-%m-%d}): "
+                                  f"rent is reduced by {amt}{until} — lease {lease['lease_id']}. "
+                                  "Check the lessor's rent invoice shows the reduction.",
+                                  lease["lease_id"], lease["asset_id"], since,
+                                  f"{seg['provision_id']}|{seg['unit_id']}|{seg['installed']:%Y-%m-%d}"))
         except Exception:
             pass
 

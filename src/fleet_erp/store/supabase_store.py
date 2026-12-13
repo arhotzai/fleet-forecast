@@ -121,6 +121,16 @@ class SupabaseStore(Store):
                    prefer="resolution=merge-duplicates,return=minimal")
 
     def _fetch_rows(self, ctx, tid, sheet):
+        try:
+            return self._fetch_rows_raw(ctx, tid, sheet)
+        except (NotFound, StoreError) as e:
+            # a table added after the database was set up (schema.LATER_TABLES) reads as empty
+            # until its migration is run — the rest of the database keeps working
+            if sheet in schema.LATER_TABLES and _missing_table(e):
+                return []
+            raise
+
+    def _fetch_rows_raw(self, ctx, tid, sheet):
         sp = schema.BY_NAME[sheet]
         out, offset = [], 0
         cols = ",".join(sp.key_columns)
@@ -141,8 +151,14 @@ class SupabaseStore(Store):
         for i in range(0, len(rows), _BATCH):
             body = [{"tenant_id": tid, **dict(zip(sp.key_columns, r["key"])),
                      "row_no": r["row_no"], "data": r["data"]} for r in rows[i:i + _BATCH]]
-            self._rest(ctx, "POST", sp.table, {"on_conflict": conflict}, json=body,
-                       prefer="resolution=merge-duplicates,return=minimal", what=f"save {sheet}")
+            try:
+                self._rest(ctx, "POST", sp.table, {"on_conflict": conflict}, json=body,
+                           prefer="resolution=merge-duplicates,return=minimal", what=f"save {sheet}")
+            except (NotFound, StoreError) as e:
+                if sheet in schema.LATER_TABLES and _missing_table(e):
+                    raise StoreError(f"{sheet} needs a one-time database update: run "
+                                     f"{schema.LATER_TABLES[sheet]} in the Supabase SQL editor.") from e
+                raise
 
     def _delete_rows(self, ctx, tid, sheet, keys):
         sp = schema.BY_NAME[sheet]
@@ -235,3 +251,8 @@ class SupabaseStore(Store):
         r = self._http.request("DELETE", f"{self.url}/storage/v1/object/{BUCKET}",
                                json={"prefixes": list(paths)}, headers=self._headers(ctx))
         self._raise(r, "delete document file")
+
+
+def _missing_table(e: Exception) -> bool:
+    m = str(e).lower()
+    return "could not find the table" in m or "does not exist" in m or "pgrst205" in m or "42p01" in m

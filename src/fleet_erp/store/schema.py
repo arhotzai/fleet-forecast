@@ -60,6 +60,7 @@ SHEETS: tuple[SheetSpec, ...] = (
     SheetSpec("Historic_Utilization", ("Tail", "Year", "Month"), "history"),
     SheetSpec("Event_History", ("Unit_ID", "Event_ID", "Event_Date"), "history"),
     SheetSpec("Derate", ("Unit_ID", "Year", "Month"), "history"),
+    SheetSpec("Unit_Movements", ("Unit_ID", "Installed_Date"), "history"),
     # 5.4 contracts
     SheetSpec("Leases", ("Lease_ID",), "contracts"),
     SheetSpec("Lease_Periods", ("Lease_ID", "Period_No"), "contracts"),
@@ -68,6 +69,7 @@ SHEETS: tuple[SheetSpec, ...] = (
     SheetSpec("Rate_Tables", ("Rate_Table_ID", "Ratio", "Derate"), "contracts"),
     SheetSpec("MR_Opening_Balances", ("Lease_ID", "Event_ID", "Unit_ID", "As_Of_Date"), "contracts"),
     SheetSpec("MR_Ledger", ("Lease_ID", "Event_ID", "Unit_ID", "Date", "Type", "Reference"), "contracts"),
+    SheetSpec("Lease_Provisions", ("Lease_ID", "Provision_ID"), "contracts"),
     # 5.5 invoices (documents live in their own table; see DOCUMENTS_SHEET)
     SheetSpec("Invoice_Lines", ("Doc_ID", "Invoice_No", "Line_No"), "invoices", "invoice_lines"),
 )
@@ -99,6 +101,12 @@ NOTIFICATION_KINDS = ("off_lease_gap", "escalation_due", "adjustment_due", "rede
 INVOICE_LINE_TYPES = ("Rent", "MR", "EOL", "Adjustment", "Other")
 
 
+# tables added after the first migrations → the migration that creates them; until it has run
+# they read as empty (supabase_store) and saving to them says which file to run
+LATER_TABLES = {"Unit_Movements": "supabase/migrations/20261213000100_provisions.sql",
+                "Lease_Provisions": "supabase/migrations/20261213000100_provisions.sql"}
+
+
 def spec(sheet: str) -> SheetSpec | None:
     """Look a sheet up by name (case-insensitive)."""
     return BY_NAME.get(sheet) or _BY_LOWER.get(str(sheet).lower())
@@ -124,9 +132,10 @@ _STATUS_COLUMNS: dict[str, list[str]] = {
     "LLP_Registry": ["Unit_ID", "Unit_Kind", "LLP_PN", "LLP_SN", "Description", "Counter", "Limit_Cycles",
                      "ToGo", "SLSV", "Expected_Date"],
     "Unit_Status": ["Unit_ID", "Event_ID", "Driver", "SLSV_FH", "SLSV_FC", "SLSV_Months", "TSN", "CSN",
-                    "Last_SV_Date", "TSN_At_LSV", "CSN_At_LSV", "WS_Type", "Redelivery_Min_Remaining",
+                    "TSN_CSN_As_Of", "Last_SV_Date", "TSN_At_LSV", "CSN_At_LSV", "WS_Type", "Redelivery_Min_Remaining",
                     "Redelivery_Min_Life_Years"],
     "Historic_Utilization": ["Tail", "Month", "Year", "FHs", "FCs"],
+    "Unit_Movements": ["Unit_ID", "Tail", "Position", "Installed_Date", "Removed_Date", "Notes"],
     "Event_History": ["Unit_ID", "Event_ID", "Event_Date", "TSN_At_Event", "CSN_At_Event", "Workscope",
                       "Shop", "Cost", "Currency", "Notes"],
     "Settings": [],

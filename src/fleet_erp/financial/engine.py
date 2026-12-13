@@ -99,10 +99,10 @@ LINE_COLUMNS = ["month", "lease_id", "asset_id", "unit_id", "event_id", "type", 
                 "currency", "units", "rate", "ratio", "derate", "source", "note",
                 # data platform v0.2 (SCHEMA §6) — additive
                 "period_no", "line_type", "balance_after", "tag"]
-_TYPE_ORDER = {"RENT": 0, "MR_ACCRUAL": 1, "ADJ_DEBIT": 2, "ADJ_CREDIT": 2,
+_TYPE_ORDER = {"RENT": 0, "RENT_REDUCTION": 0.5, "MR_ACCRUAL": 1, "ADJ_DEBIT": 2, "ADJ_CREDIT": 2,
                "LESSOR_CONTRIBUTION": 2.9, "MR_CLAIM": 3, "MR_REIMBURSEMENT": 3.5, "MR_PAYMENT": 3.5, "MR_BALANCE": 4, "EOL_COMP": 5}
 # engine type → SCHEMA §5.5 / §7 Line_Type (what an invoice line is matched on)
-LINE_TYPE = {"RENT": "Rent", "MR_ACCRUAL": "MR", "MR_PAYMENT": "Payment", "MR_CLAIM": "Claim",
+LINE_TYPE = {"RENT": "Rent", "RENT_REDUCTION": "Rent", "MR_ACCRUAL": "MR", "MR_PAYMENT": "Payment", "MR_CLAIM": "Claim",
              "MR_REIMBURSEMENT": "Reimbursement", "LESSOR_CONTRIBUTION": "Contribution",
              "MR_BALANCE": "Balance", "ADJ_DEBIT": "Adjustment", "ADJ_CREDIT": "Adjustment",
              "EOL_COMP": "EOL"}
@@ -174,6 +174,11 @@ class _Ctx:
         except Exception:
             self._visits, self._costs = {}, {}
         self.engines_on: dict[str, list[str]] = {}
+        try:
+            from fleet_erp.financial import provisions as _pv
+            self.provisions = _pv.load(ds)
+        except Exception:
+            self.provisions = None
 
         # unit → installed tail
         self.tail_of: dict[str, str] = {}
@@ -1008,7 +1013,9 @@ def run_full(ds, proj, use_ledger: bool = True) -> FinanceResult:
                 issues.append(("ERROR", f"Lease {lease['lease_id']}: Lease_Periods invalid "
                                         f"({lease['invalid_periods']}) — no cash flows for this lease."))
                 continue
-            out += _rent_lines(lease, ctx)
+            rent = _rent_lines(lease, ctx)
+            out += rent
+            out += _rent_reduction_lines(lease, ctx, rent)
             new_asset = lease["asset_id"] not in ctx.known
             if new_asset:
                 issues.append(("INFO", f"Lease {lease['lease_id']}: {lease['asset_id']} is not in the fleet "
@@ -1065,6 +1072,26 @@ def run_full(ds, proj, use_ledger: bool = True) -> FinanceResult:
     except Exception as exc:
         issues.append(("ERROR", f"Finance engine failed: {exc}"))
         return FinanceResult(fm, empty_lines(), issues)
+
+
+def _rent_reduction_lines(lease, ctx, rent) -> list[dict]:
+    """Special provision RENT_REDUCTION (financial/provisions.py): negative rent while a spare
+    engine / APU of the lessee is installed on the aircraft, prorated by days."""
+    from fleet_erp.financial import provisions as pv
+    if ctx.provisions is None:
+        return []
+    by_month: dict = {}
+    for r in rent:
+        by_month[r["month"]] = r["rate"]
+    out = []
+    for seg in pv.segments(ctx.provisions, lease):
+        for ln in pv.reduction_lines(seg, by_month, lease["redelivery"], lease["currency"]):
+            m = ln["month"]
+            out.append(_line(lease, seg["unit_id"], None, month=m, type="RENT_REDUCTION", amount=ln["amount"],
+                             units=ln["units"], rate=ln["rate"],
+                             period_no=_month_period(lease, _periods(lease, ctx), m),
+                             source="HISTORICAL" if m <= ctx.as_of_month else "PROJECTED", note=ln["note"]))
+    return out
 
 
 def run(ds, proj) -> pd.DataFrame:

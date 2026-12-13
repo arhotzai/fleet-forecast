@@ -910,3 +910,28 @@ def test_reserves_as_of_bad_date(api):
     test_rates_by_asset_and_applied_rate(api)
     assert c.get("/db/reserves/3714?as_of=nope", headers=as_("A")).status_code == 400
     assert c.get("/db/reserves/3714?as_of=2026-12-31", headers=as_("A")).status_code == 200
+
+
+def test_special_provision_rent_reduction(api):
+    c = api
+    test_rates_by_asset_and_applied_rate(api)
+    assert c.post("/db/table/Fleet/row", json={"row": {"Tail": "V99001", "Asset_Kind": "Spare Engine"}}, headers=as_("A")).status_code == 200
+    p = {"Lease_ID": "3714", "Provision_ID": "RR1", "Type": "RENT_REDUCTION", "Start_Date": "2023-03-01",
+         "Params": json.dumps({"positions": ["LH", "RH"], "basis": "amount", "amount": 31000, "start_rule": "install"})}
+    r = c.post("/db/table/Lease_Provisions/row", json={"row": p}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    csv = b"ESN;Aircraft;Position;Installation date;Removal date\nV99001;SX-DVS;#1;16/03/2026;10/05/2026\nV1;;1;01/01/2026;\n"
+    r = c.post("/db/movements/read", files={"file": ("moves.csv", csv, "text/csv")}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    got = r.json()
+    assert got["rows"] == [{"Unit_ID": "V99001", "Tail": "SX-DVS", "Position": "#1", "Installed_Date": "2026-03-16",
+                            "Removed_Date": "2026-05-10", "Notes": ""}]
+    assert got["issues"] and "no aircraft" in got["issues"][0]
+    assert c.post("/db/movements/save", json={"rows": got["rows"]}, headers=as_("A")).status_code == 200
+    v = c.get("/db/provisions/3714", headers=as_("A")).json()
+    assert v["provisions"][0]["params"]["amount"] == 31000
+    assert v["movements"][0]["Unit_ID"] == "V99001"
+    red = v["reductions"]
+    assert len(red) == 1 and red[0]["start"] == "2026-03-16" and red[0]["end"] == "2026-05-10" and red[0]["per_month"] == 31000
+    assert red[0]["to_date"] == pytest.approx(31000 * 16 / 31 + 31000 + 31000 * 10 / 31, abs=0.05)
+    assert c.get("/db/provisions/NOPE", headers=as_("A")).status_code == 404
