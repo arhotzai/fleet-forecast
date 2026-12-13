@@ -1005,3 +1005,38 @@ def test_assistant_uses_lease_tools_and_page(api, monkeypatch):
     assert "error" not in results["t2"]
     assert any(l.get("Lease_ID") == "3714" for l in results["t3"])
     assert isinstance(results["t4"], list) and isinstance(results["t5"], list)
+
+
+def test_utilisation_upload_template_read_save(api):
+    import io as _io
+    c = api
+    _create_db(c)
+    r = c.get("/db/utilisation/template", headers=as_("A"))
+    assert r.status_code == 200
+    tpl = pd.read_excel(_io.BytesIO(r.content))
+    assert list(tpl.columns) == ["Tail / Serial", "Kind", "From", "To", "FH", "FC", "TSN", "CSN"]
+    assert len(tpl) > 0 and set(tpl["Kind"]) <= {"Aircraft", "Engine", "APU"} and tpl["FH"].isna().all()
+    unit = str(tpl[tpl["Kind"] == "Engine"].iloc[0]["Tail / Serial"])
+    # a workbook with another tab first: the utilisation tab is found
+    buf = _io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        pd.DataFrame({"x": [1]}).to_excel(xw, sheet_name="Notes", index=False)
+        pd.DataFrame([{"ESN": unit, "Kind": "Engine", "Start": "16/01/2026", "End": "15/02/2026", "FH": 310, "FC": 155,
+                       "TSN": 41000, "CSN": 20000}]).to_excel(xw, sheet_name="Util Jan", index=False)
+    r = c.post("/db/utilisation/read", files={"file": ("u.xlsx", buf.getvalue(), XLSX)}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    got = r.json()
+    assert got["sheet"] == "Util Jan" and got["sheets"] == ["Notes", "Util Jan"]
+    assert got["rows"] == [{"Unit": unit, "Kind": "Engine", "From": "2026-01-16", "To": "2026-02-15",
+                            "FH": 310.0, "FC": 155.0, "TSN": 41000.0, "CSN": 20000.0}]
+    r = c.post("/db/utilisation/save", json={"rows": got["rows"], "update_status": True}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    assert r.json()["months"] == 2
+    h = [x for x in c.get("/db/table/Historic_Utilization", headers=as_("A")).json()["rows"] if x["Tail"] == unit]
+    by = {(int(x["Year"]), int(x["Month"])): x for x in h}
+    assert by[(2026, 1)]["FHs"] == pytest.approx(310 * 16 / 31, abs=0.01) and by[(2026, 2)]["FHs"] == pytest.approx(310 * 15 / 31, abs=0.01)
+    assert by[(2026, 1)]["Unit_Kind"] == "ENGINE" and by[(2026, 2)]["CSN"] == 20000
+    us = [x for x in c.get("/db/table/Unit_Status", headers=as_("A")).json()["rows"] if x["Unit_ID"] == unit]
+    if us:
+        assert all(x["CSN"] == 20000 and str(x["TSN_CSN_As_Of"]).startswith("2026-02-15") for x in us)
+    assert c.post("/db/utilisation/save", json={"rows": []}, headers=as_("A")).status_code == 400

@@ -1307,3 +1307,217 @@ async def claims_read(file: UploadFile = File(...), lease_id: str = Form(""), ev
     }
     _run(st.doc_update, ctx, doc["doc_id"], {"status": "read", "extraction_status": "extracted"})
     return out
+
+
+# ───────────────────────── utilisation upload (aircraft, engines, APUs) ─────────────────────────
+# One row per unit and period: Tail (aircraft) or serial (engine / APU), From, To, FH, FC, TSN, CSN.
+# Saved into Historic_Utilization by calendar month (a longer period is split by days); the
+# latest TSN / CSN can also update the unit's Unit_Status rows.
+_UTIL_HEAD = ["Tail / Serial", "Kind", "From", "To", "FH", "FC", "TSN", "CSN"]
+_UTIL_COLS = {"Unit": ("tail / serial", "tail", "serial", "esn", "s/n", "sn", "unit", "registration", "reg", "aircraft", "msn"),
+              "Kind": ("kind", "type of unit", "unit kind", "asset"),
+              "From": ("from", "start", "period start", "date from"),
+              "To": ("to", "end", "period end", "date to", "until"),
+              "FH": ("fh", "flight hour", "hours", "hrs"),
+              "FC": ("fc", "flight cycle", "cycles", "cyc", "landings"),
+              "TSN": ("tsn", "time since new"),
+              "CSN": ("csn", "cycles since new")}
+
+
+def _util_units(ctx) -> list[dict]:
+    """The user's aircraft, engines and APUs (from Fleet and Components), for the sample file."""
+    st = get_store()
+    out, seen = [], set()
+
+    def add(uid, kind):
+        uid = str(uid or "").strip()
+        if uid and uid.lower() not in ("nan", "none") and uid not in seen:
+            seen.add(uid)
+            out.append({"Unit": uid, "Kind": kind})
+    try:
+        fleet = _run(st.table_get, ctx, "Fleet", None, 0)["rows"]
+    except HTTPException:
+        fleet = []
+    for r in fleet:
+        k = str(r.get("Asset_Kind") or "Aircraft").strip().lower()
+        if k.startswith("air") or not k:
+            add(r.get("Tail"), "Aircraft")
+            add(r.get("LHENG_ESN"), "Engine")
+            add(r.get("RHENG_ESN"), "Engine")
+            add(r.get("APU_SN"), "APU")
+        else:
+            add(r.get("Tail"), "APU" if "apu" in k else "Engine")
+    try:
+        comps = _run(st.table_get, ctx, "Components", None, 0)["rows"]
+    except HTTPException:
+        comps = []
+    for r in comps:
+        uk = str(r.get("Unit_Kind") or "").upper()
+        if uk in ("ENGINE", "APU"):
+            add(r.get("Component_ID"), "APU" if uk == "APU" else "Engine")
+    return out
+
+
+@router.get("/db/utilisation/template")
+def db_utilisation_template():
+    """Sample utilisation file: one row per aircraft, engine and APU of the database, figures blank."""
+    ctx = _ctx()
+    units = _util_units(ctx)
+    df = pd.DataFrame([{"Tail / Serial": u["Unit"], "Kind": u["Kind"], "From": None, "To": None,
+                        "FH": None, "FC": None, "TSN": None, "CSN": None} for u in units], columns=_UTIL_HEAD)
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        df.to_excel(xw, sheet_name="Utilisation", index=False)
+        ws = xw.sheets["Utilisation"]
+        for col, w in zip("ABCDEFGH", (18, 10, 12, 12, 10, 10, 12, 12)):
+            ws.column_dimensions[col].width = w
+        ws.freeze_panes = "A2"
+    return StreamingResponse(io.BytesIO(buf.getvalue()), media_type=_XLSX, headers={
+        "Content-Disposition": "attachment; filename=utilisation_sample.xlsx"})
+
+
+def _num_or_none(v):
+    try:
+        if v is None or (isinstance(v, float) and pd.isna(v)) or str(v).strip() == "":
+            return None
+        return float(str(v).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_utilisation(data: bytes, name: str, sheet: str | None) -> dict:
+    if name.lower().endswith((".csv", ".txt")):
+        frames = {"csv": pd.read_csv(io.BytesIO(data), sep=None, engine="python")}
+    else:
+        frames = pd.read_excel(io.BytesIO(data), sheet_name=None)
+
+    def match(df):
+        m: dict = {}
+        for c in df.columns:
+            lc = str(c).strip().lower()
+            for k, keys in _UTIL_COLS.items():
+                if k in m:
+                    continue
+                if lc in keys or any(lc.startswith(x) for x in keys if len(x) > 2):
+                    m[k] = c
+                    break
+        return m
+    names = list(frames)
+    if sheet and sheet in frames:
+        pick, cols = sheet, match(frames[sheet])
+    else:
+        pick, cols = None, {}
+        for n, df in frames.items():
+            m = match(df)
+            if "Unit" in m and ("FH" in m or "FC" in m) and len(m) > len(cols):
+                pick, cols = n, m
+    if pick is None or "Unit" not in cols:
+        return {"sheets": names, "sheet": pick, "rows": [],
+                "issues": ["No tab with a Tail / Serial column and FH or FC was found — choose the tab."]}
+    df = frames[pick]
+    rows, issues = [], []
+    for i, r in df.iterrows():
+        g = lambda k: r.get(cols[k]) if k in cols else None
+        uid = g("Unit")
+        uid = "" if uid is None or (not isinstance(uid, str) and pd.isna(uid)) else str(uid).strip()
+        fh, fc = _num_or_none(g("FH")), _num_or_none(g("FC"))
+        tsn, csn = _num_or_none(g("TSN")), _num_or_none(g("CSN"))
+        if not uid or (fh is None and fc is None and tsn is None and csn is None):
+            continue
+        d0 = pd.to_datetime(g("From"), errors="coerce", dayfirst=True)
+        d1 = pd.to_datetime(g("To"), errors="coerce", dayfirst=True)
+        if pd.isna(d0) and pd.isna(d1):
+            issues.append(f"Row {i + 2}: {uid} has no From / To date — skipped.")
+            continue
+        if pd.isna(d0):
+            d0 = d1.replace(day=1)
+        if pd.isna(d1):
+            d1 = d0 + pd.offsets.MonthEnd(0)
+        if d1 < d0:
+            issues.append(f"Row {i + 2}: {uid} To is before From — skipped.")
+            continue
+        kind = g("Kind")
+        kind = "" if kind is None or (not isinstance(kind, str) and pd.isna(kind)) else str(kind).strip()
+        rows.append({"Unit": uid, "Kind": kind, "From": d0.strftime("%Y-%m-%d"), "To": d1.strftime("%Y-%m-%d"),
+                     "FH": fh, "FC": fc, "TSN": tsn, "CSN": csn})
+    return {"sheets": names, "sheet": pick, "rows": rows, "issues": issues}
+
+
+@router.post("/db/utilisation/read")
+async def db_utilisation_read(file: UploadFile = File(...), sheet: str = Form("")):
+    """A utilisation file (Excel — any tab — or CSV) → rows to review. Nothing is saved."""
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Empty file.")
+    try:
+        return await run_in_threadpool(_read_utilisation, data, file.filename or "", sheet.strip() or None)
+    except Exception as e:
+        raise HTTPException(400, f"Could not read the file: {e}")
+
+
+def _util_kind(k) -> str:
+    """Kind as Historic_Utilization keeps it: blank = airframe, else ENGINE / APU / …"""
+    k = str(k or "").strip().upper()
+    return "" if not k or k.startswith(("AIR", "A/C", "AC")) else ("ENGINE" if k.startswith("ENG") else k)
+
+
+def utilisation_months(row: dict) -> list[dict]:
+    """One period → Historic_Utilization rows by calendar month (FH / FC split by days)."""
+    d0, d1 = pd.Timestamp(row["From"]), pd.Timestamp(row["To"])
+    days = (d1 - d0).days + 1
+    out, m = [], d0.replace(day=1)
+    while m <= d1:
+        a, b = max(d0, m), min(d1, m + pd.offsets.MonthEnd(0))
+        share = ((b - a).days + 1) / days
+        rec = {"Tail": row["Unit"], "Year": int(m.year), "Month": int(m.month), "Unit_Kind": _util_kind(row.get("Kind")),
+               "Period_From": row["From"], "Period_To": row["To"]}
+        for k, col in (("FH", "FHs"), ("FC", "FCs")):
+            v = row.get(k)
+            rec[col] = None if v is None else round(float(v) * share, 2)
+        last = b == d1
+        rec["TSN"] = row.get("TSN") if last else None
+        rec["CSN"] = row.get("CSN") if last else None
+        out.append(rec)
+        m = m + pd.offsets.MonthBegin(1)
+    return out
+
+
+@router.post("/db/utilisation/save")
+def db_utilisation_save(body: dict = Body(...), reload: bool = True):
+    """{rows: [{Unit, Kind, From, To, FH, FC, TSN, CSN}], update_status: bool} → Historic_Utilization
+    (by Tail / serial, Year, Month). With update_status, the latest TSN / CSN of each unit goes into
+    its Unit_Status rows (with TSN_CSN_As_Of = the period end)."""
+    ctx = _ctx()
+    rows = [r for r in (body.get("rows") or []) if r.get("Unit") and (r.get("From") or r.get("To"))]
+    if not rows:
+        raise HTTPException(400, "No rows to save.")
+    hist: list[dict] = []
+    for r in rows:
+        hist += utilisation_months(r)
+    recs: dict = {"Historic_Utilization": hist}
+    if body.get("update_status"):
+        latest: dict[str, dict] = {}
+        for r in rows:
+            if r.get("TSN") is None and r.get("CSN") is None:
+                continue
+            if r["Unit"] not in latest or r["To"] > latest[r["Unit"]]["To"]:
+                latest[r["Unit"]] = r
+        if latest:
+            us = _run(get_store().table_get, ctx, "Unit_Status", None, 0)["rows"]
+            st = []
+            for u in us:
+                lr = latest.get(str(u.get("Unit_ID") or "").strip())
+                if lr:
+                    rec = {"Unit_ID": u["Unit_ID"], "Event_ID": u["Event_ID"], "TSN_CSN_As_Of": lr["To"]}
+                    if lr.get("TSN") is not None:
+                        rec["TSN"] = lr["TSN"]
+                    if lr.get("CSN") is not None:
+                        rec["CSN"] = lr["CSN"]
+                    st.append(rec)
+            if st:
+                recs["Unit_Status"] = st
+    res = _run(get_store().upsert_records, ctx, recs, "utilisation")
+    out = _after_edit(ctx, res, reload)
+    if isinstance(out, dict):
+        out = {**out, "months": len(hist), "status_rows": len(recs.get("Unit_Status", []))}
+    return out
