@@ -769,20 +769,20 @@ def test_contract_read_then_apply(api, monkeypatch):
     r = c.post("/contracts/read", files={"file": ("lease.pdf", b"%PDF-1.4 x", "application/pdf")}, headers=as_("A"))
     assert r.status_code == 200, r.text
     out = r.json()
-    assert out["lease_id"] == "3714" and out["proposal"]["events"][0]["Event_ID"] == "PRSV" and seen["amendment"] is False
+    assert out["lease_id"] == "DVS" and out["proposal"]["events"][0]["Event_ID"] == "PRSV" and seen["amendment"] is False
     dry = c.post("/contracts/apply", json={"proposal": out["proposal"], "doc_id": out["doc_id"], "dry_run": True}, headers=as_("A"))
     assert dry.status_code == 200, dry.text
     assert c.get("/db/table/Lease_Events", headers=as_("A")).json()["rows"] == []        # dry run saves nothing
     r = c.post("/contracts/apply", json={"proposal": out["proposal"], "doc_id": out["doc_id"]}, headers=as_("A"))
     assert r.status_code == 200, r.text
     assert "session_error" not in r.json(), r.json().get("session_error")
-    card = {x["event_id"]: x for x in c.get("/db/rates/3714", headers=as_("A")).json()["cards"]}
+    card = {x["event_id"]: x for x in c.get("/db/rates/DVS", headers=as_("A")).json()["cards"]}
     assert card["PRSV"]["adjustment"]["method"] == "ANNUAL_TRUE_UP" and card["PRSV"]["applied"][0]["rate"] == 240
     assert card["6Y"]["eol"] == {"delivery_condition": 30, "direction": "MIRROR"}
     assert len(c.get("/fleet/aircraft", headers=as_("A")).json()) == 1
     docs = c.get("/documents", headers=as_("A")).json()
     d = next(x for x in (docs if isinstance(docs, list) else docs.get("documents", [])) if x["doc_id"] == out["doc_id"])
-    assert d["lease_id"] == "3714" and d["kind"] == "Contract"
+    assert d["lease_id"] == "DVS" and d["kind"] == "Contract"
 
 
 def test_excel_database_edits_never_touch_saved_database(api):
@@ -935,3 +935,28 @@ def test_special_provision_rent_reduction(api):
     assert len(red) == 1 and red[0]["start"] == "2026-03-16" and red[0]["end"] == "2026-05-10" and red[0]["per_month"] == 31000
     assert red[0]["to_date"] == pytest.approx(31000 * 16 / 31 + 31000 + 31000 * 10 / 31, abs=0.05)
     assert c.get("/db/provisions/NOPE", headers=as_("A")).status_code == 404
+
+
+def test_rename_lease_everywhere(api):
+    c = api
+    test_special_provision_rent_reduction(api)
+    r = c.post("/db/leases/3714/rename", json={"new_id": "DVS"}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    tbl = lambda s: c.get(f"/db/table/{s}", headers=as_("A")).json()["rows"]
+    assert [x["Lease_ID"] for x in tbl("Leases")] == ["DVS"]
+    assert {x["Lease_ID"] for x in tbl("Lease_Events")} == {"DVS"}
+    assert {x["Lease_ID"] for x in tbl("Rate_History")} == {"DVS"}
+    assert {x["Lease_ID"] for x in tbl("Lease_Provisions")} == {"DVS"}
+    assert all(x["Rate_Table_ID"].startswith("DVS-") for x in tbl("Rate_Tables"))
+    assert all((x.get("Rate_Table_ID") or "DVS-").startswith("DVS-") for x in tbl("Lease_Events"))
+    assert c.get("/db/rates/DVS", headers=as_("A")).json()["cards"]
+    assert c.get("/db/provisions/DVS", headers=as_("A")).json()["reductions"]
+    assert c.post("/db/leases/NOPE/rename", json={"new_id": "X"}, headers=as_("A")).status_code == 404
+    assert c.post("/db/leases/DVS/rename", json={"new_id": ""}, headers=as_("A")).status_code == 400
+
+
+def test_tail_code():
+    from fleet_erp.financial.contract_apply import lease_id_of, tail_code
+    assert tail_code("SX-DVS") == "DVS" and tail_code("5B-DCA") == "DCA" and tail_code("N123AB") == "3AB"
+    assert lease_id_of({"Asset_Kind": "Aircraft", "Registration": "SX-DVS", "MSN": "3714"}) == "DVS"
+    assert lease_id_of({"Asset_Kind": "Aircraft", "MSN": "3714"}) == "3714"

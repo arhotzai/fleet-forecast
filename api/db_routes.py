@@ -507,9 +507,9 @@ async def contracts_read(file: UploadFile = File(...), amendment: bool = Form(Fa
     _run(store.doc_update, ctx, doc["doc_id"], {"extraction_status": "extracted"})
     if amendment and proposal.get("document_type") != "amendment":
         proposal["document_type"] = "amendment"
-    from fleet_erp.financial.contract_apply import lease_id_of
+    from fleet_erp.financial.contract_apply import lease_id_for
     return {"doc_id": doc["doc_id"], "file_name": doc.get("file_name"),
-            "lease_id": lease_id.strip() or lease_id_of(proposal.get("asset") or {}), "proposal": proposal}
+            "lease_id": lease_id.strip() or lease_id_for(proposal.get("asset") or {}, rows["Leases"]), "proposal": proposal}
 
 
 @router.post("/contracts/apply")
@@ -1122,6 +1122,13 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
         it["opening"].sort(key=lambda x: x["as_of"])
         it["claims"].sort(key=lambda x: x["date"])
     return {"lease_id": lease_id, "items": sorted(items.values(), key=lambda x: (x["event_id"], x["unit_id"] or ""))}
+
+
+@router.post("/db/leases/{lease_id}/rename")
+def db_lease_rename(lease_id: str, body: dict = Body(...), reload: bool = True):
+    """{new_id} → the Lease_ID changes everywhere (rates, reserves, claims, provisions, documents)."""
+    ctx = _ctx()
+    return _after_edit(ctx, _run(get_store().rename_lease, ctx, lease_id, str(body.get("new_id") or "").strip()), reload)
 
 
 # ───────────────────────── special provisions ─────────────────────────

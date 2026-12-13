@@ -738,6 +738,56 @@ class Store(ABC):
             raise Invalid(f"{sp.name}: key columns {', '.join(sp.keys)} are required.")
         return {"key": k, "row_no": row_no, "data": data}, cols
 
+    def rename_lease(self, ctx, old_id: str, new_id: str) -> dict:
+        """Change a Lease_ID everywhere it is used, in ONE change: every sheet with a Lease_ID
+        column, the rate tables named after the lease ("<id>-PRSV-2025") and the links to them,
+        then the documents filed under the lease."""
+        old, new = canon(old_id), canon(new_id)
+        if not new:
+            raise BadRequest("The new lease ID is empty.")
+        if new == old:
+            return {"ok": True, "lease_id": new, "changed": 0}
+        sheets = [sp.name for sp in schema.SHEETS
+                  if not sp.by_position and ("Lease_ID" in schema.columns(sp.name) or sp.name == "Rate_Tables")]
+        pre = f"{old}-"
+
+        def ren_table(v):
+            c = canon(v)
+            return new + c[len(old):] if c.startswith(pre) else v
+
+        def mk(name):
+            def mutate(sp, rows, cols):
+                if name == "Leases":
+                    if old not in {k[0] for k in rows}:
+                        raise NotFound(f"No lease {old}.")
+                    if new in {k[0] for k in rows}:
+                        raise Conflict(f"A lease {new} already exists.")
+                ups, dels = [], []
+                for k, r in list(rows.items()):
+                    d = dict(r["data"])
+                    if "Lease_ID" in d and canon(d.get("Lease_ID")) == old:
+                        d["Lease_ID"] = new
+                    if d.get("Rate_Table_ID") not in (None, ""):
+                        d["Rate_Table_ID"] = ren_table(d["Rate_Table_ID"])
+                    if d == r["data"]:
+                        continue
+                    nk = normalize_key(sp, d)
+                    ups.append({"key": nk, "row_no": r["row_no"], "data": d})
+                    if nk != k:
+                        dels.append(k)
+                return ups, dels, cols
+            return mutate
+        out = self._write(ctx, {n: mk(n) for n in sheets}, action="rename lease", detail={"from": old, "to": new})
+        moved = 0
+        for doc in self.doc_list(ctx):
+            if canon(doc.get("lease_id")) == old:
+                try:
+                    self.doc_update(ctx, doc["doc_id"], {"lease_id": new})
+                    moved += 1
+                except Exception:
+                    pass
+        return {"ok": True, "lease_id": new, "documents": moved, "report": out.get("report", [])}
+
     def table_insert(self, ctx, sheet, values: dict) -> dict:
         def mutate(sp, rows, cols):
             pk = str(max([int(k[0]) for k in rows] + [-1]) + 1) if sp.by_position else None

@@ -42,11 +42,27 @@ def _slug(v: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", _s(v)).strip("_").upper()
 
 
+def tail_code(tail: str) -> str:
+    """SX-DVS → DVS: an aircraft lease is named after its tail (the letters after the country prefix)."""
+    t = _s(tail).upper()
+    return t.rsplit("-", 1)[-1] if "-" in t else t[-3:] if len(t) > 3 else t
+
+
 def lease_id_of(asset: dict) -> str:
     kind = _s(asset.get("Asset_Kind")) or "Aircraft"
     if kind == "Aircraft":
-        return _s(asset.get("MSN")) or _s(asset.get("Registration"))
+        return tail_code(_s(asset.get("Registration"))) or _s(asset.get("MSN"))
     return _s(asset.get("Serial"))
+
+
+def lease_id_for(asset: dict, leases: list[dict]) -> str:
+    """The lease already held for this aircraft / engine / APU (whatever its ID), else a new
+    ID: the tail code for an aircraft (SX-DVS → DVS), the serial for an engine / APU."""
+    ids = {_s(asset.get(k)).upper() for k in ("Registration", "Serial", "MSN") if _s(asset.get(k))}
+    for r in leases:
+        if _s(r.get("Asset_ID")).upper() in ids and _s(r.get("Lease_ID")):
+            return _s(r.get("Lease_ID"))
+    return lease_id_of(asset)
 
 
 def method_of(ev: dict) -> str:
@@ -84,7 +100,7 @@ def _key(r: dict) -> tuple:
 def build(proposal: dict, *, fleet: list[dict], leases: list[dict], lease_events: list[dict],
           lease_id: str | None = None, source: str = "Contract") -> dict:
     asset = dict(proposal.get("asset") or {})
-    lid = _s(lease_id) or lease_id_of(asset)
+    lid = _s(lease_id) or lease_id_for(asset, leases)
     if not lid:
         raise ValueError("The contract names no MSN / serial — enter the Lease ID (MSN or ESN) before saving.")
     amendment = _s(proposal.get("document_type")) == "amendment"

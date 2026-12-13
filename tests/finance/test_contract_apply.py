@@ -37,20 +37,20 @@ LEASE = {"document_type": "lease", "summary": "", "effective_date": None,
 
 def test_lease_builds_asset_lease_events():
     p = build(LEASE, fleet=[], leases=[], lease_events=[])
-    assert p["lease_id"] == "3714" and p["lease"]["Asset_ID"] == "SX-DVS"
+    assert p["lease_id"] == "DVS" and p["lease"]["Asset_ID"] == "SX-DVS"          # tail code
     sheets = [l["sheet"] for l in p["links"]]
     assert sheets.count("Components") == 3 and "Fleet" in sheets
     fleet = next(l["row"] for l in p["links"] if l["sheet"] == "Fleet")
     assert fleet["LHENG_ESN"] == "V1" and fleet["RHENG_ESN"] == "V2" and fleet["APU_SN"] == "A1" and fleet["MSN"] == 3714
     prsv = next(l["row"] for l in p["links"] if l["sheet"] == "Lease_Events" and l["row"]["Event_ID"] == "PRSV")
-    assert prsv["Method"] == "RATIO_CURVE" and prsv["Rate_Table_ID"] == "3714-PRSV-2025"
+    assert prsv["Method"] == "RATIO_CURVE" and prsv["Rate_Table_ID"] == "DVS-PRSV-2025"
     assert prsv["Adjustment_Method"] == "ANNUAL_TRUE_UP" and prsv["Adjustment_Date"] == "2026-01-01"
     assert json.loads(prsv["Params"]) == {"initial_ratio": 1.4}
     eol = next(l["row"] for l in p["links"] if l["sheet"] == "Lease_Events" and l["row"]["Event_ID"] == "6Y")
     assert eol["Method"] == "FLAT" and eol["Rate"] == 4800 and eol["Delivery_Condition"] == 30 and eol["EOL_Direction"] == "MIRROR"
     applied = next(l["row"] for l in p["links"] if l["sheet"] == "Rate_History")
     assert applied["Effective_From"] == "2025-01-01" and applied["Rate"] == 240
-    assert p["tables"] == [{"table_id": "3714-PRSV-2025", "rows": ROWS}]
+    assert p["tables"] == [{"table_id": "DVS-PRSV-2025", "rows": ROWS}]
 
 
 def test_amendment_keeps_history():
@@ -60,7 +60,7 @@ def test_amendment_keeps_history():
           "asset": {**LEASE["asset"], "Redelivery_Date": "2035-01-01"},
           "events": [ev(Escalation_Pct=4.0, Table=[{"Ratio": 1.0, "Derate": None, "Derate_To": None, "Rate": 330.0}])]}
     p = build(am, fleet=[{"Tail": "SX-DVS", "MSN": 3714, "Redelivery_Date": "2033-01-01"}],
-              leases=[{"Lease_ID": "3714", "Redelivery_Date": "2033-01-01"}], lease_events=[old])
+              leases=[{"Lease_ID": "3714", "Asset_ID": "SX-DVS", "Redelivery_Date": "2033-01-01"}], lease_events=[old])
     assert p["lease"] is None
     rh = next(l["row"] for l in p["links"] if l["sheet"] == "Rate_History")
     assert rh["Effective_From"] == "2027-07-01" and rh["Rate_Table_ID"] == "3714-PRSV-2027-07" and rh["Reason"] == "Amendment"
