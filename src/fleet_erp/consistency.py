@@ -184,6 +184,8 @@ def _driver_col(driver: str) -> str | None:
     d = (driver or "").strip().upper()
     if d == "FH":
         return "SLSV_FH"
+    if d.replace(" ", "_") in ("APUH", "APU_HR", "APU_HOURS", "APU_HRS"):
+        return "SLSV_APUH"
     if d == "FC":
         return "SLSV_FC"
     if d.startswith("CAL") or d == "CLND":

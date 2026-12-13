@@ -86,10 +86,17 @@ def _num(v, default=np.nan) -> float:
 class Utilisation:
     """Monthly FH / FC for one unit across the date index."""
 
-    def __init__(self, dates, fh: np.ndarray, fc: np.ndarray):
+    def __init__(self, dates, fh: np.ndarray, fc: np.ndarray, apuh: np.ndarray | None = None):
         self.dates = dates
         self.fh = fh
         self.fc = fc
+        # APU running hours: own figure (Annual_APU_Hours) or FH × APU_Hours_Per_FH
+        self.apuh = fh.copy() if apuh is None else apuh
+
+
+def is_apuh(driver: str | None) -> bool:
+    """APU hours driver (the APU's own running hours, not the aircraft's flight hours)."""
+    return str(driver or "").strip().upper().replace(" ", "_") in ("APUH", "APU_HR", "APU_HOURS", "APU_HRS")
 
 
 _MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -138,10 +145,17 @@ def _build_utilisation(ds: Dataset, dates, as_of) -> dict[str, Utilisation]:
 
         fh = annual_fh_t * pct[month_idx]
         fc = annual_fc_t * pct[month_idx]
+        own = _num(r.get("Annual_APU_Hours"))
+        if not np.isnan(own) and own > 0:
+            apuh = own * growth * pct[month_idx]
+        else:
+            k = _num(r.get("APU_Hours_Per_FH"))
+            apuh = fh * (k if not np.isnan(k) and k > 0 else 1.0)
         if aog > 0:
             fh[:min(aog, n)] = 0.0
             fc[:min(aog, n)] = 0.0
-        result[uid] = Utilisation(dates, fh, fc)
+            apuh[:min(aog, n)] = 0.0
+        result[uid] = Utilisation(dates, fh, fc, apuh)
     return result
 
 
@@ -227,6 +241,7 @@ def _initial_status(ds: Dataset) -> dict[tuple[str, str], dict]:
             "fh": _num(r.get("SLSV_FH")),
             "fc": _num(r.get("SLSV_FC")),
             "months": _num(r.get("SLSV_Months")),
+            "apuh": _num(r.get("SLSV_APUH")),
             "fc_counter": fc_counter,
             # per-unit redelivery min-remaining, in the event's driver unit (FH/FC/months).
             "redeliv_min": _num(r.get("Redelivery_Min_Remaining",
@@ -239,7 +254,7 @@ def _initial_status(ds: Dataset) -> dict[tuple[str, str], dict]:
 # Per-unit projection
 # ─────────────────────────────────────────────────────────────
 
-def _within_soft(e, annual_fh_i: float, annual_fc_i: float) -> bool:
+def _within_soft(e, annual_fh_i: float, annual_fc_i: float, annual_apuh_i: float = 0.0) -> bool:
     """
     Bundle if remaining life is less than (threshold_years × annual utilisation).
     threshold_years = 1 → within one year of being due; 0.5 → within half a year.
@@ -249,6 +264,8 @@ def _within_soft(e, annual_fh_i: float, annual_fc_i: float) -> bool:
         return False
     if d == "FH":
         annual = annual_fh_i
+    elif is_apuh(d):
+        annual = annual_apuh_i or annual_fh_i
     elif d == "FC":
         annual = annual_fc_i
     elif d.startswith("CALENDAR"):
@@ -267,14 +284,17 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
     # month 0 is the as-of baseline (snapshot already reflects it): no increment.
     fh = (util.fh.copy() if util else np.zeros(n))
     fc = (util.fc.copy() if util else np.zeros(n))
+    apuh = (util.apuh.copy() if util else np.zeros(n))
     if n:
         fh[0] = 0.0
         fc[0] = 0.0
+        apuh[0] = 0.0
     have_util = util is not None
 
     # forward 12-month utilisation at each step (for "years remaining" soft tests)
     annual_fh = np.array([fh[i:i + 12].sum() for i in range(n)]) if n else np.zeros(0)
     annual_fc = np.array([fc[i:i + 12].sum() for i in range(n)]) if n else np.zeros(0)
+    annual_apuh = np.array([apuh[i:i + 12].sum() for i in range(n)]) if n else np.zeros(0)
 
     # Build the live event list: template events + per-engine LLPs
     live: dict[str, dict] = {}
@@ -287,6 +307,10 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
             start = st.get("months")
         elif driver == "FH":
             start = st.get("fh")
+        elif is_apuh(driver):
+            start = st.get("apuh")
+            if start is None or np.isnan(start):
+                start = st.get("fh")
         else:  # FC — prefer the counter (CSN − CSN_At_LSV), else the stored value
             start = st.get("fc_counter")
             if start is None or np.isnan(start):
@@ -352,6 +376,8 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
             d = e["driver"]
             if d == "FH":
                 e["slsv"] += fh[i]
+            elif is_apuh(d):
+                e["slsv"] += apuh[i]
             elif d == "FC":
                 e["slsv"] += fc[i]
             elif d.startswith("CALENDAR"):
@@ -360,7 +386,7 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
                 continue
             lim = e["hard_limit"]
             # FH/FC events need utilisation to advance; skip if none
-            if (d in ("FH", "FC")) and not have_util:
+            if (d in ("FH", "FC") or is_apuh(d)) and not have_util:
                 continue
             if not np.isnan(lim) and lim > 0 and e["slsv"] >= lim:
                 reset_now.add(eid)
@@ -368,7 +394,8 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
         if reset_now:
             _apply_resets(live, reset_now, hard_children, soft_children,
                           annual_fh[i], annual_fc[i], date, dates,
-                          unit_id, unit_type, kind, tail, position, out_events)
+                          unit_id, unit_type, kind, tail, position, out_events,
+                          annual_apuh_i=annual_apuh[i])
 
         # Redelivery condition: at the hand-back month, any event that would be
         # returned with less than its required min-life gets a shop visit so it
@@ -391,7 +418,7 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
                 _apply_resets(live, redeliv_now, hard_children, soft_children,
                               annual_fh[i], annual_fc[i], date, dates,
                               unit_id, unit_type, kind, tail, position, out_events,
-                              allow_soft=False, anchor_kind="REDELIVERY")
+                              allow_soft=False, anchor_kind="REDELIVERY", annual_apuh_i=annual_apuh[i])
 
         # record the end-of-month snapshot for every event
         for eid, e in live.items():
@@ -420,7 +447,7 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
 def _apply_resets(live, reset_now, hard_children, soft_children,
                   annual_fh_i, annual_fc_i, date, dates,
                   unit_id, unit_type, kind, tail, position, out_events,
-                  allow_soft=True, anchor_kind="LIMIT"):
+                  allow_soft=True, anchor_kind="LIMIT", annual_apuh_i=0.0):
     # cascade HARD children (always) and SOFT children (if within threshold, and
     # only when allowed — redelivery-condition SVs never bundle soft links).
     # cascaded: child -> (trigger, source_event_id)
@@ -435,7 +462,7 @@ def _apply_resets(live, reset_now, hard_children, soft_children,
         if allow_soft:
             for child in soft_children.get(p, []):
                 if (child not in reset_now and child not in cascaded
-                        and _within_soft(live[child], annual_fh_i, annual_fc_i)):
+                        and _within_soft(live[child], annual_fh_i, annual_fc_i, annual_apuh_i)):
                     cascaded[child] = ("SOFT_BUNDLE", p)
                     frontier.append(child)
 
@@ -470,7 +497,7 @@ def _apply_resets(live, reset_now, hard_children, soft_children,
         })
         # reset (carry remainder for usage-based; zero for calendar/link)
         lim = e["hard_limit"]
-        if eid in reset_now and e["driver"] in ("FH", "FC") and not np.isnan(lim):
+        if eid in reset_now and (e["driver"] in ("FH", "FC") or is_apuh(e["driver"])) and not np.isnan(lim):
             e["slsv"] = max(0.0, e["slsv"] - lim)
         else:
             e["slsv"] = 0.0

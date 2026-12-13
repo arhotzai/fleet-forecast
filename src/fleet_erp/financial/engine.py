@@ -954,8 +954,10 @@ def _eol_lines(lev, lease, uid, ctx, issues) -> list[dict]:
                                   "condition for this unit/event — EOL not computed."))
         return []
     drv = str(series.get("driver") or "").upper()
-    want = "MONTH" if drv.startswith("CALENDAR") else ("FH" if drv == "FH" else "FC")
-    if lev["basis"] != want and not (lev["basis"] == "APU_HR" and want == "FH"):
+    from fleet_erp.technical.engine import is_apuh
+    want = ("MONTH" if drv.startswith("CALENDAR") else "APU_HR" if is_apuh(drv)
+            else "FH" if drv == "FH" else "FC")
+    if lev["basis"] != want and not ({lev["basis"], want} <= {"APU_HR", "FH"}):
         issues.append(("ERROR", f"Lease {lease['lease_id']} EOL {eid} {uid}: Basis {lev['basis']} "
                                 f"does not match the event's driver ({drv or '?'}) — EOL not computed."))
         return []

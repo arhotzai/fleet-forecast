@@ -127,11 +127,11 @@ _STATUS_COLUMNS: dict[str, list[str]] = {
               "Rent_Type", "Monthly_Rent_USD", "Monthly_Rent_EUR", "Lease_Category", "Asset_Kind"],
     "Components": ["Component_ID", "Unit_Kind", "Unit_Type", "Installed_On_Tail", "Position"],
     "Utilization": ["Unit_ID", "Unit_Kind", "Annual_FH", "Annual_FC", "FH_FC_Ratio", "Annual_Evolution_Pct",
-                    "Min_Annual_FH", "Max_Annual_FH", "AOG_Lead_In_Months", "Jan", "Feb", "Mar", "Apr",
+                    "Min_Annual_FH", "Max_Annual_FH", "AOG_Lead_In_Months", "Annual_APU_Hours", "APU_Hours_Per_FH", "Jan", "Feb", "Mar", "Apr",
                     "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
     "LLP_Registry": ["Unit_ID", "Unit_Kind", "LLP_PN", "LLP_SN", "Description", "Counter", "Limit_Cycles",
                      "ToGo", "SLSV", "Expected_Date"],
-    "Unit_Status": ["Unit_ID", "Event_ID", "Driver", "SLSV_FH", "SLSV_FC", "SLSV_Months", "TSN", "CSN",
+    "Unit_Status": ["Unit_ID", "Event_ID", "Driver", "SLSV_FH", "SLSV_FC", "SLSV_Months", "SLSV_APUH", "TSN", "CSN",
                     "TSN_CSN_As_Of", "Last_SV_Date", "TSN_At_LSV", "CSN_At_LSV", "WS_Type", "Redelivery_Min_Remaining",
                     "Redelivery_Min_Life_Years"],
     "Historic_Utilization": ["Tail", "Month", "Year", "FHs", "FCs"],
@@ -215,5 +215,7 @@ def enums(sheet: str, lists_frame=None) -> dict[str, list[str]]:
             if col in cols and lc in lists_frame.columns:
                 vals = [str(v).strip() for v in lists_frame[lc].dropna() if str(v).strip()]
                 if vals:
+                    if col == "Driver" and not any(v.upper() in ("APUH", "APU_HR") for v in vals):
+                        vals.append("APUH")          # APU hours — always offered
                     out[col] = list(dict.fromkeys(vals))
     return out
