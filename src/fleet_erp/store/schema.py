@@ -145,6 +145,8 @@ _STATUS_COLUMNS: dict[str, list[str]] = {
 FREQUENCIES = ["Annual", "Semi-annual", "Quarterly", "Monthly", "Once", "None"]
 _ENUMS_ANY: dict[str, list[str]] = {          # column → allowed values, on every sheet
     "Asset_Kind": ["AIRCRAFT", "ENGINE", "APU"],
+    "Driver": ["FH", "FC", "CALENDAR_MONTHS"],     # _Lists.Driver replaces this
+    "LLP_Driver": ["FC", "FH", "NONE"],
     "Leased_Owned": ["Leased", "Owned"],
     "Payment_Type": ["MR", "EOL"],
     "Basis": ["FH", "FC", "MONTH", "APU_HR"],
@@ -215,7 +217,5 @@ def enums(sheet: str, lists_frame=None) -> dict[str, list[str]]:
             if col in cols and lc in lists_frame.columns:
                 vals = [str(v).strip() for v in lists_frame[lc].dropna() if str(v).strip()]
                 if vals:
-                    if col == "Driver" and not any(v.upper() in ("APUH", "APU_HR") for v in vals):
-                        vals.append("APUH")          # APU hours — always offered
                     out[col] = list(dict.fromkeys(vals))
     return out
