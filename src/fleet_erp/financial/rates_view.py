@@ -68,7 +68,8 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
         revisions = [h for h in hist if _s(h.get("Rate_Table_ID")) and _d(h.get("Effective_From")) is not None]
         applied = [{"effective_from": _d(h.get("Effective_From")).strftime("%Y-%m-%d"), "rate": _f(h.get("Rate")),
                     "notes": _s(h.get("Notes"))}
-                   for h in hist if not _s(h.get("Rate_Table_ID")) and _f(h.get("Rate")) is not None
+                   for h in hist if (not _s(h.get("Rate_Table_ID")) or "applied rate" in _s(h.get("Notes")).lower())
+                   and _f(h.get("Rate")) is not None
                    and _d(h.get("Effective_From")) is not None]
         base_id = _s(ev.get("Rate_Table_ID"))
         first_year = start.year if start is not None else date.today().year

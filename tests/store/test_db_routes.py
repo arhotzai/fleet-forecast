@@ -871,3 +871,17 @@ def test_save_chosen_excel_sheets_to_database(api):
     fleet = c.get("/db/table/Fleet", headers=as_("A")).json()["rows"]
     assert fleet and c.get("/db/table/Leases", headers=as_("A")).json()["rows"] == []     # only the chosen sheet
     assert c.get("/db/status", headers=as_("A")).json()["source"] == "excel"              # Excel still shown
+
+
+def test_applied_rate_on_the_date_of_a_new_matrix(api):
+    c = api
+    test_rates_by_asset_and_applied_rate(api)
+    rev = {"Lease_ID": "3714", "Event_ID": "PRSV", "Unit_ID": None, "Effective_From": "2027-01-01", "Rate_Table_ID": "3714-PRSV-2025",
+           "Reason": "Contract", "Source": "Letter"}
+    assert c.post("/db/table/Rate_History/row", json={"row": rev}, headers=as_("A")).status_code == 200
+    r = c.put("/db/table/Rate_History/row", json={"key": {"Lease_ID": "3714", "Event_ID": "PRSV", "Unit_ID": "", "Effective_From": "2027-01-01"},
+              "row": {**rev, "Rate": 260, "Notes": "Applied rate"}}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    card = c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]
+    assert ("2027-01-01", 260) in [(a["effective_from"], a["rate"]) for a in card["applied"]]
+    assert any(x["effective_from"] == "2027-01-01" for x in card["revisions"])

@@ -427,3 +427,14 @@ def test_entered_claim_reduces_the_balance_and_replaces_the_computed_one():
     bal = _at(df, "MR_BALANCE", "2027-01-01")["amount"].iloc[0]
     assert bal > 60000                                                     # the rest stays in the reserve
     assert not any("ledger gap" in m for _, m in res.issues)
+
+
+def test_row_with_matrix_and_applied_rate_is_split():
+    from fleet_erp.financial.loader import load as _load
+    ds = _ds(Config=_cfg("2026-10-14"), Leases=[CBP],
+             Rate_Tables=[{"Rate_Table_ID": "T1", "Ratio": 1, "Rate": 100}],
+             Rate_History=[{"Lease_ID": "L-CBP-01", "Event_ID": "X", "Effective_From": "2026-01-01", "Rate_Table_ID": "T1",
+                            "Rate": 95, "Notes": "Applied rate"}])
+    fm = _load(ds)
+    rows = [r for r in fm.rate_history if r["event_id"] == "X"]
+    assert {(r["rate"], r["rate_table_id"]) for r in rows} == {(None, "T1"), (95.0, "")}

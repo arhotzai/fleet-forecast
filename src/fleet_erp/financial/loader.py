@@ -433,6 +433,18 @@ def _load_history(fm: FinanceModel, ds, lease_ids: set) -> None:
         if tid and tid not in fm.rate_tables:
             issues.append(("WARNING", f"{where}: Rate_Table_ID '{tid}' not found in Rate_Tables — skipped."))
             continue
+        base_row = {
+            "lease_id": lid, "event_id": eid, "unit_id": _s(r.get("Unit_ID")), "effective_from": eff,
+            "period_no": _int(r.get("Period_No")),
+            "basis": _s(r.get("Basis")).upper(), "currency": _s(r.get("Currency")),
+            "esc_freq": _freq(r.get("Escalation_Frequency"), issues, where) if _s(r.get("Escalation_Frequency")) else "",
+            "reason": _s(r.get("Reason")), "source": _s(r.get("Source")), "notes": _s(r.get("Notes")),
+            "row": i}
+        if rate is not None and tid and "applied rate" in _s(r.get("Notes")).lower():
+            # a new matrix and the applied rate starting on the same date share one row → two rows
+            fm.rate_history.append({**base_row, "rate": None, "rate_table_id": tid})
+            fm.rate_history.append({**base_row, "rate": rate, "rate_table_id": ""})
+            continue
         fm.rate_history.append({
             "lease_id": lid, "event_id": eid, "unit_id": _s(r.get("Unit_ID")), "effective_from": eff,
             "period_no": _int(r.get("Period_No")), "rate": rate, "rate_table_id": tid,
