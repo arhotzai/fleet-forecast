@@ -1384,7 +1384,9 @@ def _num_or_none(v):
         return None
 
 
-def _read_utilisation(data: bytes, name: str, sheet: str | None) -> dict:
+def _read_utilisation(data: bytes, name: str, sheet: str | None, colmap: dict | None = None,
+                      values: tuple = ("FH", "FC", "TSN", "CSN"), need: tuple = ("FH", "FC")) -> dict:
+    colmap = colmap or _UTIL_COLS
     if name.lower().endswith((".csv", ".txt")):
         frames = {"csv": pd.read_csv(io.BytesIO(data), sep=None, engine="python")}
     else:
@@ -1394,7 +1396,7 @@ def _read_utilisation(data: bytes, name: str, sheet: str | None) -> dict:
         m: dict = {}
         for c in df.columns:
             lc = str(c).strip().lower()
-            for k, keys in _UTIL_COLS.items():
+            for k, keys in colmap.items():
                 if k in m:
                     continue
                 if lc in keys or any(lc.startswith(x) for x in keys if len(x) > 2):
@@ -1408,20 +1410,19 @@ def _read_utilisation(data: bytes, name: str, sheet: str | None) -> dict:
         pick, cols = None, {}
         for n, df in frames.items():
             m = match(df)
-            if "Unit" in m and ("FH" in m or "FC" in m) and len(m) > len(cols):
+            if "Unit" in m and any(x in m for x in need) and len(m) > len(cols):
                 pick, cols = n, m
     if pick is None or "Unit" not in cols:
         return {"sheets": names, "sheet": pick, "rows": [],
-                "issues": ["No tab with a Tail / Serial column and FH or FC was found — choose the tab."]}
+                "issues": [f"No tab with a Tail / Serial column and {' or '.join(need)} was found — choose the tab."]}
     df = frames[pick]
     rows, issues = [], []
     for i, r in df.iterrows():
         g = lambda k: r.get(cols[k]) if k in cols else None
         uid = g("Unit")
         uid = "" if uid is None or (not isinstance(uid, str) and pd.isna(uid)) else str(uid).strip()
-        fh, fc = _num_or_none(g("FH")), _num_or_none(g("FC"))
-        tsn, csn = _num_or_none(g("TSN")), _num_or_none(g("CSN"))
-        if not uid or (fh is None and fc is None and tsn is None and csn is None):
+        vals = {k: _num_or_none(g(k)) for k in values}
+        if not uid or all(v is None for v in vals.values()):
             continue
         d0 = pd.to_datetime(g("From"), errors="coerce", dayfirst=True)
         d1 = pd.to_datetime(g("To"), errors="coerce", dayfirst=True)
@@ -1435,8 +1436,7 @@ def _read_utilisation(data: bytes, name: str, sheet: str | None) -> dict:
         if d1 < d0:
             issues.append(f"Row {i + 2}: {uid} To is before From — skipped.")
             continue
-        rows.append({"Unit": uid, "From": d0.strftime("%Y-%m-%d"), "To": d1.strftime("%Y-%m-%d"),
-                     "FH": fh, "FC": fc, "TSN": tsn, "CSN": csn})
+        rows.append({"Unit": uid, "From": d0.strftime("%Y-%m-%d"), "To": d1.strftime("%Y-%m-%d"), **vals})
     return {"sheets": names, "sheet": pick, "rows": rows, "issues": issues}
 
 
@@ -1519,4 +1519,94 @@ def db_utilisation_save(body: dict = Body(...), reload: bool = True):
     out = _after_edit(ctx, res, reload)
     if isinstance(out, dict):
         out = {**out, "months": len(hist), "status_rows": len(recs.get("Unit_Status", []))}
+    return out
+
+
+# ───────────────────────── derate upload (engines) ─────────────────────────
+# Tail / Serial, From, To, Average derate %. A tail stands for the engines installed on it; each
+# calendar month of the period gets the average. Saved into Derate (Unit_ID, Year, Month, Derate_Pct).
+_DERATE_HEAD = ["Tail / Serial", "From", "To", "Average derate %"]
+_DERATE_COLS = {"Unit": _UTIL_COLS["Unit"], "From": _UTIL_COLS["From"], "To": _UTIL_COLS["To"],
+                "Derate": ("average derate", "avg derate", "derate", "average", "%")}
+
+
+@router.get("/db/derate/template")
+def db_derate_template():
+    """Sample derate file: one row per engine of the database, figures blank."""
+    ctx = _ctx()
+    units = [u for u in _util_units(ctx) if u["Kind"] == "Engine"]
+    df = pd.DataFrame([{"Tail / Serial": u["Unit"], "From": None, "To": None, "Average derate %": None} for u in units],
+                      columns=_DERATE_HEAD)
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        df.to_excel(xw, sheet_name="Derate", index=False)
+        ws = xw.sheets["Derate"]
+        for col, w in zip("ABCD", (18, 12, 12, 18)):
+            ws.column_dimensions[col].width = w
+        ws.freeze_panes = "A2"
+    return StreamingResponse(io.BytesIO(buf.getvalue()), media_type=_XLSX, headers={
+        "Content-Disposition": "attachment; filename=derate_sample.xlsx"})
+
+
+@router.post("/db/derate/read")
+async def db_derate_read(file: UploadFile = File(...), sheet: str = Form("")):
+    """A derate file (Excel — any tab — or CSV) → rows to review. Nothing is saved."""
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Empty file.")
+    try:
+        out = await run_in_threadpool(_read_utilisation, data, file.filename or "", sheet.strip() or None,
+                                      _DERATE_COLS, ("Derate",), ("Derate",))
+    except Exception as e:
+        raise HTTPException(400, f"Could not read the file: {e}")
+    for r in out["rows"]:                      # a cell formatted as % arrives as 0.12 → 12
+        v = r.get("Derate")
+        if v is not None and 0 < v < 1:
+            r["Derate"] = round(v * 100, 4)
+    return out
+
+
+def _engines_of(ctx) -> dict[str, list[str]]:
+    """Tail → the ESNs installed on it (Fleet LH / RH, Components installed on the tail)."""
+    st, out = get_store(), {}
+    try:
+        for r in _run(st.table_get, ctx, "Fleet", None, 0)["rows"]:
+            es = [str(r.get(c) or "").strip() for c in ("LHENG_ESN", "RHENG_ESN")]
+            out.setdefault(str(r.get("Tail") or "").strip().upper(), []).extend(e for e in es if e and e.lower() != "nan")
+    except HTTPException:
+        pass
+    try:
+        for r in _run(st.table_get, ctx, "Components", None, 0)["rows"]:
+            if str(r.get("Unit_Kind") or "").upper() == "ENGINE" and r.get("Installed_On_Tail"):
+                lst = out.setdefault(str(r["Installed_On_Tail"]).strip().upper(), [])
+                if str(r["Component_ID"]) not in lst:
+                    lst.append(str(r["Component_ID"]))
+    except HTTPException:
+        pass
+    return out
+
+
+@router.post("/db/derate/save")
+def db_derate_save(body: dict = Body(...), reload: bool = True):
+    """{rows: [{Unit, From, To, Derate}]} → Derate rows (Unit_ID, Year, Month, Derate_Pct). A tail is
+    saved for each engine on it."""
+    ctx = _ctx()
+    rows = [r for r in (body.get("rows") or []) if r.get("Unit") and r.get("Derate") is not None and (r.get("From") or r.get("To"))]
+    if not rows:
+        raise HTTPException(400, "No rows to save.")
+    engines = _engines_of(ctx)
+    recs, skipped = [], []
+    for r in rows:
+        u = str(r["Unit"]).strip()
+        units = engines.get(u.upper()) or [u]
+        d0, d1 = pd.Timestamp(r.get("From") or r["To"]), pd.Timestamp(r.get("To") or r["From"])
+        m = d0.replace(day=1)
+        while m <= d1:
+            for uid in units:
+                recs.append({"Unit_ID": uid, "Year": int(m.year), "Month": int(m.month), "Derate_Pct": float(r["Derate"])})
+            m = m + pd.offsets.MonthBegin(1)
+    res = _run(get_store().upsert_records, ctx, {"Derate": recs}, "derate")
+    out = _after_edit(ctx, res, reload)
+    if isinstance(out, dict):
+        out = {**out, "months": len(recs)}
     return out

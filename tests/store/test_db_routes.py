@@ -1053,3 +1053,27 @@ def test_fleet_manufacture_date_partial_update(api):
     g = next(x for x in c.get("/db/table/Fleet", headers=as_("A")).json()["rows"] if x["Tail"] == tail)
     assert str(g["Manufacture_Date"]).startswith("2014-03-15")
     assert g["MSN"] == f["MSN"] and g["Aircraft_Family"] == f["Aircraft_Family"]      # other fields kept
+
+
+def test_derate_upload_template_read_save(api):
+    import io as _io
+    c = api
+    _create_db(c)
+    tpl = pd.read_excel(_io.BytesIO(c.get("/db/derate/template", headers=as_("A")).content))
+    assert list(tpl.columns) == ["Tail / Serial", "From", "To", "Average derate %"] and len(tpl) > 0
+    fleet = c.get("/db/table/Fleet", headers=as_("A")).json()["rows"]
+    ac = next(r for r in fleet if r.get("LHENG_ESN") and r.get("RHENG_ESN"))
+    esn = str(tpl.iloc[0]["Tail / Serial"])
+    buf = _io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        pd.DataFrame([{"ESN": esn, "From": "01/01/2026", "To": "31/03/2026", "Average derate": 0.12},
+                      {"ESN": ac["Tail"], "From": "01/04/2026", "To": "30/04/2026", "Average derate": 9.5}]).to_excel(xw, sheet_name="D", index=False)
+    got = c.post("/db/derate/read", files={"file": ("d.xlsx", buf.getvalue(), XLSX)}, headers=as_("A")).json()
+    assert [r["Derate"] for r in got["rows"]] == [12.0, 9.5]
+    r = c.post("/db/derate/save", json={"rows": got["rows"]}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    d = c.get("/db/table/Derate", headers=as_("A")).json()["rows"]
+    got_esn = {(int(x["Year"]), int(x["Month"])): x["Derate_Pct"] for x in d if x["Unit_ID"] == esn}
+    assert {got_esn[(2026, m)] for m in (1, 2, 3)} == {12.0}
+    for e in (ac["LHENG_ESN"], ac["RHENG_ESN"]):            # the tail → both its engines
+        assert any(x["Unit_ID"] == e and int(x["Month"]) == 4 and x["Derate_Pct"] == 9.5 for x in d)
