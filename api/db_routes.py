@@ -1189,7 +1189,11 @@ def db_provisions(lease_id: str):
              for r in t["Lease_Provisions"] if str(r.get("Lease_ID") or "") == lease_id]
     moves = [r for r in t["Unit_Movements"] if str(r.get("Tail") or "") == lease["asset_id"]]
     spares = [{"unit_id": u, "kind": k} for u, k in sorted(data["spares"].items())]
+    repl = [{"unit_id": r["unit_id"], "position": r["position"], "provision_id": r["provision_id"],
+             "start": r["start"].strftime("%Y-%m-%d") if r["start"] is not None else None,
+             "end": r["end"].strftime("%Y-%m-%d") if r["end"] is not None else None} for r in pv.replaced(data, lease)]
     return {"lease_id": lease_id, "tail": lease["asset_id"], "currency": lease["currency"], "types": pv.PROVISION_TYPES,
+            "replaced": repl,
             "provisions": provs, "movements": moves, "spares": spares, "reductions": segs}
 
 

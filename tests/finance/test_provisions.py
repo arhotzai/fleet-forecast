@@ -96,3 +96,26 @@ def test_settled_at_end_of_lease():
     ds = _ds([_prov(settlement="end_of_lease")], [{**moves[0], "Removed_Date": None, "Installed_Date": "2026-11-20"}])
     n = [x for x in build_notifications(ds, None, [], pd.Timestamp("2026-12-13")) if x["kind"] == "rent_reduction"]
     assert n and "end of lease" in n[0]["message"]
+
+
+def test_replacement_engine_no_shop_visit_claim():
+    from types import SimpleNamespace
+    lease = {**LEASE, "Delivery_Date": "2024-01-01"}
+    ev = {"Lease_ID": "3714", "Event_ID": "PRSV", "Unit_ID": "V13090", "Payment_Type": "MR", "Method": "FLAT", "Basis": "MONTH",
+          "Rate": 10000, "Rate_Start_Date": "2024-01-01", "Reimbursable": "Yes"}
+    proj = SimpleNamespace(events=pd.DataFrame([{"Date": "2027-06-15", "Unit_ID": "V13090", "Event_ID": "PRSV", "Trigger": "x"}]),
+                           unit_series=[], dates=[])
+
+    def run(params):
+        sheets = {"Config": [{"Setting": "As_Of_Date", "Value": "2026-12-13"}, {"Setting": "MR_Without_Utilisation", "Value": "Yes"}],
+                  "Leases": [lease], "Fleet": FLEET, "Lease_Events": [ev],
+                  "Lease_Provisions": [{"Lease_ID": "3714", "Provision_ID": "RR1", "Type": "RENT_REDUCTION", "Start_Date": "2026-01-01",
+                                        "Params": json.dumps(params)}], "Unit_Movements": []}
+        return fe.run(Dataset(sheets={k: pd.DataFrame(v) for k, v in sheets.items()}), proj)
+    base = {"positions": ["LH"], "basis": "amount", "amount": 1000}
+    df = run(base)
+    assert not df[(df["type"] == "MR_CLAIM") & (df["month"] == pd.Timestamp("2027-06-01"))].empty      # normal: claimed
+    df = run({**base, "replacement": {"on": True, "positions": ["LH"]}})
+    assert df[(df["type"] == "MR_CLAIM") & (df["unit_id"] == "V13090")].empty                          # replaced: no claim
+    bal = df[(df["type"] == "MR_BALANCE") & (df["unit_id"] == "V13090")].set_index("month")["amount"]
+    assert bal[pd.Timestamp("2027-07-01")] > bal[pd.Timestamp("2027-05-01")]                          # reserve keeps building

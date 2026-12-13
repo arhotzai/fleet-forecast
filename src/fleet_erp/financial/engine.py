@@ -777,6 +777,17 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
 
     # shop visits: projected (future) + Event_History (history) of this unit/event
     sv = _sv_months(ctx.proj, uid, eid) | ctx.history_visits(uid, eid)
+    # special provision: the lessor brings a replacement engine instead of a shop visit → a
+    # projected shop visit of that engine gives no claim (MR keeps accruing, the reserve builds)
+    if ctx.provisions is not None:
+        from fleet_erp.financial import provisions as _pv
+        for m in sorted(sv):
+            r = _pv.is_replaced(ctx.provisions, lease, uid, m) if m > ctx.as_of_month else None
+            if r is not None:
+                sv.discard(m)
+                ctx.issues.append(("INFO", f"Lease {lease['lease_id']}: {eid} shop visit of {uid} ({m:%Y-%m}) not "
+                                           f"claimed — engine replaced by the lessor (provision {r['provision_id']}); "
+                                           "MR keeps accruing."))
     to_reserve = (lev0["params"] or {}).get("adj_to_reserve", True) not in (False, "false", "False", 0, "no", "No")
 
     out: list[dict] = []

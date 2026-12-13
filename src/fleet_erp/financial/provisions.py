@@ -16,6 +16,9 @@ Types:
     spares      [Unit_ID, …] the spares that count; empty = every spare engine / APU in Fleet
     settlement  "monthly" (off each month's rent invoice) | "end_of_lease" (built up, settled
                 once at redelivery)
+    replacement {"on": true, "positions": ["LH", "RH"]} the lessor brings a replacement engine
+                instead of a shop visit: from Start_Date to End_Date a projected shop visit of
+                that engine gives no claim — MR keeps accruing and the reserve builds up.
   Each installation gives a segment from max(install (+ days), Start_Date, delivery) to
   min(removal, End_Date, redelivery) — both inclusive. Without a removal date the spare is
   still on wing: the segment runs to the end of the provision / lease. Months are prorated by
@@ -103,7 +106,10 @@ def load(ds) -> dict:
                       "start": _d(r.get("Start_Date")), "end": _d(r.get("End_Date")),
                       "params": params(r.get("Params")), "notes": _s(r.get("Notes"))})
     spares: dict[str, str] = {}
+    engines: dict[str, dict[str, str]] = {}        # tail → {LH: ESN, RH: ESN, APU: S/N}
     for r in _records(ds, "Fleet"):
+        if _s(r.get("Tail")):
+            engines[_s(r.get("Tail"))] = {k: _s(r.get(c)) for k, c in (("LH", "LHENG_ESN"), ("RH", "RHENG_ESN"), ("APU", "APU_SN")) if _s(r.get(c))}
         k = _s(r.get("Asset_Kind")).lower()
         if k and k != "aircraft" and _s(r.get("Tail")):
             spares[_s(r.get("Tail"))] = "APU" if "apu" in k else "ENGINE"
@@ -116,7 +122,35 @@ def load(ds) -> dict:
         kind = spares.get(uid) or kinds.get(uid) or ""
         moves.append({"unit_id": uid, "tail": tail, "position": norm_position(r.get("Position"), kind),
                       "installed": on, "removed": _d(r.get("Removed_Date")), "notes": _s(r.get("Notes"))})
-    return {"provisions": provs, "movements": moves, "spares": spares}
+    return {"provisions": provs, "movements": moves, "spares": spares, "engines": engines}
+
+
+def replaced(data: dict, lease: dict) -> list[dict]:
+    """Engines the lessor replaces instead of a shop visit: [{unit_id, position, start, end}]."""
+    out = []
+    eng = (data.get("engines") or {}).get(lease.get("asset_id"), {})
+    for p in data["provisions"]:
+        if p["lease_id"] != lease.get("lease_id"):
+            continue
+        rp = p["params"].get("replacement") or {}
+        if not rp.get("on"):
+            continue
+        for pos in rp.get("positions") or ["LH", "RH"]:
+            uid = eng.get(norm_position(pos))
+            if uid:
+                out.append({"unit_id": uid, "position": norm_position(pos), "start": p["start"], "end": p["end"],
+                            "provision_id": p["provision_id"]})
+    return out
+
+
+def is_replaced(data: dict | None, lease: dict, uid: str, month) -> dict | None:
+    if not data:
+        return None
+    for r in replaced(data, lease):
+        if r["unit_id"] == uid and (r["start"] is None or month >= r["start"].replace(day=1)) \
+                and (r["end"] is None or month <= r["end"]):
+            return r
+    return None
 
 
 def segments(data: dict, lease: dict) -> list[dict]:
