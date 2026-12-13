@@ -830,3 +830,26 @@ def test_correct_a_rate_in_place(api):
     assert c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]["lessor_contribution"] is None
     assert c.post("/db/rates/3714/event", json={"event_id": "PRSV", "changes": {"Lease_ID": "x"}},
                   headers=as_("A")).status_code == 400
+
+
+def test_reserve_balance_and_claims(api, monkeypatch):
+    c = api
+    test_rates_by_asset_and_applied_rate(api)
+    ob = {"Lease_ID": "3714", "Event_ID": "PRSV", "Unit_ID": None, "As_Of_Date": "2026-06-30", "Balance": 500000, "Currency": "USD"}
+    assert c.post("/db/table/MR_Opening_Balances/row", json={"row": ob}, headers=as_("A")).status_code == 200
+    cl = {"Lease_ID": "3714", "Event_ID": "PRSV", "Unit_ID": None, "Date": "2026-09-15", "Type": "Claim", "Reference": "CLM-1",
+          "Amount": 200000, "Currency": "USD"}
+    assert c.post("/db/table/MR_Ledger/row", json={"row": cl}, headers=as_("A")).status_code == 200
+    it = c.get("/db/reserves/3714", headers=as_("A")).json()["items"]
+    assert it[0]["event_id"] == "PRSV" and it[0]["opening"][0]["balance"] == 500000
+    assert it[0]["claims"] == [{"date": "2026-09-15", "amount": 200000, "reference": "CLM-1", "currency": "USD", "notes": None}]
+    from fleet_erp.store import extract
+    monkeypatch.setattr(extract, "extract_invoice_lines", lambda *a, **k: {
+        "invoice_no": "INV-77", "invoice_date": "2026-11-02", "currency": "USD",
+        "lines": [{"Event_ID": "PRSV", "Amount": 150000, "Line_Type": "Other", "Notes": "PRSV claim"},
+                  {"Event_ID": "PRSV", "Amount": 25000, "Line_Type": "Other", "Notes": "LLP"}]})
+    r = c.post("/claims/read", files={"file": ("claim.pdf", b"%PDF-1.4 x", "application/pdf")},
+               data={"lease_id": "3714", "event_id": "PRSV"}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    s = r.json()["suggestion"]
+    assert s["date"] == "2026-11-02" and s["amount"] == 175000 and s["reference"] == "INV-77" and r.json()["doc_id"]

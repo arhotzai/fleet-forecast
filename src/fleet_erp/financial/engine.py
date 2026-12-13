@@ -703,7 +703,7 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
         if B is not None and g["date"] <= B:
             before += 1
             continue
-        if _ms(g["date"]) > ctx.as_of_month:
+        if _ms(g["date"]) > ctx.as_of_month and g["type"] != "CLAIM":     # a claim entered ahead is kept
             after += 1
             continue
         ledger.setdefault(_ms(g["date"]), []).append(g)
@@ -713,7 +713,9 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
     if after:
         issues.append(("WARNING", f"Lease {lid} {eid} {uid}: {after} MR_Ledger row(s) after the As_Of month "
                                   "ignored."))
-    has_ledger = bool(ledger)
+    # the ledger replaces computed accruals in history only when it carries accruals (a claim
+    # entered on its own does not)
+    has_ledger = any(g["type"] in ("ACCRUAL", "PAYMENT", "ADJUSTMENT") for gs in ledger.values() for g in gs)
     claim_refs = {g["reference"] for g in led_all if g["type"] == "CLAIM" and g["reference"]}
 
     # ── 3. computed slices, per governing Lease_Events row ──
@@ -859,7 +861,7 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                 out.append(led_line(g, "MR_PAYMENT", g["amount"], bal, "cash only"))
         # computed claim at a shop visit (docs/finance/mr_accrual_and_claims.md — reimbursement basis,
         # lessor contribution)
-        if m in sv and not (hist and has_ledger) and sl:
+        if m in sv and not (hist and has_ledger) and sl and not any(g["type"] in ("CLAIM", "REIMBURSEMENT") for g in g_rows):
             v = sl[-1]["lev"]
             p = v["params"] or {}
             src = sl[-1]["source"]

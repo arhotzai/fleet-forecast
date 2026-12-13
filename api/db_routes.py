@@ -1021,3 +1021,101 @@ def reconciliation(lease_id: str | None = None, year: int | None = None, month: 
         if month is not None:
             out = [r for r in out if str(_get(r, "month")) in (str(month), f"{month}.0")]
     return json.loads(json.dumps(out, default=str))
+
+
+# ───────────────────────── MR reserves & claims (Lease Manager) ─────────────────────────
+
+@router.get("/db/reserves/{lease_id}")
+def db_reserves(lease_id: str):
+    """Per MR event / unit of a lease: the balance entered (MR_Opening_Balances), the claims
+    entered (MR_Ledger Claim rows) and — when the saved database is shown — the forecast's
+    balance today and the claims it computes at projected shop visits."""
+    ctx = _ctx()
+    st = get_store()
+    t = {s: _run(st.table_get, ctx, s)["rows"] for s in ("Lease_Events", "MR_Opening_Balances", "MR_Ledger")}
+    same = lambda r: str(r.get("Lease_ID") or "") == lease_id
+    keyof = lambda r: (str(r.get("Event_ID") or ""), str(r.get("Unit_ID") or ""))
+    items: dict = {}
+    for r in t["Lease_Events"]:
+        if same(r) and str(r.get("Payment_Type") or "MR").upper() != "EOL":
+            items.setdefault(keyof(r), {"event_id": keyof(r)[0], "unit_id": keyof(r)[1] or None,
+                                        "opening": [], "claims": [], "balance_now": [], "projected_claims": []})
+    for r in t["MR_Opening_Balances"]:
+        if same(r) and keyof(r) in items:
+            items[keyof(r)]["opening"].append({"as_of": str(r.get("As_Of_Date") or "")[:10], "balance": r.get("Balance"),
+                                               "currency": r.get("Currency"), "notes": r.get("Notes")})
+    for r in t["MR_Ledger"]:
+        if same(r) and str(r.get("Type") or "").lower() == "claim":
+            k = keyof(r)
+            items.setdefault(k, {"event_id": k[0], "unit_id": k[1] or None, "opening": [], "claims": [],
+                                 "balance_now": [], "projected_claims": []})
+            items[k]["claims"].append({"date": str(r.get("Date") or "")[:10], "amount": r.get("Amount"),
+                                       "reference": r.get("Reference") or "", "currency": r.get("Currency"),
+                                       "notes": r.get("Notes")})
+    try:
+        res = _H["finance"]() if _H.get("finance") and _active(_bucket(ctx)) == "database" else None
+        lines = getattr(res, "lines", None)
+        if lines is not None and not lines.empty:
+            today = pd.Timestamp.today().normalize().replace(day=1)
+            ll = lines[lines["lease_id"].astype(str) == lease_id]
+            for it in items.values():
+                sub = ll[ll["event_id"].astype(str) == it["event_id"]]
+                if it["unit_id"]:
+                    sub = sub[sub["unit_id"].astype(str) == it["unit_id"]]
+                for uid, g in sub.groupby(sub["unit_id"].astype(str)):
+                    b = g[(g["type"] == "MR_BALANCE") & (pd.to_datetime(g["month"]) <= today)].sort_values("month")
+                    if not b.empty:
+                        r = b.iloc[-1]
+                        it["balance_now"].append({"unit_id": uid, "month": pd.Timestamp(r["month"]).strftime("%Y-%m"),
+                                                  "balance": float(r["amount"])})
+                    c = g[(g["type"] == "MR_CLAIM") & (g["tag"].astype(str) != "actual") & (pd.to_datetime(g["month"]) > today)]
+                    for _, r in c.sort_values("month").iterrows():
+                        it["projected_claims"].append({"unit_id": uid, "month": pd.Timestamp(r["month"]).strftime("%Y-%m"),
+                                                       "amount": float(r["amount"])})
+    except Exception:
+        pass
+    for it in items.values():
+        it["opening"].sort(key=lambda x: x["as_of"])
+        it["claims"].sort(key=lambda x: x["date"])
+    return {"lease_id": lease_id, "items": sorted(items.values(), key=lambda x: (x["event_id"], x["unit_id"] or ""))}
+
+
+@router.post("/claims/read")
+async def claims_read(file: UploadFile = File(...), lease_id: str = Form(""), event_id: str = Form("")):
+    """Upload a claim invoice: kept with the lease in Documents; Claude reads the date, amount and
+    reference to prefill the claim. Nothing is saved in MR_Ledger until the user confirms."""
+    ctx = _ctx()
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Empty file.")
+    if len(data) > _MAX_DOC_BYTES:
+        raise HTTPException(413, "File too large (max 25 MB).")
+    st = get_store()
+    if not _run(st.has_database, ctx):
+        raise HTTPException(409, "Create your saved database first.")
+    doc = _run(st.doc_put, ctx, data, file.filename or "claim", file.content_type or "",
+               {"kind": "Invoice", "lease_id": lease_id.strip(), "asset_id": "", "year": None, "month": None,
+                "notes": f"MR claim{(' ' + event_id) if event_id else ''}"})
+    from fleet_erp.store import extract
+    out = {"doc_id": doc["doc_id"], "file_name": doc.get("file_name"), "suggestion": None, "error": None}
+    try:
+        ex = await run_in_threadpool(extract.extract_invoice_lines, data, file.content_type or "",
+                                     file.filename or "", _hints(ctx))
+    except (extract.ExtractionUnavailable, extract.ExtractionFailed) as e:
+        out["error"] = str(e)
+        _run(st.doc_update, ctx, doc["doc_id"], {"status": "read", "extraction_status": "failed"})
+        return out
+    lines = ex.get("lines") or []
+    mine = [x for x in lines if not event_id or str(x.get("Event_ID") or "").upper() == event_id.upper()] or lines
+    y, m = next(((x.get("Year"), x.get("Month")) for x in mine if x.get("Year") and x.get("Month")), (None, None))
+    date = str(ex.get("invoice_date") or "")[:10] or (f"{int(y):04d}-{int(m):02d}-01" if y and m else None)
+    out["suggestion"] = {
+        "date": date, "amount": round(sum(abs(float(x.get("Amount") or 0)) for x in mine), 2) or None,
+        "reference": ex.get("invoice_no") or file.filename, "currency": ex.get("currency"),
+        "event_id": next((str(x.get("Event_ID")) for x in mine if x.get("Event_ID")), event_id or None),
+        "unit_id": next((str(x.get("Unit_ID")) for x in mine if x.get("Unit_ID")), None),
+        "lines": [{"description": x.get("Notes") or x.get("Line_Type"), "amount": x.get("Amount"),
+                   "event_id": x.get("Event_ID")} for x in lines],
+    }
+    _run(st.doc_update, ctx, doc["doc_id"], {"status": "read", "extraction_status": "extracted"})
+    return out

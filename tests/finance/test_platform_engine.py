@@ -413,3 +413,17 @@ def test_mr_only_from_rate_start_and_with_utilisation():
     df = fe.run(_ds(Config=_cfg("2026-10-14", without_util="No"), Leases=[CBP], Lease_Events=[ev], Historic_Utilization=hist), None)
     months = sorted(_at_type := df[df["type"] == "MR_ACCRUAL"]["month"].dt.strftime("%Y-%m").unique())
     assert months == ["2026-03", "2026-04", "2026-05"]          # not from delivery, not without utilisation
+
+
+def test_entered_claim_reduces_the_balance_and_replaces_the_computed_one():
+    ev = {**MT24, "Event_ID": "48MT", "Rate": 3400}
+    proj = _stub_proj([{"Date": pd.Timestamp("2027-01-20"), "Unit_ID": "TS-CBP", "Event_ID": "48MT"}])
+    ob = [{"Lease_ID": "L-CBP-01", "Event_ID": "48MT", "As_Of_Date": "2026-09-30", "Balance": 140000.00, "Currency": "USD"}]
+    led = [{"Lease_ID": "L-CBP-01", "Event_ID": "48MT", "Date": "2027-01-10", "Type": "Claim", "Reference": "C1", "Amount": 90000, "Currency": "USD"}]
+    res = fe.run_full(_ds(Config=_cfg("2026-10-14"), Leases=[CBP], Lease_Events=[ev], MR_Opening_Balances=ob, MR_Ledger=led), proj)
+    df = res.lines
+    claims = _at(df, "MR_CLAIM", "2027-01-01")
+    assert claims["amount"].tolist() == [-90000.00]                       # entered claim only, no computed one
+    bal = _at(df, "MR_BALANCE", "2027-01-01")["amount"].iloc[0]
+    assert bal > 60000                                                     # the rest stays in the reserve
+    assert not any("ledger gap" in m for _, m in res.issues)
