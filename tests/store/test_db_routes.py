@@ -1041,3 +1041,15 @@ def test_utilisation_upload_template_read_save(api):
     if us:
         assert all(x["CSN"] == 20000 and str(x["TSN_CSN_As_Of"]).startswith("2026-02-15") for x in us)
     assert c.post("/db/utilisation/save", json={"rows": []}, headers=as_("A")).status_code == 400
+
+
+def test_fleet_manufacture_date_partial_update(api):
+    c = api
+    _create_db(c)
+    f = c.get("/db/table/Fleet", headers=as_("A")).json()["rows"][0]
+    tail = f["Tail"]
+    r = c.put("/db/table/Fleet/row", json={"key": {"Tail": tail}, "row": {"Tail": tail, "Manufacture_Date": "2014-03-15"}}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    g = next(x for x in c.get("/db/table/Fleet", headers=as_("A")).json()["rows"] if x["Tail"] == tail)
+    assert str(g["Manufacture_Date"]).startswith("2014-03-15")
+    assert g["MSN"] == f["MSN"] and g["Aircraft_Family"] == f["Aircraft_Family"]      # other fields kept
