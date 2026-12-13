@@ -122,7 +122,7 @@ _STATUS_COLUMNS: dict[str, list[str]] = {
     "Events": ["Unit_Kind", "Unit_Type", "Event_ID", "Event_Name", "Driver", "Hard_Limit",
                "Soft_Threshold_Years", "Workscope_Class"],
     "Event_Links": ["Unit_Type", "Source_Event", "Target_Event", "Link_Type"],
-    "Fleet": ["Tail", "Aircraft_Family", "MSN", "Operator", "Owner", "Leased_Owned", "Status",
+    "Fleet": ["Tail", "Aircraft_Family", "MSN", "Manufacture_Date", "Operator", "Owner", "Leased_Owned", "Status",
               "Delivery_Date", "Redelivery_Date", "Extension_Date", "LHENG_ESN", "RHENG_ESN", "APU_SN",
               "Rent_Type", "Monthly_Rent_USD", "Monthly_Rent_EUR", "Lease_Category", "Asset_Kind"],
     "Components": ["Component_ID", "Unit_Kind", "Unit_Type", "Installed_On_Tail", "Position"],

@@ -52,7 +52,7 @@ SHEET_COLUMNS: dict[str, list[str]] = {
                   "Currency", "Total_Amount", "Approved_By", "Approved_At", "Reject_Reason", "Notes"],
 }
 FINANCE_SHEETS = tuple(SHEET_COLUMNS)
-DATE_COLUMNS = {"Delivery_Date", "Redelivery_Date", "Rent_Escalation_Date", "Rate_Start_Date",
+DATE_COLUMNS = {"Manufacture_Date", "Delivery_Date", "Redelivery_Date", "Rent_Escalation_Date", "Rate_Start_Date",
                 "Escalation_Date", "Adjustment_Date", "Period_Start", "Period_End", "Effective_From",
                 "As_Of_Date", "Date", "Start_Date", "End_Date", "Installed_Date", "Removed_Date"}
 LEDGER_TYPES = ("ACCRUAL", "PAYMENT", "CLAIM", "REIMBURSEMENT", "ADJUSTMENT")
