@@ -1061,10 +1061,16 @@ def reconciliation(lease_id: str | None = None, year: int | None = None, month: 
 # ───────────────────────── MR reserves & claims (Lease Manager) ─────────────────────────
 
 @router.get("/db/reserves/{lease_id}")
-def db_reserves(lease_id: str):
+def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = False):
     """Per MR event / unit of a lease: the balance entered (MR_Opening_Balances), the claims
     entered (MR_Ledger Claim rows) and — when the saved database is shown — the forecast's
-    balance today and the claims it computes at projected shop visits."""
+    balance at a date (``as_of``, default today; a future date = projected) or at the last month
+    with an invoice / ledger entry (``last_invoice``), and the claims it computes at projected
+    shop visits."""
+    try:
+        at = pd.Timestamp(as_of).normalize().replace(day=1) if as_of else None
+    except ValueError:
+        raise HTTPException(400, "as_of must be a date (YYYY-MM-DD).")
     ctx = _ctx()
     st = get_store()
     t = {s: _run(st.table_get, ctx, s)["rows"] for s in ("Lease_Events", "MR_Opening_Balances", "MR_Ledger")}
@@ -1098,11 +1104,14 @@ def db_reserves(lease_id: str):
                 if it["unit_id"]:
                     sub = sub[sub["unit_id"].astype(str) == it["unit_id"]]
                 for uid, g in sub.groupby(sub["unit_id"].astype(str)):
-                    b = g[(g["type"] == "MR_BALANCE") & (pd.to_datetime(g["month"]) <= today)].sort_values("month")
+                    b = g[(g["type"] == "MR_BALANCE") & (pd.to_datetime(g["month"]) <= (at if at is not None else today))]
+                    if last_invoice:
+                        b = b[b["tag"].astype(str) == "actual"]
+                    b = b.sort_values("month")
                     if not b.empty:
                         r = b.iloc[-1]
                         it["balance_now"].append({"unit_id": uid, "month": pd.Timestamp(r["month"]).strftime("%Y-%m"),
-                                                  "balance": float(r["amount"])})
+                                                  "balance": float(r["amount"]), "tag": str(r["tag"])})
                     c = g[(g["type"] == "MR_CLAIM") & (g["tag"].astype(str) != "actual") & (pd.to_datetime(g["month"]) > today)]
                     for _, r in c.sort_values("month").iterrows():
                         it["projected_claims"].append({"unit_id": uid, "month": pd.Timestamp(r["month"]).strftime("%Y-%m"),

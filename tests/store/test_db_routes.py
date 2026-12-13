@@ -887,3 +887,24 @@ def test_applied_rate_on_the_date_of_a_new_matrix(api):
     card = c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]
     assert ("2027-01-01", 260) in [(a["effective_from"], a["rate"]) for a in card["applied"]]
     assert any(x["effective_from"] == "2027-01-01" for x in card["revisions"])
+
+
+@needs_test_db
+def test_reserve_balance_as_of_a_date(api):
+    c = api
+    _create_db(c, raw=read_test_db())
+    assert c.post("/db/load", headers=as_("A")).status_code == 200
+    now = c.get("/db/reserves/L-CBP-01", headers=as_("A")).json()["items"]
+    later = c.get("/db/reserves/L-CBP-01?as_of=2030-12-31", headers=as_("A")).json()["items"]
+    inv = c.get("/db/reserves/L-CBP-01?last_invoice=true", headers=as_("A")).json()["items"]
+    assert any(b["month"] > pd.Timestamp.today().strftime("%Y-%m") for x in later for b in x["balance_now"])
+    assert all(b["tag"] == "actual" for x in inv for b in x["balance_now"])
+    assert now is not None
+    assert c.get("/db/reserves/L-CBP-01?as_of=nope", headers=as_("A")).status_code == 400
+
+
+def test_reserves_as_of_bad_date(api):
+    c = api
+    test_rates_by_asset_and_applied_rate(api)
+    assert c.get("/db/reserves/3714?as_of=nope", headers=as_("A")).status_code == 400
+    assert c.get("/db/reserves/3714?as_of=2026-12-31", headers=as_("A")).status_code == 200
