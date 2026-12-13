@@ -216,6 +216,25 @@ async def db_preview(file: UploadFile = File(...)):
     return _run(get_store().preview, ctx, wb, ignored)
 
 
+@router.post("/db/preview-excel")
+def db_preview_excel(body: dict | None = Body(default=None)):
+    """Excel Database → save chosen sheets of the Excel file being shown into the saved database.
+    {sheets: [...]} → the same preview (conflicts, report) as an upload; then /db/save."""
+    ctx = _ctx()
+    b = _bucket(ctx)
+    ds = b.get("ds")
+    if ds is None or _active(b) != "excel":
+        raise HTTPException(409, "Show your Excel file first (switch on Overview).")
+    if not _H.get("session_bytes"):
+        raise HTTPException(503, "Not available.")
+    want = [str(x) for x in ((body or {}).get("sheets") or [])]
+    wb, ignored = read_workbook(_H["session_bytes"](ds))
+    sub = {k: v for k, v in wb.items() if not want or k in want}
+    if not sub:
+        raise HTTPException(400, f"None of {', '.join(want)} is in the Excel file.")
+    return _run(get_store().preview, ctx, sub, ignored)
+
+
 @router.post("/db/save")
 def db_save(body: dict | None = Body(default=None)):
     body = body or {}
@@ -226,6 +245,11 @@ def db_save(body: dict | None = Body(default=None)):
     out = _run(get_store().save, ctx, res, str(body.get("name") or ""))
     if body.get("load", False):       # the frontend calls /db/load itself after saving
         out["session"] = _load_into_session(ctx)
+    elif body.get("keep_view") and _active(_bucket(ctx)) == "excel":
+        try:                          # refresh the database copy; the Excel file stays shown
+            out["session"] = _load_into_session(ctx, switch=False)
+        except Exception as e:        # noqa: BLE001
+            out["session_error"] = str(e)
     return out
 
 

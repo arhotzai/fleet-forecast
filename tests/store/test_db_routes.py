@@ -853,3 +853,18 @@ def test_reserve_balance_and_claims(api, monkeypatch):
     assert r.status_code == 200, r.text
     s = r.json()["suggestion"]
     assert s["date"] == "2026-11-02" and s["amount"] == 175000 and s["reference"] == "INV-77" and r.json()["doc_id"]
+
+
+def test_save_chosen_excel_sheets_to_database(api):
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    assert c.post("/db/preview-excel", json={"sheets": ["Fleet"]}, headers=as_("A")).status_code == 409   # no Excel shown
+    assert c.post("/data/upload", files={"file": ("TEST.xlsx", sample_bytes(), XLSX)}, headers=as_("A")).status_code == 200
+    r = c.post("/db/preview-excel", json={"sheets": ["Fleet"]}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    r = c.post("/db/save", json={"resolutions": [], "keep_view": True}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    assert "session_error" not in r.json()
+    fleet = c.get("/db/table/Fleet", headers=as_("A")).json()["rows"]
+    assert fleet and c.get("/db/table/Leases", headers=as_("A")).json()["rows"] == []     # only the chosen sheet
+    assert c.get("/db/status", headers=as_("A")).json()["source"] == "excel"              # Excel still shown
