@@ -438,3 +438,21 @@ def test_row_with_matrix_and_applied_rate_is_split():
     fm = _load(ds)
     rows = [r for r in fm.rate_history if r["event_id"] == "X"]
     assert {(r["rate"], r["rate_table_id"]) for r in rows} == {(None, "T1"), (95.0, "")}
+
+
+def test_escalation_edited_for_one_year_reaches_the_forecast():
+    """A per-year escalation (Params.escalation_schedule, as the Rates tab saves it) changes the
+    MR accrual from that year on — the forecast and cash flow use the same row."""
+    lease = {"Lease_ID": "L-ESC", "Asset_Kind": "AIRCRAFT", "Asset_ID": "TS-ESC", "Leased_Owned": "Leased",
+             "Delivery_Date": "2025-01-01", "Redelivery_Date": "2030-12-31", "Currency": "USD"}
+    ev = {"Lease_ID": "L-ESC", "Event_ID": "6Y", "Payment_Type": "MR", "Method": "FLAT", "Basis": "MONTH", "Rate": 10000,
+          "Rate_Start_Date": "2025-01-01", "Escalation_Pct": 3.5, "Escalation_Date": "2026-01-01", "Escalation_Frequency": "Annual"}
+
+    def rate(params, m):
+        ds = _ds(Config=_cfg("2025-01-31"), Leases=[lease], Lease_Events=[{**ev, "Params": params}])
+        return _at(fe.run(ds, None), "MR_ACCRUAL", m)["rate"].iloc[0]
+    assert rate(None, "2027-06-01") == pytest.approx(10000 * 1.035 ** 2)
+    edited = '{"escalation_schedule": {"2027": 5.0}}'
+    assert rate(edited, "2026-06-01") == pytest.approx(10350)                    # before: unchanged
+    assert rate(edited, "2027-06-01") == pytest.approx(10350 * 1.05)             # that year: 5 %
+    assert rate(edited, "2028-06-01") == pytest.approx(10350 * 1.05 * 1.035)     # after: default again

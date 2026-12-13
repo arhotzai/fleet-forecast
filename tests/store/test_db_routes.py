@@ -681,6 +681,8 @@ def test_update_escalation_year_and_onward(api):
     assert r.status_code == 200, r.text
     card = c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]
     assert card["raw_schedule"] == {"2027": 4.2, "2029+": 3.0}
+    saved = [r for r in c.get("/db/table/Lease_Events", headers=as_("A")).json()["rows"] if r["Event_ID"] == "PRSV"]
+    assert saved and all(json.loads(r["Params"])["escalation_schedule"] == {"2027": 4.2, "2029+": 3.0} for r in saved)
     e = card["escalation_by_year"]
     assert e["2026"] == 3.5 and e["2027"] == 4.2 and e["2028"] == 3.5
     # removing a year
