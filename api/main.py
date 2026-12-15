@@ -642,6 +642,20 @@ def _events(ds) -> list[dict]:
     return out
 
 
+def _life_used(cat, c, r, flown) -> dict:
+    """% of life used, prorated across aircraft types when the catalogue gives one limit per type."""
+    if not c:
+        return {}
+    used = _num(r.get("SLSV"), None)
+    if used is None:
+        return {}
+    eq, pct = engine.prorated_used(cat, c, float(used), flown)
+    if pct is None:
+        return {}
+    return {"lifeUsedPct": pct, "remainingProrated": round(c["limit"] - eq),
+            "cyclesByAircraft": {k: round(v) for k, v in (flown or {}).items()}}
+
+
 def _llps(ds) -> list[dict]:
     reg = ds.get("LLP_Registry")
     comp = ds.get("Components")
@@ -667,6 +681,8 @@ def _llps(ds) -> list[dict]:
     out = []
     cat = engine.llp_catalog(ds)
     app_of = engine.unit_application(ds)
+    prorate = engine.prorate_on(ds)
+    flown = engine.cycles_by_application(ds) if prorate else {}
     for i, r in reg.reset_index(drop=True).iterrows():
         uid = _str(r.get("Unit_ID"))
         sn = _str(r.get("LLP_SN"))
@@ -685,6 +701,7 @@ def _llps(ds) -> list[dict]:
             "projectedDate": pdate,                 # from the projection (correct), not Expected_Date
             "reason": prs, "reasonText": prtext or "Reached its cycle limit",
             "catalogPrice": c["price"] if c else None, "currency": c["currency"] if c else None,
+            **(_life_used(cat, c, r, flown.get(uid)) if prorate else {}),
             "part": _str(r.get("Description")) or ((c or {}).get("desc") or ""),
         })
     return out

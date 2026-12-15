@@ -1165,3 +1165,38 @@ def test_llp_catalog_upload(api):
                        "Application": "", "Description": "Fan disk", "Currency": "USD"}
     assert c.post("/db/llp-catalog/save", json={"rows": rows}, headers=as_("A")).json()["saved"] == 2
     assert len(c.get("/db/table/LLP_Catalog", headers=as_("A")).json()["rows"]) == 2
+
+
+def test_llp_life_prorated_across_aircraft():
+    import pandas as _pd
+    from fleet_erp.technical import engine as te
+    class DS:
+        def __init__(self, t): self.t = t
+        def get(self, n): return self.t.get(n, _pd.DataFrame())
+    ds = DS({"LLP_Catalog": _pd.DataFrame([
+        {"Engine_Type": "PW1100G-JM", "LLP_PN": "P1", "Application": "A320neo", "Life_Limit_Cycles": 25000},
+        {"Engine_Type": "PW1100G-JM", "LLP_PN": "P1", "Application": "A321neo", "Life_Limit_Cycles": 20000}]),
+        "Fleet": _pd.DataFrame([{"Tail": "SX-NAA", "Aircraft_Family": "A320neo"}, {"Tail": "SX-NAE", "Aircraft_Family": "A321neo", "LHENG_ESN": "E1"}]),
+        "Unit_Movements": _pd.DataFrame([
+            {"Unit_ID": "E1", "Tail": "NAA", "Installed_Date": "2020-01-01", "Removed_Date": "2023-01-01", "Installed_CSN": 0, "Removed_CSN": 6000},
+            {"Unit_ID": "E1", "Tail": "SX-NAE", "Installed_Date": "2023-02-01", "Removed_Date": None, "Installed_CSN": 6000, "Removed_CSN": None}]),
+        "Unit_Status": _pd.DataFrame([{"Unit_ID": "E1", "Event_ID": "PR", "CSN": 10000}])})
+    flown = te.cycles_by_application(ds)
+    assert flown == {"E1": {"A320NEO": 6000.0, "A321NEO": 4000.0}}
+    cat = te.llp_catalog(ds)
+    e = te.catalog_entry(cat, "PW1100G-JM", "P1", te.unit_application(ds)["E1"])
+    eq, pct = te.prorated_used(cat, e, 10000, flown["E1"])
+    assert pct == 44.0 and round(20000 - eq) == 11200           # 6000/25000 + 4000/20000 = 44 %
+    eq2, pct2 = te.prorated_used(cat, e, 12000, flown["E1"])     # 2000 cycles of unknown aircraft → lowest limit
+    assert pct2 == 54.0
+
+
+def test_prorate_switch():
+    import pandas as _pd
+    from fleet_erp.technical import engine as te
+    class DS:
+        def __init__(self, t): self.t = t
+        def get(self, n): return self.t.get(n, _pd.DataFrame())
+    assert te.prorate_on(DS({})) is False
+    assert te.prorate_on(DS({"Config": _pd.DataFrame([{"Setting": "LLP_Prorate_By_Aircraft", "Value": "Yes"}])})) is True
+    assert te.prorate_on(DS({"Config": _pd.DataFrame([{"Setting": "LLP_Prorate_By_Aircraft", "Value": "No"}])})) is False

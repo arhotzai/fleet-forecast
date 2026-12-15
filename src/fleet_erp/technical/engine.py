@@ -63,6 +63,19 @@ def _config(ds: Dataset) -> dict:
     return out
 
 
+PRORATE_SETTING = "LLP_Prorate_By_Aircraft"
+
+
+def prorate_on(ds) -> bool:
+    """Config LLP_Prorate_By_Aircraft = Yes: LLP life used is prorated across the aircraft types an
+    engine flew on. Off (default): the limit of the aircraft it is on now applies to all its cycles."""
+    try:
+        v = _config(ds).get(PRORATE_SETTING)
+    except Exception:
+        return False
+    return str(v).strip().upper() in ("YES", "Y", "TRUE", "1", "ON")
+
+
 def _as_of(ds: Dataset) -> pd.Timestamp:
     cfg = _config(ds)
     d = pd.to_datetime(cfg.get("As_Of_Date"), errors="coerce")
@@ -299,6 +312,69 @@ def catalog_entry(cat: dict, unit_type, pn, application="") -> dict | None:
     if not hit and app:      # A321neo vs A321NEO-LR, PW1133G vs PW1133G-JM: loose match
         hit = [r for r in rows if r.get("app") and (r["app"] in app or app in r["app"])]
     return hit[0] if hit else None
+
+
+def _code(t) -> str:
+    t = str(t or "").strip().upper()
+    return t.rsplit("-", 1)[-1] if "-" in t else t
+
+
+def cycles_by_application(ds) -> dict:
+    """Engine serial → {aircraft type: cycles flown on it}, from the installations / removals
+    (Unit_Movements: CSN at installation and at removal). The current on-wing period runs to the
+    latest CSN (Unit_Status). Periods with no CSN at either end are left out."""
+    mv = ds.get("Unit_Movements") if hasattr(ds, "get") else None
+    if mv is None or mv.empty or "Installed_CSN" not in mv.columns:
+        return {}
+    fam: dict = {}
+    fleet = ds.get("Fleet")
+    if fleet is not None and not fleet.empty and "Aircraft_Family" in fleet.columns:
+        for _, r in fleet.iterrows():
+            f = r.get("Aircraft_Family")
+            if isinstance(f, str) and f.strip():
+                fam[str(r.get("Tail")).strip().upper()] = f.strip()
+                fam.setdefault(_code(r.get("Tail")), f.strip())
+    cur: dict = {}
+    st = ds.get("Unit_Status")
+    if st is not None and not st.empty and "CSN" in st.columns:
+        for _, r in st.iterrows():
+            v = _num(r.get("CSN"))
+            if not np.isnan(v):
+                cur[str(r.get("Unit_ID"))] = max(cur.get(str(r.get("Unit_ID")), 0), v)
+    out: dict = {}
+    for _, r in mv.iterrows():
+        uid = str(r.get("Unit_ID") or "").strip()
+        t = str(r.get("Tail") or "").strip().upper()
+        a = fam.get(t) or fam.get(_code(t))
+        c0 = _num(r.get("Installed_CSN"))
+        rem = r.get("Removed_Date")
+        open_ = rem is None or (not isinstance(rem, str) and pd.isna(rem)) or str(rem).strip() == ""
+        c1 = _num(cur.get(uid)) if open_ else _num(r.get("Removed_CSN"))
+        if not uid or not a or np.isnan(c0) or np.isnan(c1) or c1 < c0:
+            continue
+        d = out.setdefault(uid, {})
+        d[a.upper()] = d.get(a.upper(), 0.0) + (c1 - c0)
+    return out
+
+
+def prorated_used(cat: dict, entry: dict, used: float, flown: dict | None) -> tuple[float, float | None]:
+    """Cycles used by an LLP whose limit depends on the aircraft (e.g. PW1100G-JM on A320neo vs
+    A321neo), as cycles at the limit of `entry` (the aircraft it is on now):
+        life used = Σ cycles on each aircraft / that aircraft's limit
+    Cycles with no known aircraft count at the lowest limit. Returns (equivalent cycles, % used)."""
+    rows = cat["by_type"].get((entry["type"], entry["pn"])) or []
+    lims = {r["app"]: r["limit"] for r in rows if r.get("app") and r["limit"] == r["limit"] and r["limit"] > 0}
+    if len(set(lims.values())) < 2 or not entry.get("limit") or np.isnan(used):
+        return used, None
+    frac, known = 0.0, 0.0
+    for a, c in (flown or {}).items():
+        lim = lims.get(a) or next((v for k, v in lims.items() if k in a or a in k), None)
+        if lim:
+            take = min(c, max(used - known, 0.0))
+            frac += take / lim
+            known += take
+    frac += max(used - known, 0.0) / min(lims.values())
+    return frac * entry["limit"], round(frac * 100, 1)
 
 
 def unit_application(ds) -> dict:
@@ -644,6 +720,8 @@ def run(ds: Dataset) -> Projection:
     # when the registry has none, and the catalogue price of each replacement
     cat = llp_catalog(ds)
     app_of = unit_application(ds)
+    flown = cycles_by_application(ds) if prorate_on(ds) else {}
+    prorate = prorate_on(ds)
     llp = ds.get("LLP_Registry")
     llp_by_unit: dict[str, list[dict]] = {}
     if not llp.empty and "Unit_ID" in llp.columns:
@@ -656,6 +734,8 @@ def run(ds: Dataset) -> Projection:
             slsv = _num(r.get("SLSV"), 0.0)
             if np.isnan(lim):
                 continue
+            if prorate and c and np.isnan(_num(r.get("Limit_Cycles"))):     # catalogue limit: prorate across aircraft types
+                slsv, _pct = prorated_used(cat, c, 0.0 if np.isnan(slsv) else slsv, flown.get(uid))
             desc = r.get("Description") if "Description" in llp.columns else None
             if not (isinstance(desc, str) and desc.strip()) and c and c.get("desc"):
                 desc = c["desc"]
