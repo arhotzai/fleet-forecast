@@ -1611,3 +1611,203 @@ def db_derate_save(body: dict = Body(...), reload: bool = True):
     if isinstance(out, dict):
         out = {**out, "months": len(recs)}
     return out
+
+
+# ───────────────────────── engines location (installation / removal log) ─────────────────────────
+# A log with one row per event — Date, Booking (INSTALLATION / REMOVAL), SN / BN, A/C, Position, TSN,
+# CSN … (the format of the engine removals report). Each installation is paired with the next removal
+# of the same engine → Unit_Movements (on wing from … to …). The latest record of an engine says
+# where it is now. Rent reductions (special provisions) read Unit_Movements directly.
+_LOG_COLS = {"Date": ("date", "event date", "movement date"),
+             "Booking": ("booking", "action", "event", "movement", "transaction"),
+             "Unit": ("sn / bn", "sn/bn", "esn", "sn", "serial", "s/n", "serial no", "engine"),
+             "Tail": ("a/c", "ac", "aircraft", "tail", "registration", "reg"),
+             "Position": ("position", "pos"),
+             "TSN": ("tsn",), "CSN": ("csn",),
+             "Part": ("partno", "part no", "p/n", "pn", "part number")}
+
+
+def _hours(v):
+    """TSN as hours: a duration ([h]:mm in Excel), a number or 'h:mm' text."""
+    try:
+        if v is None or pd.isna(v) or str(v).strip() == "":
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(v, pd.Timedelta) or hasattr(v, "total_seconds"):
+        return round(v.total_seconds() / 3600, 2)
+    if hasattr(v, "hour") and hasattr(v, "minute") and not hasattr(v, "year"):
+        return round(v.hour + v.minute / 60, 2)
+    t = str(v).strip()
+    if ":" in t:
+        try:
+            h, m = t.split(":")[:2]
+            return round(int(h) + int(m) / 60, 2)
+        except ValueError:
+            return None
+    return _num_or_none(t)
+
+
+def _fleet_tails(ctx) -> dict[str, str]:
+    """Tail code (DVS) → Fleet tail (SX-DVS), and every tail → itself."""
+    from fleet_erp.financial.contract_apply import tail_code
+    out = {}
+    for sheet, col in (("Fleet", "Tail"), ("Leases", "Asset_ID")):
+        try:
+            for r in _run(get_store().table_get, ctx, sheet, None, 0)["rows"]:
+                t = str(r.get(col) or "").strip()
+                if t:
+                    out[t.upper()] = t
+                    out.setdefault(tail_code(t).upper(), t)
+        except HTTPException:
+            pass
+    return out
+
+
+def read_engine_log(data: bytes, name: str, tails: dict[str, str]) -> dict:
+    if name.lower().endswith((".csv", ".txt")):
+        frames = {"csv": pd.read_csv(io.BytesIO(data), sep=None, engine="python")}
+    else:
+        frames = pd.read_excel(io.BytesIO(data), sheet_name=None)
+    best, cols = None, {}
+    for _n, df in frames.items():
+        m: dict = {}
+        heads = [(c, str(c).strip().lower()) for c in df.columns]
+        for k, keys in _LOG_COLS.items():
+            hit = next((c for c, lc in heads if lc in keys and c not in m.values()), None)
+            if hit is None:
+                hit = next((c for c, lc in heads if c not in m.values() and any(lc.startswith(x) for x in keys if len(x) > 3)), None)
+            if hit is not None:
+                m[k] = hit
+        if all(k in m for k in ("Date", "Booking", "Unit", "Tail")) and len(m) > len(cols):
+            best, cols = df, m
+    if best is None:
+        return {"movements": [], "events": 0, "issues": ["No tab with Date, Booking (installation / removal), serial and aircraft columns was found."]}
+    ev, issues = [], []
+    for i, r in best.iterrows():
+        g = lambda k: r.get(cols[k]) if k in cols else None
+        d = pd.to_datetime(g("Date"), errors="coerce", dayfirst=True)
+        b = str(g("Booking") or "").strip().upper()
+        uid = g("Unit")
+        uid = "" if uid is None or (not isinstance(uid, str) and pd.isna(uid)) else str(uid).strip()
+        ac = g("Tail")
+        ac = "" if ac is None or (not isinstance(ac, str) and pd.isna(ac)) else str(ac).strip()
+        if pd.isna(d) or not uid or not b:
+            continue
+        kind = "IN" if b.startswith("INST") or b in ("ON", "FIT", "FITTED") else "OUT" if b.startswith("REM") or b in ("OFF",) else ""
+        if not kind:
+            continue
+        pos = g("Position")
+        ev.append({"date": pd.Timestamp(d).normalize(), "kind": kind, "unit": uid,
+                   "tail": tails.get(ac.upper(), ac), "pos": "" if pos is None or (not isinstance(pos, str) and pd.isna(pos)) else str(pos).strip(),
+                   "tsn": _hours(g("TSN")), "csn": _num_or_none(g("CSN")),
+                   "part": "" if g("Part") is None or (not isinstance(g("Part"), str) and pd.isna(g("Part"))) else str(g("Part")).strip()})
+    if not ev:
+        return {"movements": [], "events": 0, "issues": ["No installation or removal rows were found."]}
+    first = min(e["date"] for e in ev)
+    ev.sort(key=lambda e: (e["unit"], e["date"], 0 if e["kind"] == "OUT" else 1))
+    moves: list[dict] = []
+    open_: dict[str, dict] = {}
+    f = lambda t: t.strftime("%Y-%m-%d")
+    for e in ev:
+        cur = open_.get(e["unit"])
+        if e["kind"] == "IN":
+            if cur is not None:                # installed again without a removal in between
+                cur["Removed_Date"] = f(e["date"])
+                issues.append(f"{e['unit']}: installed on {e['tail']} on {f(e['date'])} without a removal from {cur['Tail']} — closed that day.")
+                moves.append(cur)
+            open_[e["unit"]] = {"Unit_ID": e["unit"], "Tail": e["tail"], "Position": e["pos"], "Installed_Date": f(e["date"]),
+                                "Removed_Date": None, "Notes": "", "Part_No": e["part"],
+                                "Installed_TSN": e["tsn"], "Installed_CSN": e["csn"], "Removed_TSN": None, "Removed_CSN": None}
+        else:
+            if cur is not None and (not e["tail"] or cur["Tail"] == e["tail"]):
+                cur.update({"Removed_Date": f(e["date"]), "Removed_TSN": e["tsn"], "Removed_CSN": e["csn"]})
+                moves.append(cur)
+                open_.pop(e["unit"])
+            else:                              # on wing before the first record of the file
+                moves.append({"Unit_ID": e["unit"], "Tail": e["tail"], "Position": e["pos"], "Installed_Date": f(first),
+                              "Removed_Date": f(e["date"]), "Notes": f"Installed before {first:%d/%m/%Y} (first record of the file)",
+                              "Part_No": e["part"], "Installed_TSN": None, "Installed_CSN": None,
+                              "Removed_TSN": e["tsn"], "Removed_CSN": e["csn"]})
+    moves += list(open_.values())
+    moves.sort(key=lambda m: (m["Installed_Date"], m["Unit_ID"]))
+    return {"movements": moves, "events": len(ev), "issues": issues}
+
+
+@router.post("/db/engines/read")
+async def db_engines_read(file: UploadFile = File(...)):
+    """An engine installations / removals log (Excel or CSV) → on-wing periods to review. Nothing is saved."""
+    ctx = _ctx()
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Empty file.")
+    tails = _fleet_tails(ctx)
+    try:
+        out = await run_in_threadpool(read_engine_log, data, file.filename or "", tails)
+    except Exception as e:
+        raise HTTPException(400, f"Could not read the file: {e}")
+    out["locations"] = engine_locations(out["movements"])
+    return out
+
+
+def engine_locations(moves: list[dict]) -> list[dict]:
+    """Where each engine is now: its latest on-wing period — open = on that aircraft."""
+    last: dict[str, dict] = {}
+    for m in moves:
+        k = str(m.get("Unit_ID") or "")
+        key = (str(m.get("Removed_Date") or "9999"), str(m.get("Installed_Date") or ""))
+        if k and (k not in last or key > last[k][0]):
+            last[k] = (key, m)
+    out = []
+    for k, (_key, m) in sorted(last.items()):
+        on = not m.get("Removed_Date")
+        out.append({"unit_id": k, "status": "On wing" if on else "Removed", "tail": m.get("Tail") or "",
+                    "position": m.get("Position") or "", "since": str(m.get("Installed_Date") if on else m.get("Removed_Date"))[:10],
+                    "tsn": m.get("Installed_TSN") if on else m.get("Removed_TSN"),
+                    "csn": m.get("Installed_CSN") if on else m.get("Removed_CSN")})
+    return out
+
+
+@router.get("/db/engines/locations")
+def db_engines_locations():
+    ctx = _ctx()
+    rows = _run(get_store().table_get, ctx, "Unit_Movements", None, 0)["rows"]
+    return engine_locations(rows)
+
+
+@router.post("/db/engines/save")
+def db_engines_save(body: dict = Body(...), reload: bool = True):
+    """{movements: [...]} from /db/engines/read → Unit_Movements. A removal whose installation was
+    before the file closes the matching open period already in the database."""
+    ctx = _ctx()
+    moves = [m for m in (body.get("movements") or []) if m.get("Unit_ID") and m.get("Installed_Date")]
+    if not moves:
+        raise HTTPException(400, "No rows to save.")
+    have = _run(get_store().table_get, ctx, "Unit_Movements", None, 0)["rows"]
+    open_db = {}
+    for r in have:
+        if not r.get("Removed_Date"):
+            open_db.setdefault(str(r.get("Unit_ID")), []).append(r)
+    recs = []
+    for m in moves:
+        if str(m.get("Notes") or "").lower().startswith("installed before"):
+            hit = [r for r in open_db.get(str(m["Unit_ID"]), [])
+                   if str(r.get("Tail")) == str(m.get("Tail")) and str(r.get("Installed_Date"))[:10] <= str(m["Removed_Date"])]
+            if hit:
+                r = hit[0]
+                recs.append({"Unit_ID": r["Unit_ID"], "Installed_Date": str(r["Installed_Date"])[:10],
+                             "Removed_Date": m["Removed_Date"], "Removed_TSN": m.get("Removed_TSN"), "Removed_CSN": m.get("Removed_CSN")})
+                continue
+        recs.append(m)
+    res = _run(get_store().upsert_records, ctx, {"Unit_Movements": recs}, "engines")
+    out = _after_edit(ctx, res, reload)
+    if isinstance(out, dict):
+        out = {**out, "saved": len(recs)}
+    return out
+
+
+@router.delete("/db/table/{sheet}/rows")
+def db_table_clear(sheet: str, reload: bool = True):
+    """Erase every row of one table (the rest of the database is kept)."""
+    ctx = _ctx()
+    return _after_edit(ctx, _run(get_store().table_clear, ctx, sheet), reload)

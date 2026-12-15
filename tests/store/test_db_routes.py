@@ -1077,3 +1077,37 @@ def test_derate_upload_template_read_save(api):
     assert {got_esn[(2026, m)] for m in (1, 2, 3)} == {12.0}
     for e in (ac["LHENG_ESN"], ac["RHENG_ESN"]):            # the tail → both its engines
         assert any(x["Unit_ID"] == e and int(x["Month"]) == 4 and x["Derate_Pct"] == 9.5 for x in d)
+
+
+def test_engine_log_drives_rent_reduction_and_clear_tab(api):
+    import io as _io
+    import datetime as _dt
+    c = api
+    test_rates_by_asset_and_applied_rate(api)
+    assert c.post("/db/table/Fleet/row", json={"row": {"Tail": "V99001", "Asset_Kind": "Spare Engine"}}, headers=as_("A")).status_code == 200
+    p = {"Lease_ID": "3714", "Provision_ID": "RR1", "Type": "RENT_REDUCTION", "Start_Date": "2023-03-01",
+         "Params": json.dumps({"positions": ["LH", "RH"], "basis": "amount", "amount": 31000, "start_rule": "install"})}
+    assert c.post("/db/table/Lease_Provisions/row", json={"row": p}, headers=as_("A")).status_code == 200
+    log = pd.DataFrame([
+        {"Date": "10/05/2026", "VM": "YA", "Booking": "REMOVAL", "Partno": "X", "SN / BN": "V99001", "TSN": "1200:30", "CSN": 600, "A/C": "DVS", "Position": "LHENG"},
+        {"Date": "16/03/2026", "VM": "YE", "Booking": "INSTALLATION", "Partno": "X", "SN / BN": "V99001", "TSN": "1000:00", "CSN": 500, "A/C": "DVS", "Position": "LHENG"},
+        {"Date": "01/02/2026", "VM": "YA", "Booking": "REMOVAL", "Partno": "X", "SN / BN": "P1", "TSN": None, "CSN": 10, "A/C": "ZZZ", "Position": "RHENG"},
+    ])
+    buf = _io.BytesIO()
+    log.to_excel(buf, index=False)
+    r = c.post("/db/engines/read", files={"file": ("log.xlsx", buf.getvalue(), XLSX)}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    got = r.json()
+    v = next(m for m in got["movements"] if m["Unit_ID"] == "V99001")
+    assert v["Tail"] == "SX-DVS" and v["Installed_Date"] == "2026-03-16" and v["Removed_Date"] == "2026-05-10" and v["Removed_TSN"] == 1200.5
+    p1 = next(m for m in got["movements"] if m["Unit_ID"] == "P1")
+    assert p1["Notes"].startswith("Installed before 01/02/2026")
+    assert {l["unit_id"]: l["status"] for l in got["locations"]} == {"V99001": "Removed", "P1": "Removed"}
+    assert c.post("/db/engines/save", json={"movements": got["movements"]}, headers=as_("A")).status_code == 200
+    red = c.get("/db/provisions/3714", headers=as_("A")).json()["reductions"]
+    assert len(red) == 1 and red[0]["unit_id"] == "V99001" and red[0]["start"] == "2026-03-16" and red[0]["end"] == "2026-05-10"
+    assert len(c.get("/db/engines/locations", headers=as_("A")).json()) == 2
+    # erase one tab only
+    assert c.delete("/db/table/Unit_Movements/rows", headers=as_("A")).status_code == 200
+    assert c.get("/db/table/Unit_Movements", headers=as_("A")).json()["rows"] == []
+    assert c.get("/db/table/Lease_Provisions", headers=as_("A")).json()["rows"]          # the rest is kept

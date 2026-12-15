@@ -819,6 +819,15 @@ class Store(ABC):
             return ups, dels, cols
         return self._edit(ctx, sheet, mutate)
 
+    def table_clear(self, ctx, sheet) -> dict:
+        """Delete every row of one sheet."""
+        def mutate(sp, rows, cols):
+            keys = list(rows)
+            for k in keys:
+                rows.pop(k)
+            return [], keys, cols
+        return self._edit(ctx, sheet, mutate)
+
     def table_delete(self, ctx, sheet, key) -> dict:
         def mutate(sp, rows, cols):
             k = normalize_key(sp, key)

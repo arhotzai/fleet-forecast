@@ -13,7 +13,9 @@ Types:
     percent     % of the rent (basis percent)
     start_rule  "install" (from the installation date) | "days_after" (installation + days)
     days        days after installation before it applies (start_rule days_after)
-    spares      [Unit_ID, …] the spares that count; empty = every spare engine / APU in Fleet
+    spares      [Unit_ID, …] the spares that count; empty = every engine / APU the database knows
+                (Fleet spares, engines / APUs of other aircraft, Components) that is not one of
+                this aircraft's own (Fleet LHENG_ESN / RHENG_ESN / APU_SN)
     settlement  "monthly" (off each month's rent invoice) | "end_of_lease" (built up, settled
                 once at redelivery)
     periods     [{"from", "to", "amount" | "percent", "note"}] further periods (e.g. an amendment
@@ -145,15 +147,28 @@ def load(ds) -> dict:
         if k and k != "aircraft" and _s(r.get("Tail")):
             spares[_s(r.get("Tail"))] = "APU" if "apu" in k else "ENGINE"
     kinds = {_s(r.get("Component_ID")): _s(r.get("Unit_Kind")).upper() for r in _records(ds, "Components")}
+    known = set(spares) | {k for k, v in kinds.items() if k and v in ("ENGINE", "APU")}
+    for e in engines.values():
+        known |= set(e.values())
     moves = []
     for r in _records(ds, "Unit_Movements"):
         uid, tail, on = _s(r.get("Unit_ID")), _s(r.get("Tail")), _d(r.get("Installed_Date"))
         if not uid or not tail or on is None:
             continue
         kind = spares.get(uid) or kinds.get(uid) or ""
+        notes = _s(r.get("Notes"))
         moves.append({"unit_id": uid, "tail": tail, "position": norm_position(r.get("Position"), kind),
-                      "installed": on, "removed": _d(r.get("Removed_Date")), "notes": _s(r.get("Notes"))})
-    return {"provisions": provs, "movements": moves, "spares": spares, "engines": engines}
+                      # "installed before …": on wing before the first record of the file — the date
+                      # is not known, so the reduction runs from the provision's start
+                      "installed": None if notes.lower().startswith("installed before") else on,
+                      "installed_shown": on,
+                      "removed": _d(r.get("Removed_Date")), "notes": notes})
+    return {"provisions": provs, "movements": moves, "spares": spares, "engines": engines, "known": known}
+
+
+def tail_code(t) -> str:
+    t = _s(t).upper()
+    return t.rsplit("-", 1)[-1] if "-" in t else t
 
 
 def replaced(data: dict, lease: dict) -> list[dict]:
@@ -198,26 +213,30 @@ def segments(data: dict, lease: dict) -> list[dict]:
         chosen = {_s(x) for x in (pr.get("spares") or []) if _s(x)}
         days = int(_f(pr.get("days")) or 0) if pr.get("start_rule") == "days_after" else 0
         ts = terms(p)
+        own = set((data.get("engines") or {}).get(tail, {}).values())
+        known = data.get("known") or set(data["spares"])
         for t in ts:
             for m in data["movements"]:
-                if m["tail"] != tail:
+                if m["tail"] != tail and tail_code(m["tail"]) != tail_code(tail):
                     continue
                 if chosen and m["unit_id"] not in chosen:
                     continue
-                if not chosen and m["unit_id"] not in data["spares"]:
+                if not chosen and (m["unit_id"] not in known or m["unit_id"] in own):
                     continue
                 if m["position"] and m["position"] not in pos:
                     continue
-                start = m["installed"] + pd.Timedelta(days=days)
+                start = (m["installed"] + pd.Timedelta(days=days)) if m["installed"] is not None else None
                 for b in (t["start"], lo):
-                    if b is not None and b > start:
+                    if b is not None and (start is None or b > start):
                         start = b
+                if start is None:
+                    continue
                 ends = [x for x in (m["removed"], t["end"], hi) if x is not None]
                 end = min(ends) if ends else None
                 if end is not None and start > end:
                     continue
                 out.append({"provision_id": p["provision_id"], "unit_id": m["unit_id"], "position": m["position"],
-                            "installed": m["installed"], "removed": m["removed"], "start": start, "end": end,
+                            "installed": m["installed"] or m["installed_shown"], "removed": m["removed"], "start": start, "end": end,
                             "open": m["removed"] is None and t["end"] is None, "basis": t["basis"],
                             "amount": t["amount"], "percent": t["percent"],
                             "period": t["label"] if len(ts) > 1 else "",
