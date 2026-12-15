@@ -1224,3 +1224,17 @@ def test_thrust_map_picks_catalogue_limit():
     app = te.unit_application(ds)["E1"]
     assert app == "33K" and te.catalog_entry(cat, "PW1100G-JM", "P1", app)["limit"] == 20000
     assert te.cycles_by_application(ds) == {"E1": {"27K": 6000.0, "33K": 4000.0}}
+
+
+def test_thrust_map_upload(api):
+    import io as _io
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    buf = _io.BytesIO()
+    pd.DataFrame([{"Aircraft type": "A320neo", "Thrust": "27k"}, {"Aircraft type": "A321neo", "Thrust": 33000}]).to_excel(buf, index=False)
+    r = c.post("/db/thrust-map/read", files={"file": ("tm.xlsx", buf.getvalue(), XLSX)}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    rows = r.json()["rows"]
+    assert [(x["Aircraft_Type"], x["Thrust"]) for x in rows] == [("A320neo", "27K"), ("A321neo", "33K")]
+    assert c.post("/db/thrust-map/save", json={"rows": rows}, headers=as_("A")).json()["saved"] == 2
+    assert len(c.get("/db/table/Thrust_Map", headers=as_("A")).json()["rows"]) == 2

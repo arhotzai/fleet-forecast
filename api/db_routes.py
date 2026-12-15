@@ -1903,3 +1903,62 @@ def db_llp_catalog_save(body: dict = Body(...), reload: bool = True):
         raise HTTPException(400, "No rows with an engine type and part number.")
     out = _after_edit(ctx, _run(get_store().upsert_records, ctx, {"LLP_Catalog": rows}, "llp-catalog"), reload)
     return {**out, "saved": len(rows)} if isinstance(out, dict) else out
+
+
+# ───────────────────────── thrust map (aircraft type → engine thrust) ─────────────────────────
+_TM_COLS = {"Aircraft_Type": ("aircraft type", "aircraft_type", "ac type", "a/c type", "aircraft", "type", "family"),
+            "Engine_Type": ("engine type", "engine_type", "engine model", "engine"),
+            "Thrust": ("thrust", "thrust rating", "rating"),
+            "Notes": ("notes", "note", "comment")}
+
+
+def read_thrust_map(data: bytes, name: str) -> dict:
+    from fleet_erp.technical.engine import norm_thrust
+    frames = {"csv": pd.read_csv(io.BytesIO(data), sep=None, engine="python")} if name.lower().endswith((".csv", ".txt")) \
+        else pd.read_excel(io.BytesIO(data), sheet_name=None)
+    for _n, df in frames.items():
+        heads = [(c, str(c).strip().lower()) for c in df.columns]
+        m: dict = {}
+        for k, keys in _TM_COLS.items():      # most specific first: "engine type" before "type"
+            hit = next((c for c, lc in heads if lc in keys and c not in m.values()), None)
+            if hit is not None:
+                m[k] = hit
+        if m.get("Engine_Type") is not None and m.get("Aircraft_Type") == m.get("Engine_Type"):
+            m.pop("Aircraft_Type")
+        if "Aircraft_Type" not in m or "Thrust" not in m:
+            continue
+        rows, issues = [], []
+        for _, r in df.iterrows():
+            def g(k):
+                v = r.get(m[k]) if k in m else None
+                return "" if v is None or (not isinstance(v, str) and pd.isna(v)) else str(v).strip()
+            ac, th = g("Aircraft_Type"), norm_thrust(g("Thrust"))
+            if not ac:
+                continue
+            if not th:
+                issues.append(f"{ac}: no thrust.")
+                continue
+            rows.append({"Aircraft_Type": ac, "Engine_Type": g("Engine_Type"), "Thrust": th, "Notes": g("Notes")})
+        return {"rows": rows, "issues": issues}
+    return {"rows": [], "issues": ["No tab with aircraft type and thrust columns was found."]}
+
+
+@router.post("/db/thrust-map/read")
+async def db_thrust_map_read(file: UploadFile = File(...)):
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Empty file.")
+    try:
+        return await run_in_threadpool(read_thrust_map, data, file.filename or "")
+    except Exception as e:
+        raise HTTPException(400, f"Could not read the file: {e}")
+
+
+@router.post("/db/thrust-map/save")
+def db_thrust_map_save(body: dict = Body(...), reload: bool = True):
+    ctx = _ctx()
+    rows = [r for r in (body.get("rows") or []) if r.get("Aircraft_Type") and r.get("Thrust")]
+    if not rows:
+        raise HTTPException(400, "No rows with an aircraft type and thrust.")
+    out = _after_edit(ctx, _run(get_store().upsert_records, ctx, {"Thrust_Map": rows}, "thrust-map"), reload)
+    return {**out, "saved": len(rows)} if isinstance(out, dict) else out
