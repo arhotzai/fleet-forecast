@@ -294,7 +294,8 @@ def llp_catalog(ds) -> dict:
 def catalog_entry(cat: dict, unit_type, pn, application="") -> dict | None:
     """The catalogue row of a part. Rows: same engine type first, else every row with that P/N
     (only if they are all one engine type). Among them: the row for the engine's application
-    (aircraft type / thrust, e.g. A321neo), else the row with no application, else the only row."""
+    (aircraft type / thrust, e.g. A321neo), else the row with no application, else the only row,
+    else (thrust unknown) the row with the lowest limit."""
     p = str(pn or "").strip().upper()
     if not p:
         return None
@@ -311,6 +312,8 @@ def catalog_entry(cat: dict, unit_type, pn, application="") -> dict | None:
     hit = hit or (rows if len(rows) == 1 else [])
     if not hit and app:      # A321neo vs A321NEO-LR, PW1133G vs PW1133G-JM: loose match
         hit = [r for r in rows if r.get("app") and (r["app"] in app or app in r["app"])]
+    if not hit:              # thrust not known (no thrust map): one limit — the lowest, to be safe
+        hit = sorted((r for r in rows if r["limit"] == r["limit"]), key=lambda r: r["limit"])
     return hit[0] if hit else None
 
 

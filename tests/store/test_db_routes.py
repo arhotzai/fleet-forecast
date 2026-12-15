@@ -1136,7 +1136,8 @@ def test_llp_catalog_gives_limit_and_price():
     app = te.unit_application(ds2)["P772829"]
     assert te.catalog_entry(c2, "PW1100G-JM", "P1", app)["limit"] == 15000
     assert te.catalog_entry(c2, "PW1100G-JM", "P1", "A320neo")["limit"] == 20000
-    assert te.catalog_entry(c2, "PW1100G-JM", "P1", "")  is None             # two limits, aircraft unknown
+    assert te.catalog_entry(c2, "PW1100G-JM", "P1", "")["limit"] == 15000     # thrust unknown: the lowest limit
+    assert te.catalog_entry(c2, "PW1100G-JM", "P1", "A319neo")["limit"] == 15000
 
 
 def test_llp_catalog_table_saves(api):
