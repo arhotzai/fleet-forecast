@@ -300,3 +300,25 @@ def test_reminders():
     kinds = [(x["date"], x["kind"]) for x in r]
     assert kinds == [("2026-12-15", "ADJUSTMENT"), ("2027-01-01", "RENT_ESCALATION"),
                      ("2027-02-15", "REDELIVERY")]
+
+
+def test_combined_rate_one_reserve_claimed_by_any_covered_event():
+    ds = _ds(Config=_cfg("2024-12-31"),
+             Fleet=[{"Tail": "SX-T1", "Aircraft_Family": "A320ceo"}],
+             Leases=[{**LEASE, "Asset_Kind": "AIRCRAFT", "Asset_ID": "SX-T1",
+                      "Delivery_Date": "2025-01-01", "Redelivery_Date": "2025-12-31"}],
+             Lease_Events=[{"Lease_ID": "L1", "Event_ID": "LANDING GEAR", "Payment_Type": "MR", "Method": "FLAT",
+                            "Basis": "MONTH", "Rate": 10000, "Reimbursable": "Yes",
+                            "Params": '{"covers": ["NOSE_LG", "MLG_LH", "MLG_RH"]}'}])
+    ev = pd.DataFrame([
+        {"Date": pd.Timestamp("2025-06-15"), "Unit_ID": "NLG-1", "Tail": "SX-T1", "Event_ID": "NOSE_LG", "Trigger": "LIMIT"},
+        {"Date": pd.Timestamp("2025-10-10"), "Unit_ID": "MLG-L", "Tail": "SX-T1", "Event_ID": "MLG_LH", "Trigger": "LIMIT"},
+        {"Date": pd.Timestamp("2025-08-01"), "Unit_ID": "X", "Tail": "SX-OTHER", "Event_ID": "MLG_RH", "Trigger": "LIMIT"},
+        {"Date": pd.Timestamp("2025-09-01"), "Unit_ID": "E1", "Tail": "SX-T1", "Event_ID": "PRSV", "Trigger": "LIMIT"}])
+    proj = SimpleNamespace(events=ev, unit_series=[], dates=[])
+    df = fe.run(ds, proj)
+    assert (df["event_id"].dropna().unique() == ["LANDING GEAR"]).all()
+    claim = _lines(df, "MR_CLAIM")
+    assert list(claim["month"]) == [pd.Timestamp("2025-06-01"), pd.Timestamp("2025-10-01")]
+    assert list(claim["amount"]) == [-60000.0, -40000.0]
+    assert "NOSE_LG" in claim.iloc[0]["note"] and "MLG_LH" in claim.iloc[1]["note"]

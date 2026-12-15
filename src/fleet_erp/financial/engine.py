@@ -283,6 +283,14 @@ class _Ctx:
             return sum(vals) if vals else None
         return self._costs.get((uid, eid, m))
 
+    def units_on(self, tail: str) -> set:
+        """Unit serials projected on an aircraft (engines, APU, landing gear …)."""
+        if not hasattr(self, "_units_on"):
+            self._units_on = {}
+            for s_ in (getattr(self.proj, "unit_series", None) or []):
+                self._units_on.setdefault(str(s_.get("tail")), set()).add(str(s_.get("unit_id")))
+        return self._units_on.get(tail, set())
+
     def history_visits(self, uid: str, eid: str) -> set:
         if eid.upper() == "LLP":
             return set().union(*[v for (u, e), v in self._visits.items()
@@ -327,10 +335,40 @@ def _span_months(dlv, rdl) -> list[tuple[pd.Timestamp, float]]:
     return out
 
 
+def covers(lev) -> list[str]:
+    """Events a combined (umbrella) rate covers — Params {"covers": ["NOSE_LG", "MLG_LH", "MLG_RH"]}:
+    one reserve accrues for all of them and a shop visit of any of them is claimed from it."""
+    c = (lev.get("params") or {}).get("covers") or []
+    if isinstance(c, str):
+        c = [x.strip() for x in c.replace(";", ",").split(",")]
+    return [str(x).strip() for x in c if str(x).strip()]
+
+
+def _pool_visits(ctx, lease, uid, ids) -> dict:
+    """Month → covered events with a shop visit that month (projected + Event_History), on the
+    asset of the lease (any unit on that tail) or on the unit itself."""
+    want = {i.upper() for i in ids}
+    tail = lease["asset_id"]
+    out: dict = {}
+    ev = getattr(ctx.proj, "events", None)
+    if ev is not None and not ev.empty and "Event_ID" in ev.columns:
+        for _, e in ev.iterrows():
+            eid = str(e.get("Event_ID"))
+            if eid.upper() in want and (str(e.get("Tail")) == tail or str(e.get("Unit_ID")) in (uid, tail)):
+                out.setdefault(_ms(e.get("Date")), set()).add(eid)
+    for (u, e), months in ctx._visits.items():
+        if e.upper() in want and (u in (uid, tail) or u in ctx.units_on(tail)):
+            for m in months:
+                out.setdefault(m, set()).add(e)
+    return out
+
+
 def _units_for(lev, lease, proj, issues) -> list[str]:
     if lev["unit_id"]:
         return [lev["unit_id"]]
     if lease["asset_kind"] != "AIRCRAFT":
+        return [lease["asset_id"]]
+    if covers(lev):                       # combined rate: one reserve on the aircraft
         return [lease["asset_id"]]
     tail, eid = lease["asset_id"], lev["event_id"]
     found: list[str] = []
@@ -776,7 +814,9 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
         comp.setdefault(r["month"], []).append(r)
 
     # shop visits: projected (future) + Event_History (history) of this unit/event
-    sv = _sv_months(ctx.proj, uid, eid) | ctx.history_visits(uid, eid)
+    pool = covers(lev0)
+    pool_ev = _pool_visits(ctx, lease, uid, pool) if pool else {}
+    sv = set(pool_ev) if pool else (_sv_months(ctx.proj, uid, eid) | ctx.history_visits(uid, eid))
     # special provision: the lessor brings a replacement engine instead of a shop visit → a
     # projected shop visit of that engine gives no claim (MR keeps accruing, the reserve builds)
     if ctx.provisions is not None:
@@ -882,7 +922,12 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
             p = v["params"] or {}
             src = sl[-1]["source"]
             lesser = str(p.get("reimbursement") or "full").lower() == "lesser_of_cost"
-            cost = ctx.history_cost(uid, eid, m) if hist else None
+            if pool:
+                hc = [ctx.history_cost(u, e, m) for e in pool_ev.get(m, ()) for u in {uid, *ctx.units_on(lease["asset_id"])}]
+                hc = [c for c in hc if c is not None]
+                cost = sum(hc) if hist and hc else None
+            else:
+                cost = ctx.history_cost(uid, eid, m) if hist else None
             cost_src = "actual cost (Event_History)" if cost is not None else ""
             if cost is None and _num(p.get("event_cost")) is not None:
                 cpct = _num(p.get("event_cost_escalation_pct"))
@@ -922,7 +967,8 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                 out.append(_line(lease, uid, eid, month=m, type="MR_CLAIM", amount=r2(-claim),
                                  source=src, period_no=pno, balance_after=r2(bal),
                                  note="; ".join(x for x in (
-                                     "claim at shop visit" + (" (Event_History)" if hist else " (projected)"), why) if x)
+                                     "claim at shop visit" + (f" of {', '.join(sorted(pool_ev.get(m, ())))}" if pool else "")
+                                     + (" (Event_History)" if hist else " (projected)"), why) if x)
                                  + tail_note))
         out.append(_line(lease, uid, eid, month=m, type="MR_BALANCE", amount=r2(bal),
                          source=sl[-1]["source"] if sl else "HISTORICAL", period_no=pno,
