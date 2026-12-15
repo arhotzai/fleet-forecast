@@ -1,17 +1,18 @@
--- LLP catalogue (2026-12-15): one workbook table + erase_tenant() covering it.
+-- LLP catalogue (2026-12-15): two workbook tables + erase_tenant() covering them.
+--   Thrust_Map  (key: Aircraft_Type, Engine_Type) — the thrust an engine type runs at on each aircraft type
 -- Idempotent (if not exists / drop … if exists / create or replace): safe to run again.
---   LLP_Catalog  (key: Engine_Type, LLP_PN, Application) — manufacturer life limits and catalogue prices of LLPs
+--   LLP_Catalog  (key: Engine_Type, LLP_PN, Thrust) — manufacturer life limits and catalogue prices of LLPs
 
--- LLP_Catalog  (key: Engine_Type, LLP_PN, Application)
+-- LLP_Catalog  (key: Engine_Type, LLP_PN, Thrust)
 create table if not exists public.wb_llp_catalog (
   tenant_id uuid not null references public.tenants(id) on delete cascade,
   k_engine_type text not null default '',
   k_llp_pn text not null default '',
-  k_application text not null default '',
+  k_thrust text not null default '',
   row_no integer not null default 0,
   data jsonb not null default '{}'::jsonb,
   updated_at timestamptz not null default now(),
-  primary key (tenant_id, k_engine_type, k_llp_pn, k_application)
+  primary key (tenant_id, k_engine_type, k_llp_pn, k_thrust)
 );
 create index if not exists wb_llp_catalog_order_idx on public.wb_llp_catalog(tenant_id, row_no);
 drop trigger if exists wb_llp_catalog_updated_at on public.wb_llp_catalog;
@@ -34,7 +35,38 @@ create policy wb_llp_catalog_delete on public.wb_llp_catalog for delete to authe
 revoke all on public.wb_llp_catalog from anon;
 grant select, insert, update, delete on public.wb_llp_catalog to authenticated;
 
--- erase_tenant(): as 20261213000100_provisions.sql, plus LLP_Catalog
+-- Thrust_Map  (key: Aircraft_Type, Engine_Type)
+create table if not exists public.wb_thrust_map (
+  tenant_id uuid not null references public.tenants(id) on delete cascade,
+  k_aircraft_type text not null default '',
+  k_engine_type text not null default '',
+  row_no integer not null default 0,
+  data jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default now(),
+  primary key (tenant_id, k_aircraft_type, k_engine_type)
+);
+create index if not exists wb_thrust_map_order_idx on public.wb_thrust_map(tenant_id, row_no);
+drop trigger if exists wb_thrust_map_updated_at on public.wb_thrust_map;
+create trigger wb_thrust_map_updated_at before insert or update on public.wb_thrust_map
+  for each row execute function public.set_updated_at();
+alter table public.wb_thrust_map enable row level security;
+drop policy if exists wb_thrust_map_select on public.wb_thrust_map;
+create policy wb_thrust_map_select on public.wb_thrust_map for select to authenticated
+  using (tenant_id in (select tenant_id from public.tenant_members where user_id = auth.uid()));
+drop policy if exists wb_thrust_map_insert on public.wb_thrust_map;
+create policy wb_thrust_map_insert on public.wb_thrust_map for insert to authenticated
+  with check (tenant_id in (select tenant_id from public.tenant_members where user_id = auth.uid()));
+drop policy if exists wb_thrust_map_update on public.wb_thrust_map;
+create policy wb_thrust_map_update on public.wb_thrust_map for update to authenticated
+  using (tenant_id in (select tenant_id from public.tenant_members where user_id = auth.uid()))
+  with check (tenant_id in (select tenant_id from public.tenant_members where user_id = auth.uid()));
+drop policy if exists wb_thrust_map_delete on public.wb_thrust_map;
+create policy wb_thrust_map_delete on public.wb_thrust_map for delete to authenticated
+  using (tenant_id in (select tenant_id from public.tenant_members where user_id = auth.uid()));
+revoke all on public.wb_thrust_map from anon;
+grant select, insert, update, delete on public.wb_thrust_map to authenticated;
+
+-- erase_tenant(): as 20261213000100_provisions.sql, plus LLP_Catalog and Thrust_Map
 create or replace function public.erase_tenant(p_tenant uuid)
 returns void
 language plpgsql security definer set search_path = public
@@ -72,6 +104,7 @@ begin
   delete from public.wb_lease_provisions where tenant_id = p_tenant;
   delete from public.wb_unit_movements where tenant_id = p_tenant;
   delete from public.wb_llp_catalog where tenant_id = p_tenant;
+  delete from public.wb_thrust_map where tenant_id = p_tenant;
   delete from public.invoice_lines where tenant_id = p_tenant;
   delete from public.tenant_sheets where tenant_id = p_tenant;
   delete from public.documents where tenant_id = p_tenant;

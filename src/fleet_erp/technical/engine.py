@@ -284,8 +284,8 @@ def llp_catalog(ds) -> dict:
         e["price"] = None if np.isnan(p) else float(p)
         d = r.get("Description")
         e["desc"] = d.strip() if isinstance(d, str) and d.strip() else None
-        a = r.get("Application")
-        e["app"] = str(a).strip().upper() if isinstance(a, str) and a.strip() else ""
+        a = r.get("Thrust") if "Thrust" in df.columns else r.get("Application")
+        e["app"] = norm_thrust(a)
         out["by_type"].setdefault((et, pn), []).append(e)
         out["by_pn"].setdefault(pn, []).append(e)
     return out
@@ -312,6 +312,54 @@ def catalog_entry(cat: dict, unit_type, pn, application="") -> dict | None:
     if not hit and app:      # A321neo vs A321NEO-LR, PW1133G vs PW1133G-JM: loose match
         hit = [r for r in rows if r.get("app") and (r["app"] in app or app in r["app"])]
     return hit[0] if hit else None
+
+
+def norm_thrust(v) -> str:
+    """27K / 27k / 27,000 / 27000 lbf → 27K; anything else (e.g. A321neo, PW1133G) upper-cased."""
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return ""
+    t = str(v).strip().upper().replace(",", "").replace(" ", "").replace("LBF", "").replace("LBS", "").replace("LB", "")
+    if not t or t == "NAN":
+        return ""
+    try:
+        n = float(t[:-1]) * 1000 if t.endswith("K") else float(t)
+        if n >= 1000:
+            return f"{n / 1000:g}K"
+    except ValueError:
+        pass
+    return t
+
+
+def thrust_map(ds) -> dict:
+    """Thrust_Map → {(AIRCRAFT TYPE, ENGINE TYPE or ""): THRUST}."""
+    out: dict = {}
+    df = ds.get("Thrust_Map") if hasattr(ds, "get") else None
+    if df is None or df.empty or "Aircraft_Type" not in df.columns:
+        return out
+    for _, r in df.iterrows():
+        a = str(r.get("Aircraft_Type") or "").strip().upper()
+        t = norm_thrust(r.get("Thrust"))
+        if a and a != "NAN" and t:
+            et = r.get("Engine_Type")
+            et = str(et).strip().upper() if isinstance(et, str) else ""
+            out[(a, et)] = t
+    return out
+
+
+def _app_of(tm: dict, family: str, engine_type: str) -> str:
+    """The catalogue key of an engine on an aircraft type: its thrust from the map, else the type."""
+    f = str(family or "").strip().upper()
+    return tm.get((f, str(engine_type or "").strip().upper())) or tm.get((f, "")) or f
+
+
+def _unit_types(ds) -> dict:
+    c = ds.get("Components") if hasattr(ds, "get") else None
+    out: dict = {}
+    if c is not None and not c.empty and "Unit_Type" in c.columns:
+        idc = "Component_ID" if "Component_ID" in c.columns else "Unit_ID"
+        for _, r in c.iterrows():
+            out[str(r.get(idc))] = str(r.get("Unit_Type") or "")
+    return out
 
 
 def _code(t) -> str:
@@ -342,10 +390,12 @@ def cycles_by_application(ds) -> dict:
             if not np.isnan(v):
                 cur[str(r.get("Unit_ID"))] = max(cur.get(str(r.get("Unit_ID")), 0), v)
     out: dict = {}
+    tm, ut = thrust_map(ds), _unit_types(ds)
     for _, r in mv.iterrows():
         uid = str(r.get("Unit_ID") or "").strip()
         t = str(r.get("Tail") or "").strip().upper()
         a = fam.get(t) or fam.get(_code(t))
+        a = _app_of(tm, a, ut.get(uid, "")) if a else a
         c0 = _num(r.get("Installed_CSN"))
         rem = r.get("Removed_Date")
         open_ = rem is None or (not isinstance(rem, str) and pd.isna(rem)) or str(rem).strip() == ""
@@ -378,18 +428,20 @@ def prorated_used(cat: dict, entry: dict, used: float, flown: dict | None) -> tu
 
 
 def unit_application(ds) -> dict:
-    """Engine / APU serial → the aircraft type it is on now (Fleet: LHENG_ESN / RHENG_ESN / APU_SN)."""
+    """Engine / APU serial → its catalogue key now: the thrust (Thrust_Map) of the aircraft type it is
+    on (Fleet: LHENG_ESN / RHENG_ESN / APU_SN), else the aircraft type itself."""
     out: dict = {}
     fleet = ds.get("Fleet") if hasattr(ds, "get") else None
     if fleet is None or fleet.empty:
         return out
+    tm, ut = thrust_map(ds), _unit_types(ds)
     for _, r in fleet.iterrows():
         fam = r.get("Aircraft_Family")
         fam = str(fam).strip() if isinstance(fam, str) else ""
         for col in ("LHENG_ESN", "RHENG_ESN", "APU_SN"):
             u = r.get(col) if col in fleet.columns else None
             if isinstance(u, str) and u.strip():
-                out[u.strip()] = fam
+                out[u.strip()] = _app_of(tm, fam, ut.get(u.strip(), "")) if fam else fam
     return out
 
 

@@ -1162,7 +1162,7 @@ def test_llp_catalog_upload(api):
     assert r.status_code == 200, r.text
     rows = r.json()["rows"]
     assert rows[0] == {"Engine_Type": "V2527-A5", "LLP_PN": "2A1234", "Life_Limit_Cycles": 20000, "Catalog_Price": 412000,
-                       "Application": "", "Description": "Fan disk", "Currency": "USD"}
+                       "Thrust": "", "Description": "Fan disk", "Currency": "USD"}
     assert c.post("/db/llp-catalog/save", json={"rows": rows}, headers=as_("A")).json()["saved"] == 2
     assert len(c.get("/db/table/LLP_Catalog", headers=as_("A")).json()["rows"]) == 2
 
@@ -1200,3 +1200,27 @@ def test_prorate_switch():
     assert te.prorate_on(DS({})) is False
     assert te.prorate_on(DS({"Config": _pd.DataFrame([{"Setting": "LLP_Prorate_By_Aircraft", "Value": "Yes"}])})) is True
     assert te.prorate_on(DS({"Config": _pd.DataFrame([{"Setting": "LLP_Prorate_By_Aircraft", "Value": "No"}])})) is False
+
+
+def test_thrust_map_picks_catalogue_limit():
+    import pandas as _pd
+    from fleet_erp.technical import engine as te
+    class DS:
+        def __init__(self, t): self.t = t
+        def get(self, n): return self.t.get(n, _pd.DataFrame())
+    assert te.norm_thrust("33,000 lbf") == "33K" and te.norm_thrust("27k") == "27K" and te.norm_thrust(24500) == "24.5K"
+    ds = DS({"LLP_Catalog": _pd.DataFrame([
+        {"Engine_Type": "PW1100G-JM", "LLP_PN": "P1", "Thrust": "27K", "Life_Limit_Cycles": 25000},
+        {"Engine_Type": "PW1100G-JM", "LLP_PN": "P1", "Thrust": "33K", "Life_Limit_Cycles": 20000}]),
+        "Thrust_Map": _pd.DataFrame([{"Aircraft_Type": "A320neo", "Engine_Type": "PW1100G-JM", "Thrust": "27K"},
+                                     {"Aircraft_Type": "A321neo", "Engine_Type": "", "Thrust": "33K"}]),
+        "Components": _pd.DataFrame([{"Component_ID": "E1", "Unit_Type": "PW1100G-JM"}]),
+        "Fleet": _pd.DataFrame([{"Tail": "SX-NAA", "Aircraft_Family": "A320neo"}, {"Tail": "SX-NAE", "Aircraft_Family": "A321neo", "LHENG_ESN": "E1"}]),
+        "Unit_Movements": _pd.DataFrame([
+            {"Unit_ID": "E1", "Tail": "NAA", "Installed_Date": "2020-01-01", "Removed_Date": "2023-01-01", "Installed_CSN": 0, "Removed_CSN": 6000},
+            {"Unit_ID": "E1", "Tail": "SX-NAE", "Installed_Date": "2023-02-01", "Removed_Date": None, "Installed_CSN": 6000}]),
+        "Unit_Status": _pd.DataFrame([{"Unit_ID": "E1", "Event_ID": "PR", "CSN": 10000}])})
+    cat = te.llp_catalog(ds)
+    app = te.unit_application(ds)["E1"]
+    assert app == "33K" and te.catalog_entry(cat, "PW1100G-JM", "P1", app)["limit"] == 20000
+    assert te.cycles_by_application(ds) == {"E1": {"27K": 6000.0, "33K": 4000.0}}

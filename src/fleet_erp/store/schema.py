@@ -53,7 +53,8 @@ SHEETS: tuple[SheetSpec, ...] = (
     SheetSpec("Components", ("Component_ID",), "status"),
     SheetSpec("Utilization", ("Unit_ID",), "status"),
     SheetSpec("LLP_Registry", ("Unit_ID", "LLP_PN", "LLP_SN"), "status"),
-    SheetSpec("LLP_Catalog", ("Engine_Type", "LLP_PN", "Application"), "status"),
+    SheetSpec("LLP_Catalog", ("Engine_Type", "LLP_PN", "Thrust"), "status"),
+    SheetSpec("Thrust_Map", ("Aircraft_Type", "Engine_Type"), "status"),
     SheetSpec("Unit_Status", ("Unit_ID", "Event_ID"), "status"),
     SheetSpec("Settings", (ROW_KEY,), "lists"),
     SheetSpec("_Lists", (ROW_KEY,), "lists"),
@@ -106,7 +107,8 @@ INVOICE_LINE_TYPES = ("Rent", "MR", "EOL", "Adjustment", "Other")
 # they read as empty (supabase_store) and saving to them says which file to run
 LATER_TABLES = {"Unit_Movements": "supabase/migrations/20261213000100_provisions.sql",
                 "Lease_Provisions": "supabase/migrations/20261213000100_provisions.sql",
-                "LLP_Catalog": "supabase/migrations/20261215000100_llp_catalog.sql"}
+                "LLP_Catalog": "supabase/migrations/20261215000100_llp_catalog.sql",
+                "Thrust_Map": "supabase/migrations/20261215000100_llp_catalog.sql"}
 
 
 def spec(sheet: str) -> SheetSpec | None:
@@ -133,7 +135,8 @@ _STATUS_COLUMNS: dict[str, list[str]] = {
                     "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
     "LLP_Registry": ["Unit_ID", "Unit_Kind", "LLP_PN", "LLP_SN", "Description", "Counter", "Limit_Cycles",
                      "ToGo", "SLSV", "Expected_Date"],
-    "LLP_Catalog": ["Engine_Type", "LLP_PN", "Application", "Description", "Life_Limit_Cycles", "Catalog_Price",
+    "Thrust_Map": ["Aircraft_Type", "Engine_Type", "Thrust", "Notes"],
+    "LLP_Catalog": ["Engine_Type", "LLP_PN", "Thrust", "Description", "Life_Limit_Cycles", "Catalog_Price",
                     "Currency", "Price_Year", "Manufacturer", "Notes"],
     "Unit_Status": ["Unit_ID", "Event_ID", "Driver", "SLSV_FH", "SLSV_FC", "SLSV_Months", "SLSV_APUH", "TSN", "CSN",
                     "TSN_CSN_As_Of", "Last_SV_Date", "TSN_At_LSV", "CSN_At_LSV", "WS_Type", "Redelivery_Min_Remaining",

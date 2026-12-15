@@ -1817,7 +1817,7 @@ def db_table_clear(sheet: str, reload: bool = True):
 _CAT_COLS = {"Engine_Type": ("engine type", "engine model", "engine_type", "model", "type"),
              "LLP_PN": ("llp_pn", "part number", "part no", "partno", "p/n", "pn", "part"),
              "Description": ("description", "part name", "name", "nomenclature"),
-             "Application": ("application", "aircraft", "aircraft type", "thrust", "thrust rating", "rating", "variant"),
+             "Thrust": ("thrust", "thrust rating", "rating", "application", "variant", "note"),
              "Life_Limit_Cycles": ("life_limit_cycles", "life limit", "limit", "cycle limit", "certified life", "life", "cycles"),
              "Catalog_Price": ("catalog_price", "catalogue price", "catalog price", "list price", "price", "cost", "clp"),
              "Currency": ("currency", "ccy"),
@@ -1869,11 +1869,14 @@ def read_llp_catalog(data: bytes, name: str, engine_type: str = "") -> dict:
             issues.append(f"{pn}: no engine type — choose one before saving.")
         row = {"Engine_Type": et, "LLP_PN": str(pn).strip(), "Life_Limit_Cycles": lim,
                "Catalog_Price": _num_or_none(g("Catalog_Price"))}
-        row["Application"] = ""
-        for k in ("Application", "Description", "Currency", "Price_Year", "Manufacturer"):
+        row["Thrust"] = ""
+        for k in ("Thrust", "Description", "Currency", "Price_Year", "Manufacturer"):
             v = g(k)
             if v is not None and not (not isinstance(v, str) and pd.isna(v)) and str(v).strip():
                 row[k] = str(v).strip() if k != "Price_Year" else (_num_or_none(v) and int(_num_or_none(v)))
+        if row["Thrust"]:
+            from fleet_erp.technical.engine import norm_thrust
+            row["Thrust"] = norm_thrust(row["Thrust"])
         row.setdefault("Currency", "USD")
         if lim is None:
             issues.append(f"{pn}: no life limit.")
