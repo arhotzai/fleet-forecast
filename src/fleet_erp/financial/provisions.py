@@ -16,6 +16,10 @@ Types:
     spares      [Unit_ID, …] the spares that count; empty = every spare engine / APU in Fleet
     settlement  "monthly" (off each month's rent invoice) | "end_of_lease" (built up, settled
                 once at redelivery)
+    periods     [{"from", "to", "amount" | "percent", "note"}] further periods (e.g. an amendment
+                extending the reduction at another amount). The provision's own Start_Date /
+                End_Date / amount is the first period; a period without an end runs until the next
+                one starts. Each month uses the amount of the period it falls in.
     replacement {"on": true, "positions": ["LH", "RH"]} the lessor brings a replacement engine
                 instead of a shop visit: from Start_Date to End_Date a projected shop visit of
                 that engine gives no claim — MR keeps accruing and the reserve builds up.
@@ -95,6 +99,26 @@ def _records(ds, name) -> list[dict]:
     return df.to_dict("records")
 
 
+def terms(p: dict) -> list[dict]:
+    """The periods of a rent reduction, in date order: [{start, end, basis, amount, percent, label}].
+    A period without an end stops the day before the next one starts."""
+    pr = p["params"]
+    basis = pr.get("basis") or "amount"
+    out = [{"start": p.get("start_own", p["start"]), "end": p.get("end_own", p["end"]), "basis": basis,
+            "amount": _f(pr.get("amount")), "percent": _f(pr.get("percent")), "label": "Original"}]
+    for i, x in enumerate(pr.get("periods") or [], start=1):
+        if not isinstance(x, dict) or _d(x.get("from")) is None:
+            continue
+        out.append({"start": _d(x.get("from")), "end": _d(x.get("to")), "basis": x.get("basis") or basis,
+                    "amount": _f(x.get("amount")), "percent": _f(x.get("percent")),
+                    "label": _s(x.get("note")) or f"Amendment {i}"})
+    out.sort(key=lambda t: (t["start"] is not None, t["start"] or pd.Timestamp.min))
+    for a, b in zip(out, out[1:]):
+        if b["start"] is not None and (a["end"] is None or a["end"] >= b["start"]):
+            a["end"] = b["start"] - pd.Timedelta(days=1)
+    return out
+
+
 def load(ds) -> dict:
     """{provisions, movements, spares: {unit_id: kind}} from a Dataset / {sheet: DataFrame | rows}."""
     provs = []
@@ -102,9 +126,16 @@ def load(ds) -> dict:
         lid, pid = _s(r.get("Lease_ID")), _s(r.get("Provision_ID"))
         if not lid or not pid:
             continue
-        provs.append({"lease_id": lid, "provision_id": pid, "type": _s(r.get("Type")).upper() or "OTHER",
-                      "start": _d(r.get("Start_Date")), "end": _d(r.get("End_Date")),
-                      "params": params(r.get("Params")), "notes": _s(r.get("Notes"))})
+        p = {"lease_id": lid, "provision_id": pid, "type": _s(r.get("Type")).upper() or "OTHER",
+             "start": _d(r.get("Start_Date")), "end": _d(r.get("End_Date")),
+             "params": params(r.get("Params")), "notes": _s(r.get("Notes"))}
+        if p["params"].get("periods"):
+            # the provision spans all its periods (an amendment extends it)
+            p["start_own"], p["end_own"] = p["start"], p["end"]
+            ts = terms(p)
+            p["start"] = min((t["start"] for t in ts if t["start"] is not None), default=p["start"])
+            p["end"] = None if any(t["end"] is None for t in ts[-1:]) else max(t["end"] for t in ts if t["end"] is not None)
+        provs.append(p)
     spares: dict[str, str] = {}
     engines: dict[str, dict[str, str]] = {}        # tail → {LH: ESN, RH: ESN, APU: S/N}
     for r in _records(ds, "Fleet"):
@@ -166,28 +197,31 @@ def segments(data: dict, lease: dict) -> list[dict]:
         pos = {norm_position(x) for x in (pr.get("positions") or POSITIONS)}
         chosen = {_s(x) for x in (pr.get("spares") or []) if _s(x)}
         days = int(_f(pr.get("days")) or 0) if pr.get("start_rule") == "days_after" else 0
-        for m in data["movements"]:
-            if m["tail"] != tail:
-                continue
-            if chosen and m["unit_id"] not in chosen:
-                continue
-            if not chosen and m["unit_id"] not in data["spares"]:
-                continue
-            if m["position"] and m["position"] not in pos:
-                continue
-            start = m["installed"] + pd.Timedelta(days=days)
-            for b in (p["start"], lo):
-                if b is not None and b > start:
-                    start = b
-            ends = [x for x in (m["removed"], p["end"], hi) if x is not None]
-            end = min(ends) if ends else None
-            if end is not None and start > end:
-                continue
-            out.append({"provision_id": p["provision_id"], "unit_id": m["unit_id"], "position": m["position"],
-                        "installed": m["installed"], "removed": m["removed"], "start": start, "end": end,
-                        "open": m["removed"] is None, "basis": pr.get("basis") or "amount",
-                        "amount": _f(pr.get("amount")), "percent": _f(pr.get("percent")),
-                        "settlement": "end_of_lease" if pr.get("settlement") == "end_of_lease" else "monthly"})
+        ts = terms(p)
+        for t in ts:
+            for m in data["movements"]:
+                if m["tail"] != tail:
+                    continue
+                if chosen and m["unit_id"] not in chosen:
+                    continue
+                if not chosen and m["unit_id"] not in data["spares"]:
+                    continue
+                if m["position"] and m["position"] not in pos:
+                    continue
+                start = m["installed"] + pd.Timedelta(days=days)
+                for b in (t["start"], lo):
+                    if b is not None and b > start:
+                        start = b
+                ends = [x for x in (m["removed"], t["end"], hi) if x is not None]
+                end = min(ends) if ends else None
+                if end is not None and start > end:
+                    continue
+                out.append({"provision_id": p["provision_id"], "unit_id": m["unit_id"], "position": m["position"],
+                            "installed": m["installed"], "removed": m["removed"], "start": start, "end": end,
+                            "open": m["removed"] is None and t["end"] is None, "basis": t["basis"],
+                            "amount": t["amount"], "percent": t["percent"],
+                            "period": t["label"] if len(ts) > 1 else "",
+                            "settlement": "end_of_lease" if pr.get("settlement") == "end_of_lease" else "monthly"})
     return sorted(out, key=lambda s: (s["start"], s["unit_id"]))
 
 

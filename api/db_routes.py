@@ -1181,6 +1181,7 @@ def db_provisions(lease_id: str):
                      "end": f(sg["end"]) if not sg["open"] else None, "open": sg["open"],
                      "active": sg["start"] <= today and (sg["end"] is None or sg["end"] >= today or sg["open"]),
                      "per_month": lines[-1]["rate"] if lines else None, "settlement": sg["settlement"],
+                     "period": sg.get("period") or "",
                      "settle_on": f(lease["redelivery"]) if sg["settlement"] == "end_of_lease" else None,
                      "to_date": round(-sum(x["amount"] for x in done), 2),
                      "this_month": round(-sum(x["amount"] for x in lines if x["month"] == today.replace(day=1)), 2)})

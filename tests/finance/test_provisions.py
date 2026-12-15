@@ -119,3 +119,25 @@ def test_replacement_engine_no_shop_visit_claim():
     assert df[(df["type"] == "MR_CLAIM") & (df["unit_id"] == "V13090")].empty                          # replaced: no claim
     bal = df[(df["type"] == "MR_BALANCE") & (df["unit_id"] == "V13090")].set_index("month")["amount"]
     assert bal[pd.Timestamp("2027-07-01")] > bal[pd.Timestamp("2027-05-01")]                          # reserve keeps building
+
+
+def test_amendment_periods_change_the_amount():
+    """Original 01/03/2023–31/03/2026 at 31,000; amendment from 01/04/2026 at 40,000 (open) —
+    one spare on wing from 16/03/2026 to 10/05/2026."""
+    moves = [{"Unit_ID": "V99001", "Tail": "SX-DVS", "Position": "LH", "Installed_Date": "2026-03-16", "Removed_Date": "2026-05-10"}]
+    p = _prov(periods=[{"from": "2026-04-01", "amount": 40000, "note": "Amendment 1"}])
+    p["End_Date"] = "2026-03-31"
+    df = fe.run(_ds([p], moves), None)
+    assert _red(df, "2026-03-01") == pytest.approx(-31000 * 16 / 31, abs=0.01)
+    assert _red(df, "2026-04-01") == pytest.approx(-40000)
+    assert _red(df, "2026-05-01") == pytest.approx(-40000 * 10 / 31, abs=0.01)
+    # an original period without an end stops when the amendment starts
+    p2 = _prov(periods=[{"from": "2026-04-15", "amount": 40000}])
+    df = fe.run(_ds([p2], moves), None)
+    assert _red(df, "2026-04-01") == pytest.approx(-(31000 * 14 / 30 + 40000 * 16 / 30), abs=0.02)
+    from fleet_erp.financial import provisions as pv
+    data = pv.load(_ds([p], moves))
+    assert data["provisions"][0]["end"] is None                       # the amendment is open-ended
+    segs = pv.segments(data, {"lease_id": "3714", "asset_id": "SX-DVS", "delivery": pd.Timestamp("2020-01-01"),
+                              "redelivery": pd.Timestamp("2031-01-31")})
+    assert [(s["period"], s["amount"]) for s in segs] == [("Original", 31000), ("Amendment 1", 40000)]
