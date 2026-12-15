@@ -703,6 +703,8 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
         levs = [levs]
     fm = ctx.fm
     lev0 = levs[0]
+    if lev0.get("currency"):                  # a rate in its own currency: reserve, claims and checks in it
+        lease = {**lease, "currency": lev0["currency"]}
     eid, lid, lev_unit = lev0["event_id"], lease["lease_id"], lev0["unit_id"]
     periods = _periods(lease, ctx)
     key = f"{lid}|{eid}|{uid}"
@@ -983,6 +985,8 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
 
 
 def _eol_lines(lev, lease, uid, ctx, issues) -> list[dict]:
+    if lev.get("currency"):
+        lease = {**lease, "currency": lev["currency"]}
     eid = lev["event_id"]
     proj = ctx.proj
     if eid.upper() == "LLP":

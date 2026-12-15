@@ -109,7 +109,7 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
         cards.append({
             "lease_id": lease_id, "event_id": eid, "unit_id": uid or None,
             "payment_type": _s(ev.get("Payment_Type")), "method": _s(ev.get("Method")), "basis": _s(ev.get("Basis")),
-            "currency": _s((lease or {}).get("Currency")) or "USD",
+            "currency": _s(ev.get("Currency")) or _s((lease or {}).get("Currency")) or "USD",
             "rate": _f(ev.get("Rate")), "rate_table_id": base_id or None,
             "ratio_lookup": params.get("ratio_lookup") or "interpolate",
             "has_derate": any(c["Derate"] is not None for c in rows),

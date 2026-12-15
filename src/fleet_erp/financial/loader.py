@@ -400,6 +400,7 @@ def _load(ds, fm: FinanceModel) -> None:
             "params": params,
             "period_no": _int(r.get("Period_No")),
             "esc_freq": _freq(r.get("Escalation_Frequency"), issues, where),
+            "currency": _s(r.get("Currency")).upper(),        # the rate's own currency (else the lease's)
         })
         lev = fm.lease_events[-1]
         pno = lev["period_no"]

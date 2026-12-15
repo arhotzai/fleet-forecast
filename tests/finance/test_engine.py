@@ -322,3 +322,13 @@ def test_combined_rate_one_reserve_claimed_by_any_covered_event():
     assert list(claim["month"]) == [pd.Timestamp("2025-06-01"), pd.Timestamp("2025-10-01")]
     assert list(claim["amount"]) == [-60000.0, -40000.0]
     assert "NOSE_LG" in claim.iloc[0]["note"] and "MLG_LH" in claim.iloc[1]["note"]
+
+
+def test_rate_in_its_own_currency():
+    ds = _ds(Config=_cfg("2024-12-31"),
+             Leases=[{**LEASE, "Delivery_Date": "2025-01-01", "Redelivery_Date": "2025-03-31"}],
+             Lease_Events=[{"Lease_ID": "L1", "Event_ID": "PRSV", "Payment_Type": "MR", "Method": "FLAT",
+                            "Basis": "MONTH", "Rate": 1000, "Currency": "eur"}])
+    df = fe.run(ds, _stub_proj())
+    acc = _lines(df, "MR_ACCRUAL")
+    assert len(acc) == 3 and set(acc["currency"]) == {"EUR"}
