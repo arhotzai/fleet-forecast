@@ -254,6 +254,40 @@ def _initial_status(ds: Dataset) -> dict[tuple[str, str], dict]:
 # Per-unit projection
 # ─────────────────────────────────────────────────────────────
 
+def llp_catalog(ds) -> dict:
+    """LLP_Catalog → {(ENGINE_TYPE, PN): entry} and {PN: [entries]} (manufacturer limits, prices)."""
+    out: dict = {"by_type": {}, "by_pn": {}}
+    df = ds.get("LLP_Catalog") if hasattr(ds, "get") else None
+    if df is None or df.empty or "LLP_PN" not in df.columns:
+        return out
+    for _, r in df.iterrows():
+        pn = str(r.get("LLP_PN") or "").strip().upper()
+        if not pn or pn == "NAN":
+            continue
+        et = str(r.get("Engine_Type") or "").strip().upper()
+        e = {"type": et, "pn": pn, "limit": _num(r.get("Life_Limit_Cycles")), "price": None,
+             "currency": str(r.get("Currency") or "").strip() or "USD", "desc": None}
+        p = _num(r.get("Catalog_Price"))
+        e["price"] = None if np.isnan(p) else float(p)
+        d = r.get("Description")
+        e["desc"] = d.strip() if isinstance(d, str) and d.strip() else None
+        out["by_type"][(et, pn)] = e
+        out["by_pn"].setdefault(pn, []).append(e)
+    return out
+
+
+def catalog_entry(cat: dict, unit_type, pn) -> dict | None:
+    """The catalogue row of a part: same engine type first, else the only row with that P/N."""
+    p = str(pn or "").strip().upper()
+    if not p:
+        return None
+    e = cat["by_type"].get((str(unit_type or "").strip().upper(), p))
+    if e is None:
+        rows = cat["by_pn"].get(p) or []
+        e = rows[0] if len(rows) == 1 else None
+    return e
+
+
 def _within_soft(e, annual_fh_i: float, annual_fc_i: float, annual_apuh_i: float = 0.0) -> bool:
     """
     Bundle if remaining life is less than (threshold_years × annual utilisation).
@@ -340,6 +374,7 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
             "event_id": eid, "event_name": f"LLP {label} ({llp['sn']})",
             "driver": "FC", "hard_limit": llp["limit"],
             "soft_years": np.nan, "slsv": llp["slsv"], "is_llp": True,
+            "cost": llp.get("cost"), "currency": llp.get("currency"),
         }
 
     # Build link maps from Event_Links (supports many links per source).
@@ -494,6 +529,7 @@ def _apply_resets(live, reset_now, hard_children, soft_children,
             "Event_ID": e["event_id"], "Event": e["event_name"],
             "Driver": e["driver"], "SLSV_at_SV": round(e["slsv"], 1),
             "Trigger": trigger, "Reason": reason,
+            "Est_Cost": e.get("cost"), "Cost_Currency": e.get("currency"),
         })
         # reset (carry remainder for usage-based; zero for calendar/link)
         lim = e["hard_limit"]
@@ -561,23 +597,6 @@ def run(ds: Dataset) -> Projection:
     llp_rules = _llp_rules(ds)
     init_status = _initial_status(ds)
 
-    # LLPs grouped by Unit_ID
-    llp = ds.get("LLP_Registry")
-    llp_by_unit: dict[str, list[dict]] = {}
-    if not llp.empty and "Unit_ID" in llp.columns:
-        for _, r in llp.iterrows():
-            uid = str(r.get("Unit_ID"))
-            lim = _num(r.get("Limit_Cycles"))
-            slsv = _num(r.get("SLSV"), 0.0)
-            if np.isnan(lim):
-                continue
-            desc = r.get("Description") if "Description" in llp.columns else None
-            llp_by_unit.setdefault(uid, []).append({
-                "pn": r.get("LLP_PN"), "sn": r.get("LLP_SN"),
-                "desc": desc if (isinstance(desc, str) and desc.strip()) else None,
-                "limit": lim, "slsv": 0.0 if np.isnan(slsv) else slsv,
-            })
-
     # unit_type + kind lookups
     unit_type: dict[str, str] = {}
     unit_kind: dict[str, str] = {}
@@ -591,6 +610,31 @@ def run(ds: Dataset) -> Projection:
         for _, r in units.iterrows():
             unit_type[_cid(r)] = str(r.get("Unit_Type") or "")
             unit_kind[_cid(r)] = str(r.get("Unit_Kind") or "")
+
+    # LLPs grouped by Unit_ID; the manufacturer's catalogue (LLP_Catalog) gives the life limit
+    # when the registry has none, and the catalogue price of each replacement
+    cat = llp_catalog(ds)
+    llp = ds.get("LLP_Registry")
+    llp_by_unit: dict[str, list[dict]] = {}
+    if not llp.empty and "Unit_ID" in llp.columns:
+        for _, r in llp.iterrows():
+            uid = str(r.get("Unit_ID"))
+            c = catalog_entry(cat, unit_type.get(uid, ""), r.get("LLP_PN"))
+            lim = _num(r.get("Limit_Cycles"))
+            if np.isnan(lim) and c:
+                lim = c["limit"]
+            slsv = _num(r.get("SLSV"), 0.0)
+            if np.isnan(lim):
+                continue
+            desc = r.get("Description") if "Description" in llp.columns else None
+            if not (isinstance(desc, str) and desc.strip()) and c and c.get("desc"):
+                desc = c["desc"]
+            llp_by_unit.setdefault(uid, []).append({
+                "pn": r.get("LLP_PN"), "sn": r.get("LLP_SN"),
+                "desc": desc if (isinstance(desc, str) and desc.strip()) else None,
+                "limit": lim, "slsv": 0.0 if np.isnan(slsv) else slsv,
+                "cost": c["price"] if c else None, "currency": c["currency"] if c else None,
+            })
 
     out_events: list[dict] = []
     out_status: list[dict] = []

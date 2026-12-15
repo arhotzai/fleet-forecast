@@ -634,6 +634,7 @@ def _events(ds) -> list[dict]:
             "category": _category(e.get("Unit_Kind")),
             "dueDate": _date(e.get("Date")), "reason": _reason(e.get("Trigger")),
             "reasonText": _str(e.get("Reason")),   # full descriptive wording from the engine
+            "cost": _num(e.get("Est_Cost")), "costCurrency": _str(e.get("Cost_Currency")) or None,
             "position": {"AIRFRAME": "AIRFRAME", "LHENG": "LH", "RHENG": "RH", "APU": "APU",
                          "LHPROP": "LH", "RHPROP": "RH", "LG": "LG", "SPARE": "SPARE"}
                         .get(_str(e.get("Position")), _str(e.get("Position"))),
@@ -664,10 +665,14 @@ def _llps(ds) -> list[dict]:
             if key not in llp_proj:   # keep the SOONEST (next-due) occurrence
                 llp_proj[key] = (_date(e.get("Date")), _reason(e.get("Trigger")), _str(e.get("Reason")))
     out = []
+    cat = engine.llp_catalog(ds)
     for i, r in reg.reset_index(drop=True).iterrows():
         uid = _str(r.get("Unit_ID"))
         sn = _str(r.get("LLP_SN"))
+        c = engine.catalog_entry(cat, etype.get(uid, ""), r.get("LLP_PN"))
         lim = _num(r.get("Limit_Cycles"))
+        if not lim and c and c["limit"] == c["limit"]:
+            lim = c["limit"]
         togo = _num(r.get("ToGo"))
         pdate, prs, prtext = llp_proj.get((uid, sn), ("", "llp", ""))
         out.append({
@@ -678,6 +683,8 @@ def _llps(ds) -> list[dict]:
             "remaining": togo,
             "projectedDate": pdate,                 # from the projection (correct), not Expected_Date
             "reason": prs, "reasonText": prtext or "Reached its cycle limit",
+            "catalogPrice": c["price"] if c else None, "currency": c["currency"] if c else None,
+            "part": _str(r.get("Description")) or ((c or {}).get("desc") or ""),
         })
     return out
 

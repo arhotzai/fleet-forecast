@@ -1111,3 +1111,48 @@ def test_engine_log_drives_rent_reduction_and_clear_tab(api):
     assert c.delete("/db/table/Unit_Movements/rows", headers=as_("A")).status_code == 200
     assert c.get("/db/table/Unit_Movements", headers=as_("A")).json()["rows"] == []
     assert c.get("/db/table/Lease_Provisions", headers=as_("A")).json()["rows"]          # the rest is kept
+
+
+def test_llp_catalog_gives_limit_and_price():
+    import pandas as _pd
+    from fleet_erp.technical import engine as te
+    class DS:
+        def __init__(self, t): self.t = t
+        def get(self, n): return self.t.get(n, _pd.DataFrame())
+    ds = DS({"LLP_Catalog": _pd.DataFrame([
+        {"Engine_Type": "V2527-A5", "LLP_PN": "2A1234", "Description": "Fan disk", "Life_Limit_Cycles": 20000, "Catalog_Price": 412000, "Currency": "USD"},
+        {"Engine_Type": "CFM56-5B", "LLP_PN": "2A1234", "Life_Limit_Cycles": 25000, "Catalog_Price": 1},
+        {"Engine_Type": "CFM56-5B", "LLP_PN": "338-001", "Life_Limit_Cycles": 30000, "Catalog_Price": 99000}])})
+    cat = te.llp_catalog(ds)
+    e = te.catalog_entry(cat, "v2527-a5", "2a1234")
+    assert e["limit"] == 20000 and e["price"] == 412000 and e["desc"] == "Fan disk"
+    assert te.catalog_entry(cat, "OTHER", "338-001")["price"] == 99000      # only one row with that P/N
+    assert te.catalog_entry(cat, "OTHER", "2A1234") is None                 # ambiguous across types
+
+
+def test_llp_catalog_table_saves(api):
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    row = {"Engine_Type": "V2527-A5", "LLP_PN": "2A1234", "Description": "Fan disk", "Life_Limit_Cycles": 20000, "Catalog_Price": 412000}
+    r = c.post("/db/table/LLP_Catalog/row", json={"row": row}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    got = c.get("/db/table/LLP_Catalog", headers=as_("A")).json()["rows"]
+    assert got[0]["LLP_PN"] == "2A1234" and float(got[0]["Catalog_Price"]) == 412000
+
+
+def test_llp_catalog_upload(api):
+    import io as _io
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    assert c.get("/db/llp-catalog/template", headers=as_("A")).status_code == 200
+    df = pd.DataFrame([{"Part Number": "2A1234", "Description": "Fan disk", "Life Limit": 20000, "List Price": 412000},
+                       {"Part Number": "2A5555", "Description": "HPT disk 1", "Life Limit": 17000, "List Price": 650000}])
+    buf = _io.BytesIO()
+    df.to_excel(buf, index=False)
+    r = c.post("/db/llp-catalog/read?engine_type=V2527-A5", files={"file": ("cat.xlsx", buf.getvalue(), XLSX)}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    rows = r.json()["rows"]
+    assert rows[0] == {"Engine_Type": "V2527-A5", "LLP_PN": "2A1234", "Life_Limit_Cycles": 20000, "Catalog_Price": 412000,
+                       "Description": "Fan disk", "Currency": "USD"}
+    assert c.post("/db/llp-catalog/save", json={"rows": rows}, headers=as_("A")).json()["saved"] == 2
+    assert len(c.get("/db/table/LLP_Catalog", headers=as_("A")).json()["rows"]) == 2

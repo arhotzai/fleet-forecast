@@ -1811,3 +1811,91 @@ def db_table_clear(sheet: str, reload: bool = True):
     """Erase every row of one table (the rest of the database is kept)."""
     ctx = _ctx()
     return _after_edit(ctx, _run(get_store().table_clear, ctx, sheet), reload)
+
+
+# ───────────────────────── LLP catalogue (manufacturer limits and prices) ─────────────────────────
+_CAT_COLS = {"Engine_Type": ("engine type", "engine model", "engine_type", "model", "type"),
+             "LLP_PN": ("llp_pn", "part number", "part no", "partno", "p/n", "pn", "part"),
+             "Description": ("description", "part name", "name", "nomenclature"),
+             "Module": ("module", "section"),
+             "Life_Limit_Cycles": ("life_limit_cycles", "life limit", "limit", "cycle limit", "certified life", "life", "cycles"),
+             "Catalog_Price": ("catalog_price", "catalogue price", "catalog price", "list price", "price", "cost", "clp"),
+             "Currency": ("currency", "ccy"),
+             "Price_Year": ("price_year", "price year", "catalogue year", "catalog year", "year"),
+             "Manufacturer": ("manufacturer", "oem", "mfr")}
+
+
+@router.get("/db/llp-catalog/template")
+def db_llp_catalog_template():
+    from fleet_erp.store.schema import _STATUS_COLUMNS
+    buf = io.BytesIO()
+    pd.DataFrame(columns=_STATUS_COLUMNS["LLP_Catalog"]).to_excel(buf, index=False, sheet_name="LLP_Catalog")
+    return StreamingResponse(io.BytesIO(buf.getvalue()), media_type=_XLSX,
+                             headers={"Content-Disposition": 'attachment; filename="LLP_catalogue_sample.xlsx"'})
+
+
+def read_llp_catalog(data: bytes, name: str, engine_type: str = "") -> dict:
+    if name.lower().endswith((".csv", ".txt")):
+        frames = {"csv": pd.read_csv(io.BytesIO(data), sep=None, engine="python")}
+    else:
+        frames = pd.read_excel(io.BytesIO(data), sheet_name=None)
+    best, cols, tab = None, {}, ""
+    for n, df in frames.items():
+        for skip in range(0, 6):                 # header may sit under a title block
+            d = df if skip == 0 else pd.read_excel(io.BytesIO(data), sheet_name=n, skiprows=skip) if not name.lower().endswith((".csv", ".txt")) else df
+            heads = [(c, str(c).strip().lower()) for c in d.columns]
+            m: dict = {}
+            for k, keys in _CAT_COLS.items():
+                hit = next((c for c, lc in heads if lc in keys and c not in m.values()), None)
+                if hit is None:
+                    hit = next((c for c, lc in heads if c not in m.values() and any(x in lc for x in keys if len(x) > 4)), None)
+                if hit is not None:
+                    m[k] = hit
+            if "LLP_PN" in m and "Life_Limit_Cycles" in m and len(m) > len(cols):
+                best, cols, tab = d, m, n
+            if "LLP_PN" in m:
+                break
+    if best is None:
+        return {"rows": [], "issues": ["No tab with part number and life limit columns was found."]}
+    rows, issues = [], []
+    for _, r in best.iterrows():
+        g = lambda k: r.get(cols[k]) if k in cols else None
+        pn = g("LLP_PN")
+        if pn is None or (not isinstance(pn, str) and pd.isna(pn)) or not str(pn).strip():
+            continue
+        lim = _num_or_none(g("Life_Limit_Cycles"))
+        et = str(engine_type or "").strip() or ("" if g("Engine_Type") is None or (not isinstance(g("Engine_Type"), str) and pd.isna(g("Engine_Type"))) else str(g("Engine_Type")).strip())
+        if not et:
+            issues.append(f"{pn}: no engine type — choose one before saving.")
+        row = {"Engine_Type": et, "LLP_PN": str(pn).strip(), "Life_Limit_Cycles": lim,
+               "Catalog_Price": _num_or_none(g("Catalog_Price"))}
+        for k in ("Description", "Module", "Currency", "Price_Year", "Manufacturer"):
+            v = g(k)
+            if v is not None and not (not isinstance(v, str) and pd.isna(v)) and str(v).strip():
+                row[k] = str(v).strip() if k != "Price_Year" else (_num_or_none(v) and int(_num_or_none(v)))
+        row.setdefault("Currency", "USD")
+        if lim is None:
+            issues.append(f"{pn}: no life limit.")
+        rows.append(row)
+    return {"rows": rows, "sheet": tab, "issues": issues}
+
+
+@router.post("/db/llp-catalog/read")
+async def db_llp_catalog_read(file: UploadFile = File(...), engine_type: str = ""):
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Empty file.")
+    try:
+        return await run_in_threadpool(read_llp_catalog, data, file.filename or "", engine_type)
+    except Exception as e:
+        raise HTTPException(400, f"Could not read the file: {e}")
+
+
+@router.post("/db/llp-catalog/save")
+def db_llp_catalog_save(body: dict = Body(...), reload: bool = True):
+    ctx = _ctx()
+    rows = [r for r in (body.get("rows") or []) if r.get("LLP_PN") and r.get("Engine_Type")]
+    if not rows:
+        raise HTTPException(400, "No rows with an engine type and part number.")
+    out = _after_edit(ctx, _run(get_store().upsert_records, ctx, {"LLP_Catalog": rows}, "llp-catalog"), reload)
+    return {**out, "saved": len(rows)} if isinstance(out, dict) else out
