@@ -666,10 +666,11 @@ def _llps(ds) -> list[dict]:
                 llp_proj[key] = (_date(e.get("Date")), _reason(e.get("Trigger")), _str(e.get("Reason")))
     out = []
     cat = engine.llp_catalog(ds)
+    app_of = engine.unit_application(ds)
     for i, r in reg.reset_index(drop=True).iterrows():
         uid = _str(r.get("Unit_ID"))
         sn = _str(r.get("LLP_SN"))
-        c = engine.catalog_entry(cat, etype.get(uid, ""), r.get("LLP_PN"))
+        c = engine.catalog_entry(cat, etype.get(uid, ""), r.get("LLP_PN"), app_of.get(uid, ""))
         lim = _num(r.get("Limit_Cycles"))
         if not lim and c and c["limit"] == c["limit"]:
             lim = c["limit"]

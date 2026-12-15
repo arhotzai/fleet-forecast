@@ -1,16 +1,17 @@
 -- LLP catalogue (2026-12-15): one workbook table + erase_tenant() covering it.
 -- Idempotent (if not exists / drop … if exists / create or replace): safe to run again.
---   LLP_Catalog  (key: Engine_Type, LLP_PN) — manufacturer life limits and catalogue prices of LLPs
+--   LLP_Catalog  (key: Engine_Type, LLP_PN, Application) — manufacturer life limits and catalogue prices of LLPs
 
--- LLP_Catalog  (key: Engine_Type, LLP_PN)
+-- LLP_Catalog  (key: Engine_Type, LLP_PN, Application)
 create table if not exists public.wb_llp_catalog (
   tenant_id uuid not null references public.tenants(id) on delete cascade,
   k_engine_type text not null default '',
   k_llp_pn text not null default '',
+  k_application text not null default '',
   row_no integer not null default 0,
   data jsonb not null default '{}'::jsonb,
   updated_at timestamptz not null default now(),
-  primary key (tenant_id, k_engine_type, k_llp_pn)
+  primary key (tenant_id, k_engine_type, k_llp_pn, k_application)
 );
 create index if not exists wb_llp_catalog_order_idx on public.wb_llp_catalog(tenant_id, row_no);
 drop trigger if exists wb_llp_catalog_updated_at on public.wb_llp_catalog;

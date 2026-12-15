@@ -271,21 +271,50 @@ def llp_catalog(ds) -> dict:
         e["price"] = None if np.isnan(p) else float(p)
         d = r.get("Description")
         e["desc"] = d.strip() if isinstance(d, str) and d.strip() else None
-        out["by_type"][(et, pn)] = e
+        a = r.get("Application")
+        e["app"] = str(a).strip().upper() if isinstance(a, str) and a.strip() else ""
+        out["by_type"].setdefault((et, pn), []).append(e)
         out["by_pn"].setdefault(pn, []).append(e)
     return out
 
 
-def catalog_entry(cat: dict, unit_type, pn) -> dict | None:
-    """The catalogue row of a part: same engine type first, else the only row with that P/N."""
+def catalog_entry(cat: dict, unit_type, pn, application="") -> dict | None:
+    """The catalogue row of a part. Rows: same engine type first, else every row with that P/N
+    (only if they are all one engine type). Among them: the row for the engine's application
+    (aircraft type / thrust, e.g. A321neo), else the row with no application, else the only row."""
     p = str(pn or "").strip().upper()
     if not p:
         return None
-    e = cat["by_type"].get((str(unit_type or "").strip().upper(), p))
-    if e is None:
+    rows = cat["by_type"].get((str(unit_type or "").strip().upper(), p))
+    if not rows:
         rows = cat["by_pn"].get(p) or []
-        e = rows[0] if len(rows) == 1 else None
-    return e
+        if len({r["type"] for r in rows}) > 1:
+            return None
+    if not rows:
+        return None
+    app = str(application or "").strip().upper()
+    hit = [r for r in rows if app and r.get("app") == app]
+    hit = hit or [r for r in rows if not r.get("app")]
+    hit = hit or (rows if len(rows) == 1 else [])
+    if not hit and app:      # A321neo vs A321NEO-LR, PW1133G vs PW1133G-JM: loose match
+        hit = [r for r in rows if r.get("app") and (r["app"] in app or app in r["app"])]
+    return hit[0] if hit else None
+
+
+def unit_application(ds) -> dict:
+    """Engine / APU serial → the aircraft type it is on now (Fleet: LHENG_ESN / RHENG_ESN / APU_SN)."""
+    out: dict = {}
+    fleet = ds.get("Fleet") if hasattr(ds, "get") else None
+    if fleet is None or fleet.empty:
+        return out
+    for _, r in fleet.iterrows():
+        fam = r.get("Aircraft_Family")
+        fam = str(fam).strip() if isinstance(fam, str) else ""
+        for col in ("LHENG_ESN", "RHENG_ESN", "APU_SN"):
+            u = r.get(col) if col in fleet.columns else None
+            if isinstance(u, str) and u.strip():
+                out[u.strip()] = fam
+    return out
 
 
 def _within_soft(e, annual_fh_i: float, annual_fc_i: float, annual_apuh_i: float = 0.0) -> bool:
@@ -614,12 +643,13 @@ def run(ds: Dataset) -> Projection:
     # LLPs grouped by Unit_ID; the manufacturer's catalogue (LLP_Catalog) gives the life limit
     # when the registry has none, and the catalogue price of each replacement
     cat = llp_catalog(ds)
+    app_of = unit_application(ds)
     llp = ds.get("LLP_Registry")
     llp_by_unit: dict[str, list[dict]] = {}
     if not llp.empty and "Unit_ID" in llp.columns:
         for _, r in llp.iterrows():
             uid = str(r.get("Unit_ID"))
-            c = catalog_entry(cat, unit_type.get(uid, ""), r.get("LLP_PN"))
+            c = catalog_entry(cat, unit_type.get(uid, ""), r.get("LLP_PN"), app_of.get(uid, ""))
             lim = _num(r.get("Limit_Cycles"))
             if np.isnan(lim) and c:
                 lim = c["limit"]

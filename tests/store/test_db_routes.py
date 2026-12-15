@@ -1128,6 +1128,15 @@ def test_llp_catalog_gives_limit_and_price():
     assert e["limit"] == 20000 and e["price"] == 412000 and e["desc"] == "Fan disk"
     assert te.catalog_entry(cat, "OTHER", "338-001")["price"] == 99000      # only one row with that P/N
     assert te.catalog_entry(cat, "OTHER", "2A1234") is None                 # ambiguous across types
+    ds2 = DS({"LLP_Catalog": _pd.DataFrame([
+        {"Engine_Type": "PW1100G-JM", "LLP_PN": "P1", "Application": "A320neo", "Life_Limit_Cycles": 20000},
+        {"Engine_Type": "PW1100G-JM", "LLP_PN": "P1", "Application": "A321neo", "Life_Limit_Cycles": 15000}]),
+        "Fleet": _pd.DataFrame([{"Tail": "SX-NAE", "Aircraft_Family": "A321neo", "LHENG_ESN": "P772829"}])})
+    c2 = te.llp_catalog(ds2)
+    app = te.unit_application(ds2)["P772829"]
+    assert te.catalog_entry(c2, "PW1100G-JM", "P1", app)["limit"] == 15000
+    assert te.catalog_entry(c2, "PW1100G-JM", "P1", "A320neo")["limit"] == 20000
+    assert te.catalog_entry(c2, "PW1100G-JM", "P1", "")  is None             # two limits, aircraft unknown
 
 
 def test_llp_catalog_table_saves(api):
@@ -1153,6 +1162,6 @@ def test_llp_catalog_upload(api):
     assert r.status_code == 200, r.text
     rows = r.json()["rows"]
     assert rows[0] == {"Engine_Type": "V2527-A5", "LLP_PN": "2A1234", "Life_Limit_Cycles": 20000, "Catalog_Price": 412000,
-                       "Description": "Fan disk", "Currency": "USD"}
+                       "Application": "", "Description": "Fan disk", "Currency": "USD"}
     assert c.post("/db/llp-catalog/save", json={"rows": rows}, headers=as_("A")).json()["saved"] == 2
     assert len(c.get("/db/table/LLP_Catalog", headers=as_("A")).json()["rows"]) == 2
