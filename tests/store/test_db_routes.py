@@ -1252,3 +1252,11 @@ def test_delete_one_rate(api):
     after = c.get("/db/table/Lease_Events", headers=as_("A")).json()["rows"]
     assert not any(r["Lease_ID"] == "3714" and r["Event_ID"] == "PRSV" for r in after)
     assert not any(r["Lease_ID"] == "3714" and r["Event_ID"] == "PRSV" for r in c.get("/db/table/Rate_History", headers=as_("A")).json()["rows"])
+
+
+def test_llp_rate_preview_endpoint():
+    from fleet_erp.technical import engine as tech
+    parts = [{"pn": "PA", "sn": "1", "price": 400000.0, "limit": 20000.0, "currency": "USD"}]
+    r = tech.llp_rate(parts, "20")
+    assert r["total"] == 25.0 and r["parts"][0]["life"] == 16000.0 and r["parts"][0]["weight"] == 1.0
+    assert tech.llp_rate([{"pn": "PB", "sn": "2", "price": None, "limit": 100.0}])["missing"] == ["2"]

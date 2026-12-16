@@ -346,3 +346,42 @@ def test_unit_rate_replaces_the_all_engines_rate_for_that_engine():
     acc = _lines(fe.run(ds, proj), "MR_ACCRUAL")
     by = acc.groupby("unit_id")["amount"].sum().to_dict()
     assert by == {"E1": 900.0, "E2": 300.0}
+
+
+def _llp_ds(params, rate=None, method="FLAT"):
+    return _ds(Config=_cfg("2024-12-31"),
+               Leases=[{**LEASE, "Delivery_Date": "2025-01-01", "Redelivery_Date": "2025-12-31"}],
+               LLP_Registry=[{"Unit_ID": "E-1", "LLP_PN": "PA", "LLP_SN": "1", "SLSV": 0},
+                             {"Unit_ID": "E-1", "LLP_PN": "PB", "LLP_SN": "2", "SLSV": 0}],
+               LLP_Catalog=[{"Engine_Type": "X", "LLP_PN": "PA", "Life_Limit_Cycles": 20000, "Catalog_Price": 400000, "Currency": "USD"},
+                            {"Engine_Type": "X", "LLP_PN": "PB", "Life_Limit_Cycles": 10000, "Catalog_Price": 100000, "Currency": "USD"}],
+               Lease_Events=[{"Lease_ID": "L1", "Event_ID": "LLP", "Payment_Type": "MR", "Method": method, "Basis": "MONTH",
+                              "Rate": rate, "Reimbursable": "Yes", "Params": params}])
+
+
+def _llp_proj(cost=100000):
+    ev = pd.DataFrame([{"Date": pd.Timestamp("2025-06-15"), "Unit_ID": "E-1", "Tail": "SPARE", "Event_ID": "LLP_1",
+                        "Event": "LLP Disk A (1)", "Trigger": "LLP_REPLACEMENT", "Est_Cost": cost}])
+    return SimpleNamespace(events=ev, unit_series=[], dates=[])
+
+
+def test_llp_rate_from_catalogue_with_stub_life():
+    df = fe.run(_llp_ds('{"llp_source": "catalog", "stub_pct": 20}'), _llp_proj())
+    acc = _lines(df, "MR_ACCRUAL")
+    assert set(acc["rate"].round(4)) == {37.5}          # 400k/(20k×0.8) + 100k/(10k×0.8)
+
+
+def test_llp_per_llp_reserve_claims_only_that_parts_share():
+    df = fe.run(_llp_ds('{"llp_reserve": "per_llp"}', rate=10000), _llp_proj())
+    claim = _lines(df, "MR_CLAIM")
+    assert len(claim) == 1 and claim.iloc[0]["month"] == pd.Timestamp("2025-06-01")
+    assert claim.iloc[0]["amount"] == pytest.approx(-40000.0)       # 2/3 of the 60k collected by June
+    assert "Disk A" in claim.iloc[0]["note"]
+
+
+def test_llp_pooled_reserve_claims_the_cost_from_the_whole_balance():
+    df = fe.run(_llp_ds('{"llp_reserve": "pooled"}', rate=10000), _llp_proj(cost=50000))
+    claim = _lines(df, "MR_CLAIM")
+    assert list(claim["amount"]) == [-50000.0]
+    bal = _lines(df, "MR_BALANCE")
+    assert bal[bal["month"] == pd.Timestamp("2025-06-01")].iloc[-1]["amount"] == 10000.0

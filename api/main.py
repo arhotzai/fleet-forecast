@@ -656,6 +656,18 @@ def _life_used(cat, c, r, flown) -> dict:
             "cyclesByAircraft": {k: round(v) for k, v in (flown or {}).items()}}
 
 
+@app.get("/llp-rate")
+def llp_rate_preview(units: str = "", stub: str = ""):
+    """LLP rate per cycle from the catalogue, per engine / APU: each LLP's price ÷ (limit × (1 − stub %))
+    and the total. units = comma-separated serials (blank: every unit with LLPs)."""
+    ds = _ds()
+    if ds is None:
+        return {"units": []}
+    parts = engine.llp_parts(ds)
+    want = [u.strip() for u in units.split(",") if u.strip()] or sorted(parts)
+    return {"units": [{"unit_id": u, **engine.llp_rate(parts[u], stub or None)} for u in want if parts.get(u)]}
+
+
 def _llps(ds) -> list[dict]:
     reg = ds.get("LLP_Registry")
     comp = ds.get("Components")

@@ -971,3 +971,51 @@ def _build_aircraft_frames(out_series, util_map, dates, fleet):
             data[f"{col} SLSV"] = np.round(s["series"], 1)
         frames[tail] = pd.DataFrame(data)
     return frames
+
+
+def llp_parts(ds) -> dict:
+    """Engine / APU serial → its LLPs (LLP_Registry) with life limit (registry, else catalogue) and
+    catalogue price — the parts an LLP rate is built from."""
+    llp = ds.get("LLP_Registry") if hasattr(ds, "get") else None
+    out: dict = {}
+    if llp is None or llp.empty or "Unit_ID" not in llp.columns:
+        return out
+    cat, app_of, ut = llp_catalog(ds), unit_application(ds), _unit_types(ds)
+    for _, r in llp.iterrows():
+        uid = str(r.get("Unit_ID") or "").strip()
+        if not uid or uid.lower() == "nan":
+            continue
+        c = catalog_entry(cat, ut.get(uid, ""), r.get("LLP_PN"), app_of.get(uid, ""))
+        lim = _num(r.get("Limit_Cycles"))
+        if np.isnan(lim) and c:
+            lim = c["limit"]
+        desc = r.get("Description") if "Description" in llp.columns else None
+        if not (isinstance(desc, str) and desc.strip()):
+            desc = c.get("desc") if c else None
+        sn = r.get("LLP_SN")
+        out.setdefault(uid, []).append({
+            "pn": str(r.get("LLP_PN") or ""), "sn": "" if sn is None or (not isinstance(sn, str) and pd.isna(sn)) else str(sn),
+            "desc": desc if isinstance(desc, str) and desc.strip() else None,
+            "limit": None if lim is None or np.isnan(lim) else float(lim),
+            "price": c["price"] if c else None, "currency": c["currency"] if c else None,
+        })
+    return out
+
+
+def llp_rate(parts: list[dict], stub_pct=None) -> dict:
+    """Catalogue LLP rate per cycle: Σ price ÷ (limit × (1 − stub %)) over the parts with both a
+    price and a limit; each part's own rate and share (weight) of the total."""
+    s = _num(stub_pct)
+    k = 1.0 - (0.0 if np.isnan(s) else s) / 100.0
+    rows, total = [], 0.0
+    for p in parts:
+        ok = p.get("price") is not None and p.get("limit") and k > 0
+        life = p["limit"] * k if ok else None
+        rate = p["price"] / life if ok else None
+        total += rate or 0.0
+        rows.append({**p, "life": None if life is None else round(life, 1), "rate": rate})
+    for r in rows:
+        r["weight"] = (r["rate"] / total) if (r["rate"] and total) else 0.0
+        r["rate"] = None if r["rate"] is None else round(r["rate"], 4)
+    return {"parts": rows, "total": round(total, 4),
+            "missing": [r["sn"] or r["pn"] for r in rows if r["rate"] is None]}

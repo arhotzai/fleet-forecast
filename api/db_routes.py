@@ -392,7 +392,7 @@ _EVENT_EDITABLE = {"Payment_Type", "Method", "Basis", "Rate", "Rate_Start_Date",
                    "Adjustment_Method", "Adjustment_Date"}
 _PARAM_EDITABLE = {"reimbursement", "event_cost", "event_cost_escalation_pct", "event_cost_date", "lessor_contribution",
                    "lessor_contribution_escalated", "ratio_lookup", "initial_ratio",
-                   "running_rate", "running_rate_date"}
+                   "running_rate", "running_rate_date", "llp_source", "llp_reserve", "stub_pct"}
 
 
 @router.post("/db/rates/{lease_id}/event")

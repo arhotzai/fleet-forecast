@@ -337,10 +337,10 @@ def _load(ds, fm: FinanceModel) -> None:
             issues.append(("WARNING", f"{where}: method {mid} needs a Rate_Table_ID — skipped."))
             continue
         rate = _n(r.get("Rate"))
-        if mid == "FLAT" and rate is None:
+        if mid == "FLAT" and rate is None and '"catalog"' not in str(r.get("Params") or "").replace(" ", "").lower():
             issues.append(("WARNING", f"{where}: FLAT needs a Rate — skipped."))
             continue
-        if mid == "FLAT" and rate < 0:
+        if mid == "FLAT" and rate is not None and rate < 0:
             issues.append(("WARNING", f"{where}: negative Rate — skipped."))
             continue
         if tid:

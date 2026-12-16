@@ -150,6 +150,8 @@ class _Ctx:
         from fleet_erp.technical import engine as tech
         self.fm = fm
         self.proj = proj
+        self.ds = ds
+        self._llp_parts = None
         cfg = tech._config(ds)
         d = pd.to_datetime(cfg.get("As_Of_Date"), errors="coerce")
         self.as_of = (pd.Timestamp.today() if pd.isna(d) else pd.Timestamp(d)).normalize()
@@ -282,6 +284,34 @@ class _Ctx:
             vals = [c for (u, e, mm), c in self._costs.items() if u == uid and e.startswith("LLP_") and mm == m]
             return sum(vals) if vals else None
         return self._costs.get((uid, eid, m))
+
+    def llp_parts(self) -> dict:
+        if self._llp_parts is None:
+            from fleet_erp.technical import engine as tech
+            try:
+                self._llp_parts = tech.llp_parts(self.ds)
+            except Exception:
+                self._llp_parts = {}
+        return self._llp_parts
+
+    def llp_replacements(self, uid: str, m: pd.Timestamp, hist: bool) -> list[dict]:
+        """LLPs of one engine / APU replaced in month m: Event_History (history) or the projection."""
+        out = []
+        if hist:
+            for (u, e), months in self._visits.items():
+                if u == uid and e.upper().startswith("LLP_") and m in months:
+                    out.append({"event_id": e, "name": e, "cost": self._costs.get((u, e, m)), "actual": True})
+            return out
+        ev = getattr(self.proj, "events", None)
+        if ev is None or ev.empty or "Unit_ID" not in ev.columns:
+            return out
+        for _, r in ev.iterrows():
+            e = str(r.get("Event_ID"))
+            if str(r.get("Unit_ID")) == uid and e.upper().startswith("LLP_") and _ms(r.get("Date")) == m:
+                c = r.get("Est_Cost") if "Est_Cost" in ev.columns else None
+                out.append({"event_id": e, "name": str(r.get("Event") or e),
+                            "cost": None if c is None or pd.isna(c) else float(c), "actual": False})
+        return out
 
     def units_on(self, tail: str) -> set:
         """Unit serials projected on an aircraft (engines, APU, landing gear …)."""
@@ -709,6 +739,32 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
     periods = _periods(lease, ctx)
     key = f"{lid}|{eid}|{uid}"
 
+    # LLP rate (docs: Params llp_source "catalog" → Σ catalogue price ÷ (limit × (1 − stub %)) of the
+    # unit's LLPs; llp_reserve "per_llp" | "pooled" → a replacement draws its own cost)
+    p0 = lev0["params"] or {}
+    llp_src = str(p0.get("llp_source") or "").lower() if eid.upper() == "LLP" else ""
+    llp_use = str(p0.get("llp_reserve") or "").lower() if eid.upper() == "LLP" else ""
+    llp = None
+    if llp_src or llp_use:
+        from fleet_erp.technical import engine as tech
+        llp = tech.llp_rate(ctx.llp_parts().get(uid, []), p0.get("stub_pct"))
+        if llp["missing"]:
+            issues.append(("WARNING", f"Lease {lid} LLP {uid}: no catalogue price or limit for "
+                                      f"{', '.join(llp['missing'])} — left out of the LLP rate."))
+        other = {x["currency"] for x in llp["parts"] if x.get("currency") and x["currency"] != lease["currency"]}
+        if other:
+            issues.append(("WARNING", f"Lease {lid} LLP {uid}: catalogue prices in {', '.join(sorted(other))}, "
+                                      f"the rate is in {lease['currency']} — no conversion made."))
+    if llp_src == "catalog":
+        if not llp["total"]:
+            issues.append(("WARNING", f"Lease {lid} LLP {uid}: no LLPs with a catalogue price and limit — "
+                                      "no LLP rate."))
+            return []
+        levs = [{**v, "method": "FLAT", "rate": llp["total"], "rate_table_id": None} for v in levs]
+        lev0 = levs[0]
+    llp_w = {str(x["sn"]): x["weight"] for x in (llp["parts"] if llp else [])}
+    llp_claimed: dict[str, float] = {}
+
     # ── 1. start point ──
     obs = [o for o in _rows_for([o for o in fm.opening_balances if o["lease_id"] == lid
                                  and o["event_id"] == eid], lev_unit, uid, n_units)]
@@ -949,7 +1005,38 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                                  period_no=pno, balance_after=r2(bal),
                                  note="lessor contribution at first shop visit" + (" (escalated)" if esc else " (fixed)")
                                  + (f"; {cost_src} {r2(cost):.2f}" if cost is not None else "")))
-            if v["reimbursable"] and bal > 0:
+            if llp_use and v["reimbursable"]:
+                room = bal if v["cap"] is None else min(bal, v["cap"])
+                for rp in ctx.llp_replacements(uid, m, hist):
+                    sn = rp["event_id"][4:]
+                    cost = rp["cost"]
+                    if cost is None:
+                        pr = next((x["price"] for x in (llp["parts"] if llp else []) if str(x["sn"]) == sn), None)
+                        cost = pr
+                    if cost is None:
+                        issues.append(("WARNING", f"Lease {lid} LLP {uid}: no cost for {rp['name']} ({m:%Y-%m}) — not claimed."))
+                        continue
+                    if not rp["actual"]:
+                        cost = cost * _factor(v, lease, m)           # catalogue price, escalated like the rate
+                    w = llp_w.get(sn)
+                    if llp_use == "per_llp" and w is not None:
+                        share = max(w * (bal + sum(llp_claimed.values())) - llp_claimed.get(sn, 0.0), 0.0)
+                        claim = min(cost, share, room, max(bal, 0.0))
+                        why = f"its own share {r2(share):,.2f}"
+                    else:
+                        claim = min(cost, room, max(bal, 0.0))
+                        why = f"engine LLP reserve {r2(bal):,.2f}"
+                    if claim <= 0:
+                        continue
+                    bal -= claim
+                    room -= claim
+                    llp_claimed[sn] = llp_claimed.get(sn, 0.0) + claim
+                    out.append(_line(lease, uid, eid, month=m, type="MR_CLAIM", amount=r2(-claim),
+                                     source=src, period_no=pno, balance_after=r2(bal),
+                                     note=f"claim at replacement of {rp['name']}"
+                                          + (" (Event_History)" if hist else " (projected)")
+                                          + f"; cost {r2(cost):,.2f}, from {why}"))
+            elif v["reimbursable"] and bal > 0:
                 claim = bal if v["cap"] is None else min(bal, v["cap"])
                 why = ""
                 if lesser:
