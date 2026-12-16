@@ -1015,7 +1015,7 @@ def test_utilisation_upload_template_read_save(api):
     assert r.status_code == 200
     tpl = pd.read_excel(_io.BytesIO(r.content))
     assert list(tpl.columns) == ["Tail / Serial", "From", "To", "FH", "FC", "TSN", "CSN"]
-    assert len(tpl) > 0 and tpl["FH"].isna().all()
+    assert 0 < len(tpl) <= 3 and tpl["FH"].notna().all()
     from api import db_routes as _dbr
     unit = next(u["Unit"] for u in _dbr._util_units(_dbr.Principal(USERS["A"][0], USERS["A"][1])) if u["Kind"] == "Engine")
     # a workbook with another tab first: the utilisation tab is found
@@ -1303,3 +1303,18 @@ def test_llp_catalog_price_years_kept_per_part(api):
     saved = c.get("/db/table/LLP_Catalog", headers=as_("A")).json()["rows"]
     assert len(saved) == 1 and _json.loads(saved[0]["Price_History"]) == {"2025": 500000.0, "2026": 520000.0, "2027": 545000.0}
     assert float(saved[0]["Catalog_Price"]) == 545000.0
+
+
+def test_every_upload_tab_has_a_sample_with_rows_the_reader_accepts(api):
+    from api.db_routes import read_llp_catalog, read_llp_registry, read_thrust_map, read_engine_log
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    for path, reader, key in (("/db/llp-catalog/template", read_llp_catalog, "rows"), ("/db/llp-registry/template", read_llp_registry, "rows"),
+                              ("/db/thrust-map/template", read_thrust_map, "rows"), ("/db/engines/template", read_engine_log, "movements")):
+        r = c.get(path, headers=as_("A"))
+        assert r.status_code == 200, path
+        got = reader(r.content, "sample.xlsx", {"SX-ABC": "SX-ABC", "SX-ABD": "SX-ABD", "ABC": "SX-ABC", "ABD": "SX-ABD"}) if reader is read_engine_log else reader(r.content, "sample.xlsx")
+        assert len(got[key]) >= 2, (path, got)
+    for path in ("/db/utilisation/template", "/db/derate/template"):
+        df = pd.read_excel(__import__("io").BytesIO(c.get(path, headers=as_("A")).content))
+        assert 2 <= len(df) <= 3, path

@@ -1362,9 +1362,10 @@ def _util_units(ctx) -> list[dict]:
 def db_utilisation_template():
     """Sample utilisation file: one row per aircraft, engine and APU of the database, figures blank."""
     ctx = _ctx()
-    units = _util_units(ctx)
-    df = pd.DataFrame([{"Tail / Serial": u["Unit"], "From": None, "To": None,
-                        "FH": None, "FC": None, "TSN": None, "CSN": None} for u in units], columns=_UTIL_HEAD)
+    units = [u["Unit"] for u in _util_units(ctx)][:3] or ["SX-ABC", "V10001", "P-1001"]
+    ex = [(310.5, 142, 41250.5, 19820), (305.0, 140, 38110.0, 17405), (295.0, 160, 21030.0, 30210)]
+    df = pd.DataFrame([{"Tail / Serial": u, "From": "2026-10-01", "To": "2026-10-31", "FH": fh, "FC": fc, "TSN": tsn, "CSN": csn}
+                       for u, (fh, fc, tsn, csn) in zip(units, ex)], columns=_UTIL_HEAD)
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         df.to_excel(xw, sheet_name="Utilisation", index=False)
@@ -1535,9 +1536,9 @@ _DERATE_COLS = {"Unit": _UTIL_COLS["Unit"], "From": _UTIL_COLS["From"], "To": _U
 def db_derate_template():
     """Sample derate file: one row per engine of the database, figures blank."""
     ctx = _ctx()
-    units = [u for u in _util_units(ctx) if u["Kind"] == "Engine"]
-    df = pd.DataFrame([{"Tail / Serial": u["Unit"], "From": None, "To": None, "Average derate %": None} for u in units],
-                      columns=_DERATE_HEAD)
+    units = [u["Unit"] for u in _util_units(ctx) if u["Kind"] == "Engine"][:2] or ["V10001", "V10002"]
+    df = pd.DataFrame([{"Tail / Serial": u, "From": "2026-10-01", "To": "2026-10-31", "Average derate %": d}
+                       for u, d in zip(units, (12.5, 10.0))], columns=_DERATE_HEAD)
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         df.to_excel(xw, sheet_name="Derate", index=False)
@@ -1829,7 +1830,14 @@ _CAT_COLS = {"Engine_Type": ("engine type", "engine model", "engine_type", "mode
 def db_llp_catalog_template():
     from fleet_erp.store.schema import _STATUS_COLUMNS
     buf = io.BytesIO()
-    pd.DataFrame(columns=_STATUS_COLUMNS["LLP_Catalog"]).to_excel(buf, index=False, sheet_name="LLP_Catalog")
+    pd.DataFrame([
+        {"Engine_Type": "V2500-A5", "LLP_PN": "PN-0001", "Thrust": "", "Description": "Fan disk", "Life_Limit_Cycles": 20000,
+         "Catalog_Price": 520000, "Currency": "USD", "Price_Year": 2026, "Manufacturer": "IAE", "Notes": "Example — replace"},
+        {"Engine_Type": "V2500-A5", "LLP_PN": "PN-0001", "Thrust": "", "Description": "Fan disk", "Life_Limit_Cycles": 20000,
+         "Catalog_Price": 548600, "Currency": "USD", "Price_Year": 2027, "Manufacturer": "IAE", "Notes": "Same part, next year's price"},
+        {"Engine_Type": "PW1100G-JM", "LLP_PN": "PN-0101", "Thrust": "33K", "Description": "HPT stage 1 disk", "Life_Limit_Cycles": 15000,
+         "Catalog_Price": 690000, "Currency": "USD", "Price_Year": 2026, "Manufacturer": "Pratt & Whitney", "Notes": "Limit for the 33K thrust"},
+    ], columns=[c for c in _STATUS_COLUMNS["LLP_Catalog"] if c != "Price_History"]).to_excel(buf, index=False, sheet_name="LLP_Catalog")
     return StreamingResponse(io.BytesIO(buf.getvalue()), media_type=_XLSX,
                              headers={"Content-Disposition": 'attachment; filename="LLP_catalogue_sample.xlsx"'})
 
@@ -2040,7 +2048,11 @@ _REG_COLS = {"Unit_ID": ("unit_id", "esn", "engine serial", "engine s/n", "engin
 @router.get("/db/llp-registry/template")
 def db_llp_registry_template():
     buf = io.BytesIO()
-    pd.DataFrame(columns=["Engine_SN", "LLP_PN", "LLP_SN", "Description", "CSN", "Life_Limit", "Cycles_Remaining"]).to_excel(
+    pd.DataFrame([
+        {"Engine_SN": "V10001", "LLP_PN": "PN-0001", "LLP_SN": "SN-0001", "Description": "Fan disk", "CSN": 14200, "Life_Limit": 20000, "Cycles_Remaining": 5800},
+        {"Engine_SN": "V10001", "LLP_PN": "PN-0002", "LLP_SN": "SN-0002", "Description": "HPT stage 1 disk", "CSN": 19350, "Life_Limit": 20000, "Cycles_Remaining": 650},
+        {"Engine_SN": "V10002", "LLP_PN": "PN-0001", "LLP_SN": "SN-0003", "Description": "Fan disk", "CSN": 8100, "Life_Limit": None, "Cycles_Remaining": None},
+    ], columns=["Engine_SN", "LLP_PN", "LLP_SN", "Description", "CSN", "Life_Limit", "Cycles_Remaining"]).to_excel(
         buf, index=False, sheet_name="LLP_Registry")
     return StreamingResponse(io.BytesIO(buf.getvalue()), media_type=_XLSX,
                              headers={"Content-Disposition": 'attachment; filename="LLP_registry_sample.xlsx"'})
@@ -2125,3 +2137,25 @@ def db_llp_registry_save(body: dict = Body(...), reload: bool = True):
             _run(st.table_delete_where, ctx, "LLP_Registry", old)
     out = _after_edit(ctx, _run(st.upsert_records, ctx, {"LLP_Registry": rows}, "llp-registry"), reload)
     return {**out, "saved": len(rows), "removed": removed} if isinstance(out, dict) else out
+
+
+@router.get("/db/thrust-map/template")
+def db_thrust_map_template():
+    buf = io.BytesIO()
+    pd.DataFrame([{"Aircraft_Type": "A320neo", "Engine_Type": "PW1100G-JM", "Thrust": "27K", "Notes": "Example — replace"},
+                  {"Aircraft_Type": "A321neo", "Engine_Type": "PW1100G-JM", "Thrust": "33K", "Notes": ""},
+                  {"Aircraft_Type": "A320ceo", "Engine_Type": "V2500-A5", "Thrust": "27K", "Notes": ""}],
+                 columns=["Aircraft_Type", "Engine_Type", "Thrust", "Notes"]).to_excel(buf, index=False, sheet_name="Thrust_Map")
+    return StreamingResponse(io.BytesIO(buf.getvalue()), media_type=_XLSX,
+                             headers={"Content-Disposition": 'attachment; filename="thrust_map_sample.xlsx"'})
+
+
+@router.get("/db/engines/template")
+def db_engines_template():
+    buf = io.BytesIO()
+    pd.DataFrame([{"Date": "2025-03-14", "Booking": "Removal", "SN / BN": "V10001", "A/C": "SX-ABC", "Position": "LH", "TSN": "40210:30", "CSN": 19310, "PartNo": "V2527-A5"},
+                  {"Date": "2025-03-15", "Booking": "Installation", "SN / BN": "V10003", "A/C": "SX-ABC", "Position": "LH", "TSN": "35120:00", "CSN": 16020, "PartNo": "V2527-A5"},
+                  {"Date": "2025-06-02", "Booking": "Installation", "SN / BN": "V10001", "A/C": "SX-ABD", "Position": "RH", "TSN": "40210:30", "CSN": 19310, "PartNo": "V2527-A5"}],
+                 columns=["Date", "Booking", "SN / BN", "A/C", "Position", "TSN", "CSN", "PartNo"]).to_excel(buf, index=False, sheet_name="Engine_Movements")
+    return StreamingResponse(io.BytesIO(buf.getvalue()), media_type=_XLSX,
+                             headers={"Content-Disposition": 'attachment; filename="engines_location_sample.xlsx"'})
