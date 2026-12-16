@@ -434,3 +434,18 @@ def test_llp_catalogue_escalation_steps_once_a_year_whatever_the_frequency(freq)
     assert by[pd.Period("2025-12")] == 30.0          # 400k/20k + 100k/10k
     assert by[pd.Period("2026-01")] == 31.1          # 2026 catalogue: 422k/20k + 100k/10k, from 1 January
     assert by[pd.Period("2026-12")] == 31.1
+
+
+def test_no_flight_mr_while_the_unit_is_in_the_shop():
+    ds = _ds(Config=_cfg("2024-12-31", without_util="No"),
+             Fleet=[{"Tail": "SX-T1", "Aircraft_Family": "A320ceo", "LHENG_ESN": "E1"}],
+             Utilization=[{"Unit_ID": "E1", "Annual_FH": 3650, "Annual_FC": 1825}],
+             Leases=[{**LEASE, "Asset_Kind": "AIRCRAFT", "Asset_ID": "SX-T1", "Delivery_Date": "2025-01-01", "Redelivery_Date": "2025-06-30"}],
+             Lease_Events=[{"Lease_ID": "L1", "Event_ID": "PRSV", "Unit_ID": "E1", "Payment_Type": "MR", "Method": "FLAT", "Basis": "FH", "Rate": 100}])
+    dates = list(pd.date_range("2024-12-31", periods=8, freq="ME"))
+    ev = pd.DataFrame([{"Date": pd.Timestamp("2025-02-28"), "Unit_ID": "E1", "Unit_Kind": "ENGINE", "Tail": "SX-T1",
+                        "Event_ID": "PRSV", "Trigger": "LIMIT", "TAT_Days": 32, "Return_Date": pd.Timestamp("2025-04-01")}])
+    df = fe.run(ds, SimpleNamespace(events=ev, unit_series=[{"tail": "SX-T1", "unit_id": "E1", "event_id": "PRSV"}], dates=dates))
+    acc = _lines(df, "MR_ACCRUAL").set_index("month")["units"]
+    assert acc[pd.Timestamp("2025-03-01")] == 0.0                     # all of March in the shop
+    assert acc[pd.Timestamp("2025-04-01")] > 0

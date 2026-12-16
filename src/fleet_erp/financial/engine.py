@@ -260,6 +260,32 @@ class _Ctx:
             if vals:
                 self.derate_last12[uid] = float(np.mean(vals))
 
+    def off_share(self, uid: str, m: pd.Timestamp) -> float:
+        """Share of month m the unit spends in the shop (projected events with TAT_Days): its own
+        events, and airframe events of the aircraft it is on (aircraft on the ground)."""
+        if not hasattr(self, "_off"):
+            from fleet_erp.technical import engine as tech
+            self._off = {}
+            ev = getattr(self.proj, "events", None)
+            if ev is not None and not ev.empty and "TAT_Days" in ev.columns:
+                for _, e in ev[pd.to_numeric(ev["TAT_Days"], errors="coerce").fillna(0) > 0].iterrows():
+                    s0 = pd.Timestamp(e["Date"]).normalize()
+                    s1 = s0 + pd.Timedelta(days=int(e["TAT_Days"]))
+                    keys = [str(e.get("Unit_ID"))]
+                    if str(e.get("Unit_Kind")) == "AIRFRAME":
+                        keys.append("TAIL:" + str(e.get("Tail")))
+                    for k in keys:
+                        self._off.setdefault(k, []).append((s0, s1))
+        ms, me = m, m + pd.offsets.MonthBegin(1)
+        days = (me - ms).days
+        tail = self.tail_of.get(uid) or uid
+        best = 0.0
+        for s0, s1 in self._off.get(uid, []) + self._off.get("TAIL:" + tail, []):
+            ov = (min(me, s1) - max(ms, s0)).days
+            if ov > 0:
+                best = max(best, ov / days)
+        return min(best, 1.0)
+
     def util(self, uid: str, m: pd.Timestamp):
         """(fh, fc, source, inherited) for one unit/month, or None when no data."""
         tail = self.tail_of.get(uid)
@@ -271,6 +297,9 @@ class _Ctx:
         for k in (uid, tail):
             if k and m in self.proj_util.get(k, {}):
                 fh, fc = self.proj_util[k][m]
+                off = self.off_share(uid, m) if m > self.as_of_month else 0.0
+                if off:                                   # in the shop: no flying, no flight-based MR
+                    fh, fc = fh * (1 - off), fc * (1 - off)
                 if m <= self.as_of_month and self.hist and (uid, m) not in self._warned_missing:
                     self._warned_missing.add((uid, m))
                     self.issues.append(("WARNING", f"{uid}: missing history {m:%Y-%m} — projected "

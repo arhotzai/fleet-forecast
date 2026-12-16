@@ -35,3 +35,26 @@ def test_utilisation_apu_hours_from_ratio_or_own_figure():
         {"Unit_ID": "C", "Annual_FH": 1200, "Annual_FC": 600}])})
     u = te._build_utilisation(ds, dates, pd.Timestamp("2026-12-01"))
     assert round(u["A"].apuh.sum()) == 600 and round(u["B"].apuh.sum()) == 2400 and round(u["C"].apuh.sum()) == 1200
+
+
+def test_tat_freezes_the_unit_and_moves_the_next_visit():
+    dates = list(pd.date_range("2026-12-31", periods=48, freq="ME"))
+    u = te.Utilisation(dates, np.full(48, 300.0), np.full(48, 100.0), np.full(48, 300.0))
+    def run(tat):
+        ev = [{"event_id": "SV", "event_name": "SV", "driver": "FH", "hard_limit": 3000.0, "soft_years": np.nan,
+               "workscope": "HEAVY", "tat": tat}]
+        st = {("E1", "SV"): {"driver": None, "fh": 2900.0, "fc": np.nan, "months": np.nan, "apuh": np.nan,
+                             "fc_counter": np.nan, "redeliv_min": np.nan}}
+        out: list = []
+        te._project_unit("E1", "V2500", "ENGINE", "SX-DVS", "LHENG", ev, u, st, [], [], None, dates, out, [], [])
+        return out
+    a, b = run(None), run(92)                 # 92 days ≈ 3 months in the shop
+    assert a[0]["TAT_Days"] == 0 and b[0]["TAT_Days"] == 92
+    assert pd.Timestamp(b[0]["Return_Date"]) == pd.Timestamp(b[0]["Date"]) + pd.Timedelta(days=92)
+    assert (pd.Timestamp(b[1]["Date"]) - pd.Timestamp(a[1]["Date"])).days >= 85     # the next visit about 3 months later
+
+
+def test_downtime_fraction_by_month():
+    dates = list(pd.date_range("2027-01-31", periods=3, freq="ME"))
+    f = te.downtime_fraction(dates, "2027-01-31", 29)       # 31 Jan → 28 Feb (exclusive 1 Mar)
+    assert round(f[0], 3) == round(1 / 31, 3) and f[1] == 1.0 and f[2] == 0.0

@@ -213,6 +213,23 @@ def _tat(e) -> int:
     return 0 if np.isnan(t) or t < 0 else int(round(t))
 
 
+def downtime_fraction(dates, start, days) -> np.ndarray:
+    """Share of each projection month (dates = month ends) inside [start, start + days)."""
+    n = len(dates)
+    out = np.zeros(n)
+    if not days or days <= 0 or not n:
+        return out
+    s0 = pd.Timestamp(start).normalize()
+    s1 = s0 + pd.Timedelta(days=int(days))
+    for j, d in enumerate(dates):
+        ms = pd.Timestamp(d).normalize().replace(day=1)                   # the calendar month of d
+        me = ms + pd.DateOffset(months=1)
+        ov = (min(me, s1) - max(ms, s0)).days
+        if ov > 0:
+            out[j] = min(1.0, ov / (me - ms).days)
+    return out
+
+
 def _links_by_type(ds: Dataset) -> dict[str, list[tuple[str, str, str]]]:
     """{Unit_Type: [(source_event, target_event, link_type)]} from Event_Links."""
     out: dict[str, list[tuple[str, str, str]]] = {}
@@ -530,6 +547,12 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
         fc[0] = 0.0
         apuh[0] = 0.0
     have_util = util is not None
+    # an aircraft on the ground for an airframe event's turnaround time: its engines / APU do not fly
+    if kind != "AIRFRAME" and tail and n:
+        for ev in out_events:
+            if ev.get("Unit_Kind") == "AIRFRAME" and ev.get("Tail") == tail and ev.get("TAT_Days"):
+                k = 1.0 - downtime_fraction(dates, ev["Date"], ev["TAT_Days"])
+                fh, fc, apuh = fh * k, fc * k, apuh * k
 
     # forward 12-month utilisation at each step (for "years remaining" soft tests)
     annual_fh = np.array([fh[i:i + 12].sum() for i in range(n)]) if n else np.zeros(0)
@@ -637,6 +660,12 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
                           annual_fh[i], annual_fc[i], date, dates,
                           unit_id, unit_type, kind, tail, position, out_events,
                           annual_apuh_i=annual_apuh[i])
+            # turnaround time: the unit is in the shop — no FH / FC until it is back
+            tat = max([_tat(live[x]) for x in reset_now if x in live] or [0])
+            if tat:
+                k = 1.0 - downtime_fraction(dates, date, tat)
+                k[: i + 1] = 1.0
+                fh, fc, apuh = fh * k, fc * k, apuh * k
 
         # Redelivery condition: at the hand-back month, any event that would be
         # returned with less than its required min-life gets a shop visit so it
