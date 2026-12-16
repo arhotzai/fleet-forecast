@@ -1110,6 +1110,14 @@ def run_full(ds, proj, use_ledger: bool = True) -> FinanceResult:
                     continue
                 try:
                     units = _units_for(lev, lease, proj, issues)
+                    if not lev["unit_id"]:
+                        # an engine with its own rate for this event (Unit_ID set) uses that rate only
+                        own = {k[1] for k, _g in groups if k[0] == lev["event_id"] and k[2] == lev["payment_type"] and k[1]}
+                        skip = [u for u in units if u in own]
+                        if skip:
+                            units = [u for u in units if u not in own]
+                            ctx.issues.append(("INFO", f"Lease {lease['lease_id']} {lev['event_id']}: {', '.join(skip)} "
+                                                       "has its own rate — the all-engines rate does not apply to it."))
                     for uid in units:
                         if lev["payment_type"] == "MR":
                             out += _mr_lines(levs, lease, uid, ctx, issues, n_units=len(units))

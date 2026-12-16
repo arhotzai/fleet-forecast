@@ -332,3 +332,17 @@ def test_rate_in_its_own_currency():
     df = fe.run(ds, _stub_proj())
     acc = _lines(df, "MR_ACCRUAL")
     assert len(acc) == 3 and set(acc["currency"]) == {"EUR"}
+
+
+def test_unit_rate_replaces_the_all_engines_rate_for_that_engine():
+    ds = _ds(Config=_cfg("2024-12-31"),
+             Fleet=[{"Tail": "SX-T1", "Aircraft_Family": "A320ceo", "LHENG_ESN": "E1", "RHENG_ESN": "E2"}],
+             Leases=[{**LEASE, "Asset_Kind": "AIRCRAFT", "Asset_ID": "SX-T1",
+                      "Delivery_Date": "2025-01-01", "Redelivery_Date": "2025-03-31"}],
+             Lease_Events=[{"Lease_ID": "L1", "Event_ID": "PRSV", "Payment_Type": "MR", "Method": "FLAT", "Basis": "MONTH", "Rate": 100},
+                           {"Lease_ID": "L1", "Event_ID": "PRSV", "Unit_ID": "E1", "Payment_Type": "MR", "Method": "FLAT", "Basis": "MONTH", "Rate": 300}])
+    proj = SimpleNamespace(events=pd.DataFrame(columns=["Date", "Unit_ID", "Event_ID", "Trigger"]), dates=[],
+                           unit_series=[{"tail": "SX-T1", "unit_id": "E1", "event_id": "PRSV"}, {"tail": "SX-T1", "unit_id": "E2", "event_id": "PRSV"}])
+    acc = _lines(fe.run(ds, proj), "MR_ACCRUAL")
+    by = acc.groupby("unit_id")["amount"].sum().to_dict()
+    assert by == {"E1": 900.0, "E2": 300.0}
