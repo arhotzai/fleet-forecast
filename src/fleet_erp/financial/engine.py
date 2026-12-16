@@ -276,15 +276,9 @@ class _Ctx:
                         keys.append("TAIL:" + str(e.get("Tail")))
                     for k in keys:
                         self._off.setdefault(k, []).append((s0, s1))
-        ms, me = m, m + pd.offsets.MonthBegin(1)
-        days = (me - ms).days
+        from fleet_erp.technical import engine as tech
         tail = self.tail_of.get(uid) or uid
-        best = 0.0
-        for s0, s1 in self._off.get(uid, []) + self._off.get("TAIL:" + tail, []):
-            ov = (min(me, s1) - max(ms, s0)).days
-            if ov > 0:
-                best = max(best, ov / days)
-        return min(best, 1.0)
+        return tech.off_union(m, m + pd.offsets.MonthBegin(1), self._off.get(uid, []) + self._off.get("TAIL:" + tail, []))
 
     def util(self, uid: str, m: pd.Timestamp):
         """(fh, fc, source, inherited) for one unit/month, or None when no data."""
@@ -323,7 +317,7 @@ class _Ctx:
                 self._llp_parts = {}
         return self._llp_parts
 
-    def llp_replacements(self, uid: str, m: pd.Timestamp, hist: bool) -> list[dict]:
+    def llp_replacements(self, uid: str, m: pd.Timestamp, hist: bool, rd=None) -> list[dict]:
         """LLPs of one engine / APU replaced in month m: Event_History (history) or the projection."""
         out = []
         if hist:
@@ -336,7 +330,8 @@ class _Ctx:
             return out
         for _, r in ev.iterrows():
             e = str(r.get("Event_ID"))
-            if str(r.get("Unit_ID")) == uid and e.upper().startswith("LLP_") and _done(r) == m:
+            late = rd is not None and m == rd and _ms(r.get("Date")) <= rd < _done(r)     # back after redelivery
+            if str(r.get("Unit_ID")) == uid and e.upper().startswith("LLP_") and (_done(r) == m or late):
                 c = r.get("Est_Cost") if "Est_Cost" in ev.columns else None
                 out.append({"event_id": e, "name": str(r.get("Event") or e),
                             "cost": None if c is None or pd.isna(c) else float(c), "actual": False})
@@ -941,6 +936,17 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                 ctx.issues.append(("INFO", f"Lease {lease['lease_id']}: {eid} shop visit of {uid} ({m:%Y-%m}) not "
                                            f"claimed — engine replaced by the lessor (provision {r['provision_id']}); "
                                            "MR keeps accruing."))
+    # a shop visit that starts inside the lease but finishes after redelivery: claimed at redelivery
+    rd = _ms(lease["redelivery"])
+    evp = getattr(ctx.proj, "events", None)
+    if not pool and evp is not None and not evp.empty and "Unit_ID" in evp.columns:
+        sel = evp[evp["Unit_ID"].astype(str) == str(uid)]
+        ids = sel["Event_ID"].astype(str)
+        sel = sel[ids.str.startswith("LLP_")] if eid.upper() == "LLP" else sel[ids == eid]
+        for _, r in sel.iterrows():
+            if _ms(r.get("Date")) <= rd < _done(r):
+                sv.discard(_done(r))
+                sv.add(rd)
     to_reserve = (lev0["params"] or {}).get("adj_to_reserve", True) not in (False, "false", "False", 0, "no", "No")
 
     out: list[dict] = []
@@ -1062,7 +1068,7 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                                  + (f"; {cost_src} {r2(cost):.2f}" if cost is not None else "")))
             if llp_use and v["reimbursable"]:
                 room = bal if v["cap"] is None else min(bal, v["cap"])
-                for rp in ctx.llp_replacements(uid, m, hist):
+                for rp in ctx.llp_replacements(uid, m, hist, rd):
                     sn = rp["event_id"][4:]
                     cost = rp["cost"]
                     if cost is None:

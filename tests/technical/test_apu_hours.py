@@ -58,3 +58,36 @@ def test_downtime_fraction_by_month():
     dates = list(pd.date_range("2027-01-31", periods=3, freq="ME"))
     f = te.downtime_fraction(dates, "2027-01-31", 29)       # 31 Jan → 28 Feb (exclusive 1 Mar)
     assert round(f[0], 3) == round(1 / 31, 3) and f[1] == 1.0 and f[2] == 0.0
+
+
+def _st(**kw):
+    d = {"driver": None, "fh": np.nan, "fc": np.nan, "months": np.nan, "apuh": np.nan, "fc_counter": np.nan, "redeliv_min": np.nan}
+    d.update(kw)
+    return d
+
+
+def test_linked_event_tat_sets_the_downtime():
+    dates = list(pd.date_range("2026-12-31", periods=24, freq="ME"))
+    u = te.Utilisation(dates, np.full(24, 300.0), np.full(24, 100.0), np.zeros(24))
+    ev = [{"event_id": "A", "event_name": "A", "driver": "FH", "hard_limit": 3000.0, "soft_years": np.nan, "workscope": "HEAVY", "tat": 30},
+          {"event_id": "B", "event_name": "B", "driver": "FH", "hard_limit": 20000.0, "soft_years": np.nan, "workscope": "HEAVY", "tat": 90}]
+    out, ser = [], []
+    te._project_unit("E1", "V2500", "ENGINE", "T1", "LHENG", ev, u, {("E1", "A"): _st(fh=2900.0), ("E1", "B"): _st(fh=1000.0)},
+                     [], [("A", "B", "HARD")], None, dates, out, [], ser)
+    s = ser[0]["series"]
+    assert list(np.round(s[1:5], 1)) == [200.0, 200.0, 200.0, 200.0]     # 90 days in the shop: no FH Feb–Apr
+
+
+def test_calendar_check_counts_from_release():
+    dates = list(pd.date_range("2026-12-31", periods=48, freq="ME"))
+    u = te.Utilisation(dates, np.full(48, 300.0), np.full(48, 100.0), np.zeros(48))
+    ev = [{"event_id": "C", "event_name": "C-check", "driver": "CALENDAR_MONTHS", "hard_limit": 24.0, "soft_years": np.nan, "workscope": "HEAVY", "tat": 61}]
+    out: list = []
+    te._project_unit("T1", "A320", "AIRFRAME", "T1", "AIRFRAME", ev, u, {("T1", "C"): _st(months=23.0)}, [], [], None, dates, out, [], [])
+    assert pd.Timestamp(out[1]["Date"]) >= pd.Timestamp("2029-03-31")      # 24 months after release (Apr 2027), not after Jan 2027
+
+
+def test_overlapping_downtimes_count_once():
+    ms, me = pd.Timestamp("2027-06-01"), pd.Timestamp("2027-07-01")
+    iv = [(pd.Timestamp("2027-06-01"), pd.Timestamp("2027-06-16")), (pd.Timestamp("2027-06-10"), pd.Timestamp("2027-06-26"))]
+    assert round(te.off_union(ms, me, iv), 4) == round(25 / 30, 4)

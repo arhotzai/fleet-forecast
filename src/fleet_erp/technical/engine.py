@@ -213,6 +213,31 @@ def _tat(e) -> int:
     return 0 if np.isnan(t) or t < 0 else int(round(t))
 
 
+def off_union(ms, me, intervals) -> float:
+    """Share of [ms, me) covered by the union of [start, end) intervals (overlaps counted once)."""
+    iv = sorted((max(ms, a), min(me, b)) for a, b in intervals if min(me, b) > max(ms, a))
+    tot, cur_a, cur_b = 0, None, None
+    for a, b in iv:
+        if cur_b is None or a > cur_b:
+            if cur_b is not None:
+                tot += (cur_b - cur_a).days
+            cur_a, cur_b = a, b
+        else:
+            cur_b = max(cur_b, b)
+    if cur_b is not None:
+        tot += (cur_b - cur_a).days
+    return min(1.0, tot / max((me - ms).days, 1))
+
+
+def downtime_union(dates, intervals) -> np.ndarray:
+    """Share of each projection month in the shop, for several (start, end) intervals."""
+    out = np.zeros(len(dates))
+    for j, d in enumerate(dates):
+        ms = pd.Timestamp(d).normalize().replace(day=1)
+        out[j] = off_union(ms, ms + pd.DateOffset(months=1), intervals)
+    return out
+
+
 def downtime_fraction(dates, start, days) -> np.ndarray:
     """Share of each projection month (dates = month ends) inside [start, start + days)."""
     n = len(dates)
@@ -547,12 +572,18 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
         fc[0] = 0.0
         apuh[0] = 0.0
     have_util = util is not None
-    # an aircraft on the ground for an airframe event's turnaround time: its engines / APU do not fly
+    # downtime intervals (start, end): the aircraft on the ground for an airframe event's turnaround
+    # time (every other unit on that tail stops too), and this unit's own shop visits
+    fh0, fc0, apuh0 = fh.copy(), fc.copy(), apuh.copy()
+    off: list = []
     if kind != "AIRFRAME" and tail and n:
         for ev in out_events:
             if ev.get("Unit_Kind") == "AIRFRAME" and ev.get("Tail") == tail and ev.get("TAT_Days"):
-                k = 1.0 - downtime_fraction(dates, ev["Date"], ev["TAT_Days"])
-                fh, fc, apuh = fh * k, fc * k, apuh * k
+                a = pd.Timestamp(ev["Date"]).normalize()
+                off.append((a, a + pd.Timedelta(days=int(ev["TAT_Days"]))))
+        if off:
+            k = 1.0 - downtime_union(dates, off)
+            fh, fc, apuh = fh0 * k, fc0 * k, apuh0 * k
 
     # forward 12-month utilisation at each step (for "years remaining" soft tests)
     annual_fh = np.array([fh[i:i + 12].sum() for i in range(n)]) if n else np.zeros(0)
@@ -622,6 +653,10 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
             soft_children.setdefault(link_ev, []).extend(llp_ids)
             for lid in llp_ids:              # bundle LLPs within `thr` years of their limit
                 live[lid]["soft_years"] = thr
+    # an LLP replaced on its own takes the turnaround time of the engine shop visit it links to
+    if llp_rule and llp_ids and llp_rule[0] in live:
+        for lid in llp_ids:
+            live[lid]["tat"] = live[llp_rule[0]].get("tat")
 
     series = {eid: np.zeros(n) for eid in live}   # monthly SLSV snapshot per event
 
@@ -655,17 +690,26 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
             if not np.isnan(lim) and lim > 0 and e["slsv"] >= lim:
                 reset_now.add(eid)
 
+        n_before = len(out_events)
         if reset_now:
             _apply_resets(live, reset_now, hard_children, soft_children,
                           annual_fh[i], annual_fc[i], date, dates,
                           unit_id, unit_type, kind, tail, position, out_events,
                           annual_apuh_i=annual_apuh[i])
-            # turnaround time: the unit is in the shop — no FH / FC until it is back
-            tat = max([_tat(live[x]) for x in reset_now if x in live] or [0])
+            # turnaround time: the unit is in the shop — no FH / FC until it is back. One downtime per
+            # visit: the longest TAT of every event done in it (trigger + linked events + LLPs)
+            done = [ev for ev in out_events[n_before:] if ev.get("Unit_ID") == unit_id]
+            tat = max([int(ev.get("TAT_Days") or 0) for ev in done] or [0])
             if tat:
-                k = 1.0 - downtime_fraction(dates, date, tat)
-                k[: i + 1] = 1.0
-                fh, fc, apuh = fh * k, fc * k, apuh * k
+                a = pd.Timestamp(date).normalize()
+                off.append((a, a + pd.Timedelta(days=tat)))
+                k = 1.0 - downtime_union(dates, off)
+                fh[i + 1:], fc[i + 1:], apuh[i + 1:] = fh0[i + 1:] * k[i + 1:], fc0[i + 1:] * k[i + 1:], apuh0[i + 1:] * k[i + 1:]
+                # a calendar check counts from release, not from the start of the visit
+                for ev in done:
+                    le = live.get(ev.get("Event_ID"))
+                    if le is not None and str(le.get("driver", "")).startswith("CALENDAR"):
+                        le["slsv"] -= tat / (365.25 / 12)
 
         # Redelivery condition: at the hand-back month, any event that would be
         # returned with less than its required min-life gets a shop visit so it
