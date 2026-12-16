@@ -1164,8 +1164,8 @@ def db_claim_check(lease_id: str, event_id: str, date: str, amount: float | None
             days = (m + pd.offsets.MonthBegin(1) - m).days
             balance += float(acc) * d.day / days
             # actual claims entered earlier in the claim month
-            balance += sum(float(c["amount"] or 0) for c in claims if c["date"][:7] == d.strftime("%Y-%m") and c["date"] < date) \
-                if all(_num_ok(c["amount"]) for c in claims) else 0.0
+            balance -= sum(abs(float(c["amount"] or 0)) for c in claims          # claims are stored as positive amounts
+                           if c["date"][:7] == d.strftime("%Y-%m") and c["date"] < date[:10] and _num_ok(c["amount"]))
         from api import main as _m
         ev = getattr(_m.STATE.get("proj"), "events", None)
         if ev is not None and not ev.empty:
