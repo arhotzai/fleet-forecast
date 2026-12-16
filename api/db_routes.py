@@ -1975,3 +1975,102 @@ def db_rates_delete(lease_id: str, event_id: str, unit_id: str = "", reload: boo
         raise HTTPException(404, "No such rate.")
     _run(st.table_delete_where, ctx, "Rate_History", same)
     return _after_edit(ctx, _run(st.table_delete_where, ctx, "Lease_Events", same), reload)
+
+
+_REG_COLS = {"Unit_ID": ("unit_id", "esn", "engine serial", "engine s/n", "engine sn", "engine", "apu serial", "apu s/n", "unit"),
+             "LLP_PN": ("llp_pn", "part number", "part no", "partno", "p/n", "pn"),
+             "LLP_SN": ("llp_sn", "serial number", "serial no", "s/n", "sn", "part serial"),
+             "Description": ("description", "part name", "name", "nomenclature"),
+             "CSN": ("csn", "cycles since new", "cycles used", "slsv", "cycles"),
+             "Limit_Cycles": ("limit_cycles", "life limit", "limit", "cycle limit", "certified life"),
+             "ToGo": ("togo", "to go", "cycles remaining", "remaining", "cycles to go")}
+
+
+@router.get("/db/llp-registry/template")
+def db_llp_registry_template():
+    buf = io.BytesIO()
+    pd.DataFrame(columns=["Engine_SN", "LLP_PN", "LLP_SN", "Description", "CSN", "Life_Limit", "Cycles_Remaining"]).to_excel(
+        buf, index=False, sheet_name="LLP_Registry")
+    return StreamingResponse(io.BytesIO(buf.getvalue()), media_type=_XLSX,
+                             headers={"Content-Disposition": 'attachment; filename="LLP_registry_sample.xlsx"'})
+
+
+def read_llp_registry(data: bytes, name: str, unit_id: str = "") -> dict:
+    """An engine / APU LLP status sheet → LLP_Registry rows (SLSV = cycles used)."""
+    csv = name.lower().endswith((".csv", ".txt"))
+    frames = {"csv": pd.read_csv(io.BytesIO(data), sep=None, engine="python")} if csv else pd.read_excel(io.BytesIO(data), sheet_name=None)
+    best, cols, tab = None, {}, ""
+    for n, df in frames.items():
+        for skip in range(0, 8):                 # header may sit under a title block
+            d = df if skip == 0 or csv else pd.read_excel(io.BytesIO(data), sheet_name=n, skiprows=skip)
+            heads = [(c, str(c).strip().lower()) for c in d.columns]
+            m: dict = {}
+            for k, keys in _REG_COLS.items():
+                hit = next((c for c, lc in heads if lc in keys and c not in m.values()), None)
+                if hit is None:
+                    hit = next((c for c, lc in heads if c not in m.values() and any(x in lc for x in keys if len(x) > 4)), None)
+                if hit is not None:
+                    m[k] = hit
+            if "LLP_PN" in m and len(m) > len(cols):
+                best, cols, tab = d, m, n
+            if "LLP_PN" in m:
+                break
+    if best is None:
+        return {"rows": [], "issues": ["No tab with a part number column was found."]}
+    blank = lambda v: v is None or (not isinstance(v, str) and pd.isna(v)) or not str(v).strip()
+    rows, issues = [], []
+    for _, r in best.iterrows():
+        g = lambda k: r.get(cols[k]) if k in cols else None
+        pn = g("LLP_PN")
+        if blank(pn):
+            continue
+        uid = str(unit_id or "").strip() or ("" if blank(g("Unit_ID")) else str(g("Unit_ID")).strip())
+        sn = "" if blank(g("LLP_SN")) else str(g("LLP_SN")).strip()
+        lim, togo, csn = _num_or_none(g("Limit_Cycles")), _num_or_none(g("ToGo")), _num_or_none(g("CSN"))
+        if csn is None and lim is not None and togo is not None:
+            csn = lim - togo
+        if togo is None and lim is not None and csn is not None:
+            togo = lim - csn
+        if not uid:
+            issues.append(f"{pn}: no engine / APU serial — choose one before saving.")
+        if not sn:
+            issues.append(f"{pn}: no part serial number.")
+        if csn is None:
+            issues.append(f"{pn} {sn}: no cycles used (CSN) — counted as 0.")
+        rows.append({"Unit_ID": uid, "Unit_Kind": "ENGINE", "LLP_PN": str(pn).strip(), "LLP_SN": sn,
+                     "Description": None if blank(g("Description")) else str(g("Description")).strip(),
+                     "Counter": "FC", "Limit_Cycles": lim, "ToGo": togo, "SLSV": csn if csn is not None else 0})
+    return {"rows": rows, "sheet": tab, "issues": issues}
+
+
+@router.post("/db/llp-registry/read")
+async def db_llp_registry_read(file: UploadFile = File(...), unit_id: str = ""):
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Empty file.")
+    try:
+        return await run_in_threadpool(read_llp_registry, data, file.filename or "", unit_id)
+    except Exception as e:
+        raise HTTPException(400, f"Could not read the file: {e}")
+
+
+@router.post("/db/llp-registry/save")
+def db_llp_registry_save(body: dict = Body(...), reload: bool = True):
+    """Save LLP rows; replace=True first removes the engine's LLPs that are not in the file
+    (parts replaced since the last list)."""
+    ctx = _ctx()
+    rows = [r for r in (body.get("rows") or []) if r.get("LLP_PN") and r.get("Unit_ID") and r.get("LLP_SN")]
+    if not rows:
+        raise HTTPException(400, "No rows with an engine / APU serial, part number and serial number.")
+    st = get_store()
+    removed = 0
+    if body.get("replace", True):
+        units = {str(r["Unit_ID"]) for r in rows}
+        keep = {(str(r["Unit_ID"]), str(r["LLP_PN"]), str(r["LLP_SN"])) for r in rows}
+        old = lambda r: str(r.get("Unit_ID") or "") in units and \
+            (str(r.get("Unit_ID") or ""), str(r.get("LLP_PN") or ""), str(r.get("LLP_SN") or "")) not in keep
+        removed = sum(1 for r in _run(st.table_get, ctx, "LLP_Registry")["rows"] if old(r))
+        if removed:
+            _run(st.table_delete_where, ctx, "LLP_Registry", old)
+    out = _after_edit(ctx, _run(st.upsert_records, ctx, {"LLP_Registry": rows}, "llp-registry"), reload)
+    return {**out, "saved": len(rows), "removed": removed} if isinstance(out, dict) else out

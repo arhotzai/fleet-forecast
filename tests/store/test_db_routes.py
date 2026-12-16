@@ -1260,3 +1260,27 @@ def test_llp_rate_preview_endpoint():
     r = tech.llp_rate(parts, "20")
     assert r["total"] == 25.0 and r["parts"][0]["life"] == 16000.0 and r["parts"][0]["weight"] == 1.0
     assert tech.llp_rate([{"pn": "PB", "sn": "2", "price": None, "limit": 100.0}])["missing"] == ["2"]
+
+
+def test_llp_registry_upload_and_replace(api):
+    import io as _io
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    assert c.get("/db/llp-registry/template", headers=as_("A")).status_code == 200
+    title = pd.DataFrame([["LLP status sheet — ESN V1", None, None, None, None, None]])
+    df = pd.DataFrame([{"ESN": "V1", "Part Number": "DV25-001", "Serial Number": "S1", "Description": "Fan disk", "CSN": 5000, "Life Limit": 20000},
+                       {"ESN": "V1", "Part Number": "DV25-002", "Serial Number": "S2", "Description": "Fan shaft", "Cycles Remaining": 12000, "Life Limit": 20000}])
+    buf = _io.BytesIO()
+    with pd.ExcelWriter(buf) as w:
+        title.to_excel(w, index=False, header=False, startrow=0)
+        df.to_excel(w, index=False, startrow=2)
+    r = c.post("/db/llp-registry/read", files={"file": ("reg.xlsx", buf.getvalue(), XLSX)}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    rows = r.json()["rows"]
+    assert [(x["Unit_ID"], x["LLP_SN"], x["SLSV"], x["ToGo"]) for x in rows] == [("V1", "S1", 5000, 15000), ("V1", "S2", 8000, 12000)]
+    assert c.post("/db/llp-registry/save", json={"rows": rows}, headers=as_("A")).json()["saved"] == 2
+    # a new list where S2 was replaced by S9: S2 goes
+    r2 = c.post("/db/llp-registry/save", json={"rows": [rows[0], {**rows[1], "LLP_SN": "S9", "SLSV": 0}]}, headers=as_("A")).json()
+    assert r2["removed"] == 1
+    sns = sorted(x["LLP_SN"] for x in c.get("/db/table/LLP_Registry", headers=as_("A")).json()["rows"])
+    assert sns == ["S1", "S9"]
