@@ -392,7 +392,7 @@ _EVENT_EDITABLE = {"Payment_Type", "Method", "Basis", "Rate", "Rate_Start_Date",
                    "Adjustment_Method", "Adjustment_Date"}
 _PARAM_EDITABLE = {"reimbursement", "event_cost", "event_cost_escalation_pct", "event_cost_date", "lessor_contribution",
                    "lessor_contribution_escalated", "ratio_lookup", "initial_ratio",
-                   "running_rate", "running_rate_date", "llp_source", "llp_reserve", "stub_pct"}
+                   "running_rate", "running_rate_date", "llp_source", "llp_reserve", "stub_pct", "llp_escalation"}
 
 
 @router.post("/db/rates/{lease_id}/event")
@@ -1857,6 +1857,14 @@ def read_llp_catalog(data: bytes, name: str, engine_type: str = "") -> dict:
                 break
     if best is None:
         return {"rows": [], "issues": ["No tab with part number and life limit columns was found."]}
+    import re as _re
+    year_cols = []
+    for c in best.columns:
+        mm = _re.search(r"(?<!\d)(19|20)(\d\d)(?!\d)", str(c))
+        if mm and (c not in cols.values() or c == cols.get("Catalog_Price")):
+            year_cols.append((c, int(mm.group(0))))
+            if c == cols.get("Catalog_Price"):          # "Price 2027" is a year column, not the price
+                cols.pop("Catalog_Price")
     rows, issues = [], []
     for _, r in best.iterrows():
         g = lambda k: r.get(cols[k]) if k in cols else None
@@ -1880,6 +1888,33 @@ def read_llp_catalog(data: bytes, name: str, engine_type: str = "") -> dict:
         row.setdefault("Currency", "USD")
         if lim is None:
             issues.append(f"{pn}: no life limit.")
+        hist = {}
+        if row.get("Catalog_Price") is not None and row.get("Price_Year"):
+            hist[int(row["Price_Year"])] = row["Catalog_Price"]
+        for c, y in year_cols:                     # prices side by side: "2025", "Price 2026" …
+            v = _num_or_none(r.get(c))
+            if v is not None:
+                hist[y] = v
+        row["_hist"] = hist
+        rows.append(row)
+    # one row per part: the years of a part (one row per year, or year columns) → Price_History
+    out: dict = {}
+    for row in rows:
+        k = (row["Engine_Type"], row["LLP_PN"], row.get("Thrust") or "")
+        cur = out.get(k)
+        if cur is None:
+            out[k] = cur = {**row, "_hist": {}}
+        cur["_hist"].update(row["_hist"])
+        for f in ("Description", "Life_Limit_Cycles", "Manufacturer", "Currency"):
+            if cur.get(f) in (None, "") and row.get(f) not in (None, ""):
+                cur[f] = row[f]
+    rows = []
+    for row in out.values():
+        h = row.pop("_hist")
+        if h:
+            y = max(h)
+            row["Price_Year"], row["Catalog_Price"] = y, h[y]
+            row["Price_History"] = json.dumps({str(k): h[k] for k in sorted(h)})
         rows.append(row)
     return {"rows": rows, "sheet": tab, "issues": issues}
 
@@ -1901,6 +1936,22 @@ def db_llp_catalog_save(body: dict = Body(...), reload: bool = True):
     rows = [r for r in (body.get("rows") or []) if r.get("LLP_PN") and r.get("Engine_Type")]
     if not rows:
         raise HTTPException(400, "No rows with an engine type and part number.")
+    # keep the price years already saved for a part: a new year adds to its history
+    from fleet_erp.technical.engine import price_history
+    old = {(str(r.get("Engine_Type") or ""), str(r.get("LLP_PN") or ""), str(r.get("Thrust") or "")): r
+           for r in _run(get_store().table_get, ctx, "LLP_Catalog")["rows"]}
+    for r in rows:
+        o = old.get((str(r.get("Engine_Type") or ""), str(r.get("LLP_PN") or ""), str(r.get("Thrust") or "")))
+        h = price_history(o.get("Price_History")) if o else {}
+        if o and o.get("Catalog_Price") not in (None, "") and o.get("Price_Year") not in (None, ""):
+            h.setdefault(int(float(o["Price_Year"])), float(o["Catalog_Price"]))
+        h.update(price_history(r.get("Price_History")))
+        if r.get("Catalog_Price") is not None and r.get("Price_Year"):
+            h[int(r["Price_Year"])] = float(r["Catalog_Price"])
+        if h:
+            y = max(h)
+            r["Price_Year"], r["Catalog_Price"] = y, h[y]
+            r["Price_History"] = json.dumps({str(k): h[k] for k in sorted(h)})
     out = _after_edit(ctx, _run(get_store().upsert_records, ctx, {"LLP_Catalog": rows}, "llp-catalog"), reload)
     return {**out, "saved": len(rows)} if isinstance(out, dict) else out
 

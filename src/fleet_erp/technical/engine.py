@@ -286,9 +286,43 @@ def llp_catalog(ds) -> dict:
         e["desc"] = d.strip() if isinstance(d, str) and d.strip() else None
         a = r.get("Thrust") if "Thrust" in df.columns else r.get("Application")
         e["app"] = norm_thrust(a)
+        e["prices"] = price_history(r.get("Price_History"))
+        y = _num(r.get("Price_Year"))
+        if e["price"] is not None and not np.isnan(y):
+            e["prices"].setdefault(int(y), e["price"])
         out["by_type"].setdefault((et, pn), []).append(e)
         out["by_pn"].setdefault(pn, []).append(e)
     return out
+
+
+def price_history(v) -> dict:
+    """Price_History cell ({"2025": 500000, "2026": 520000}, JSON text) → {year: price}."""
+    import json
+    if isinstance(v, str) and v.strip():
+        try:
+            v = json.loads(v)
+        except ValueError:
+            return {}
+    out = {}
+    if isinstance(v, dict):
+        for k, x in v.items():
+            try:
+                out[int(str(k)[:4])] = float(x)
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def price_in(prices: dict, year, fallback=None):
+    """Catalogue price for a year: that year's, else the latest year before it, else the earliest."""
+    if not prices:
+        return fallback, None
+    if year is None:
+        y = max(prices)
+    else:
+        before = [k for k in prices if k <= int(year)]
+        y = max(before) if before else min(prices)
+    return prices[y], y
 
 
 def catalog_entry(cat: dict, unit_type, pn, application="") -> dict | None:
@@ -998,17 +1032,21 @@ def llp_parts(ds) -> dict:
             "desc": desc if isinstance(desc, str) and desc.strip() else None,
             "limit": None if lim is None or np.isnan(lim) else float(lim),
             "price": c["price"] if c else None, "currency": c["currency"] if c else None,
+            "prices": dict(c.get("prices") or {}) if c else {},
         })
     return out
 
 
-def llp_rate(parts: list[dict], stub_pct=None) -> dict:
+def llp_rate(parts: list[dict], stub_pct=None, year=None) -> dict:
     """Catalogue LLP rate per cycle: Σ price ÷ (limit × (1 − stub %)) over the parts with both a
-    price and a limit; each part's own rate and share (weight) of the total."""
+    price and a limit; each part's own rate and share (weight) of the total. The price is the
+    catalogue price of ``year`` (else the latest year before it, else the earliest)."""
     s = _num(stub_pct)
     k = 1.0 - (0.0 if np.isnan(s) else s) / 100.0
     rows, total = [], 0.0
     for p in parts:
+        pr, py = price_in(p.get("prices") or {}, year, p.get("price"))
+        p = {**p, "price": pr, "price_year": py}
         ok = p.get("price") is not None and p.get("limit") and k > 0
         life = p["limit"] * k if ok else None
         rate = p["price"] / life if ok else None
@@ -1017,5 +1055,7 @@ def llp_rate(parts: list[dict], stub_pct=None) -> dict:
     for r in rows:
         r["weight"] = (r["rate"] / total) if (r["rate"] and total) else 0.0
         r["rate"] = None if r["rate"] is None else round(r["rate"], 4)
-    return {"parts": rows, "total": round(total, 4),
+        r.pop("prices", None)
+    years = sorted({y for p in parts for y in (p.get("prices") or {})})
+    return {"parts": rows, "years": years, "total": round(total, 4),
             "missing": [r["sn"] or r["pn"] for r in rows if r["rate"] is None]}

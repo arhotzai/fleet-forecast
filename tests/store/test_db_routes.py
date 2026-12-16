@@ -1284,3 +1284,22 @@ def test_llp_registry_upload_and_replace(api):
     assert r2["removed"] == 1
     sns = sorted(x["LLP_SN"] for x in c.get("/db/table/LLP_Registry", headers=as_("A")).json()["rows"])
     assert sns == ["S1", "S9"]
+
+
+def test_llp_catalog_price_years_kept_per_part(api):
+    import io as _io, json as _json
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    long = pd.DataFrame([{"Engine_Type": "V2500-A5", "LLP_PN": "DV25-001", "Life_Limit_Cycles": 20000, "Catalog_Price": p, "Price_Year": y}
+                         for y, p in ((2025, 500000), (2026, 520000))])
+    buf = _io.BytesIO(); long.to_excel(buf, index=False)
+    rows = c.post("/db/llp-catalog/read", files={"file": ("c.xlsx", buf.getvalue(), XLSX)}, headers=as_("A")).json()["rows"]
+    assert len(rows) == 1 and rows[0]["Price_Year"] == 2026 and _json.loads(rows[0]["Price_History"]) == {"2025": 500000, "2026": 520000}
+    c.post("/db/llp-catalog/save", json={"rows": rows}, headers=as_("A"))
+    wide = pd.DataFrame([{"Engine_Type": "V2500-A5", "LLP_PN": "DV25-001", "Life_Limit_Cycles": 20000, "Price 2027": 545000}])
+    buf = _io.BytesIO(); wide.to_excel(buf, index=False)
+    rows = c.post("/db/llp-catalog/read", files={"file": ("c.xlsx", buf.getvalue(), XLSX)}, headers=as_("A")).json()["rows"]
+    c.post("/db/llp-catalog/save", json={"rows": rows}, headers=as_("A"))
+    saved = c.get("/db/table/LLP_Catalog", headers=as_("A")).json()["rows"]
+    assert len(saved) == 1 and _json.loads(saved[0]["Price_History"]) == {"2025": 500000.0, "2026": 520000.0, "2027": 545000.0}
+    assert float(saved[0]["Catalog_Price"]) == 545000.0

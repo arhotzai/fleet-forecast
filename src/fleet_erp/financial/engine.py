@@ -747,7 +747,10 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
     llp = None
     if llp_src or llp_use:
         from fleet_erp.technical import engine as tech
-        llp = tech.llp_rate(ctx.llp_parts().get(uid, []), p0.get("stub_pct"))
+        y0 = _date_or(lev0.get("rate_start"), None) or lease["delivery"]
+        y0 = int(pd.Timestamp(y0).year)
+        raw_parts = ctx.llp_parts().get(uid, [])
+        llp = tech.llp_rate(raw_parts, p0.get("stub_pct"), y0)       # catalogue prices of the start year
         if llp["missing"]:
             issues.append(("WARNING", f"Lease {lid} LLP {uid}: no catalogue price or limit for "
                                       f"{', '.join(llp['missing'])} — left out of the LLP rate."))
@@ -760,7 +763,18 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
             issues.append(("WARNING", f"Lease {lid} LLP {uid}: no LLPs with a catalogue price and limit — "
                                       "no LLP rate."))
             return []
-        levs = [{**v, "method": "FLAT", "rate": llp["total"], "rate_table_id": None} for v in levs]
+        prm = dict(p0)
+        if str(p0.get("llp_escalation") or "catalog").lower() == "catalog":
+            # escalation follows the catalogue: the % of each later year = change of the total rate;
+            # after the last catalogue year the default Escalation % applies
+            sched = dict(prm.get("escalation_schedule") or {})
+            prev = llp["total"]
+            for y in range(y0 + 1, max(llp["years"] or [y0]) + 1):
+                tot = tech.llp_rate(raw_parts, p0.get("stub_pct"), y)["total"]
+                sched[str(y)] = round((tot / prev - 1) * 100, 6) if prev else 0.0
+                prev = tot
+            prm["escalation_schedule"] = sched
+        levs = [{**v, "method": "FLAT", "rate": llp["total"], "rate_table_id": None, "params": prm} for v in levs]
         lev0 = levs[0]
     llp_w = {str(x["sn"]): x["weight"] for x in (llp["parts"] if llp else [])}
     llp_claimed: dict[str, float] = {}
@@ -1017,7 +1031,13 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                         issues.append(("WARNING", f"Lease {lid} LLP {uid}: no cost for {rp['name']} ({m:%Y-%m}) — not claimed."))
                         continue
                     if not rp["actual"]:
-                        cost = cost * _factor(v, lease, m)           # catalogue price, escalated like the rate
+                        part = next((x for x in ctx.llp_parts().get(uid, []) if str(x["sn"]) == sn), None)
+                        if part and part.get("prices"):              # catalogue price of that year; after the last year + Escalation %
+                            from fleet_erp.technical import engine as tech
+                            pr, _y = tech.price_in(part["prices"], m.year)
+                            cost = pr * (1 + (v["esc_pct"] or 0) / 100) ** max(0, m.year - max(part["prices"]))
+                        else:
+                            cost = cost * _factor(v, lease, m)       # catalogue price, escalated like the rate
                     w = llp_w.get(sn)
                     if llp_use == "per_llp" and w is not None:
                         share = max(w * (bal + sum(llp_claimed.values())) - llp_claimed.get(sn, 0.0), 0.0)

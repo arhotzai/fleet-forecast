@@ -126,7 +126,7 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
             "reimbursement": str(params.get("reimbursement") or "full"),
             "running_rate": _f(params.get("running_rate")), "running_rate_date": _s(params.get("running_rate_date"))[:10] or None,
             "covers": [str(x) for x in (params.get("covers") or [])] if isinstance(params.get("covers"), list) else [],
-            "llp_source": params.get("llp_source"), "llp_reserve": params.get("llp_reserve"), "stub_pct": _f(params.get("stub_pct")),
+            "llp_source": params.get("llp_source"), "llp_escalation": params.get("llp_escalation"), "llp_reserve": params.get("llp_reserve"), "stub_pct": _f(params.get("stub_pct")),
             "base_rows": [{"Ratio": _f(r.get("Ratio")), "Derate": _f(r.get("Derate")), "Derate_To": _f(r.get("Derate_To")),
                            "Rate": _f(r.get("Rate"))} for r in tables.get(_s(ev.get("Rate_Table_ID")), [])],
             "esc_raw": {"pct": _f(ev.get("Escalation_Pct")), "date": _s(ev.get("Escalation_Date"))[:10] or None,

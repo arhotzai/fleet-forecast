@@ -657,7 +657,7 @@ def _life_used(cat, c, r, flown) -> dict:
 
 
 @app.get("/llp-rate")
-def llp_rate_preview(units: str = "", stub: str = ""):
+def llp_rate_preview(units: str = "", stub: str = "", year: int | None = None):
     """LLP rate per cycle from the catalogue, per engine / APU: each LLP's price ÷ (limit × (1 − stub %))
     and the total. units = comma-separated serials (blank: every unit with LLPs)."""
     ds = _ds()
@@ -665,7 +665,7 @@ def llp_rate_preview(units: str = "", stub: str = ""):
         return {"units": []}
     parts = engine.llp_parts(ds)
     want = [u.strip() for u in units.split(",") if u.strip()] or sorted(parts)
-    return {"units": [{"unit_id": u, **engine.llp_rate(parts[u], stub or None)} for u in want if parts.get(u)]}
+    return {"units": [{"unit_id": u, **engine.llp_rate(parts[u], stub or None, year)} for u in want if parts.get(u)]}
 
 
 def _llps(ds) -> list[dict]:

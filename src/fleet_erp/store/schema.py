@@ -137,7 +137,7 @@ _STATUS_COLUMNS: dict[str, list[str]] = {
                      "ToGo", "SLSV", "Expected_Date"],
     "Thrust_Map": ["Aircraft_Type", "Engine_Type", "Thrust", "Notes"],
     "LLP_Catalog": ["Engine_Type", "LLP_PN", "Thrust", "Description", "Life_Limit_Cycles", "Catalog_Price",
-                    "Currency", "Price_Year", "Manufacturer", "Notes"],
+                    "Currency", "Price_Year", "Price_History", "Manufacturer", "Notes"],
     "Unit_Status": ["Unit_ID", "Event_ID", "Driver", "SLSV_FH", "SLSV_FC", "SLSV_Months", "SLSV_APUH", "TSN", "CSN",
                     "TSN_CSN_As_Of", "Last_SV_Date", "TSN_At_LSV", "CSN_At_LSV", "WS_Type", "Redelivery_Min_Remaining",
                     "Redelivery_Min_Life_Years"],

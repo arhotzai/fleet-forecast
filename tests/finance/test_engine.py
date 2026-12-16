@@ -385,3 +385,21 @@ def test_llp_pooled_reserve_claims_the_cost_from_the_whole_balance():
     assert list(claim["amount"]) == [-50000.0]
     bal = _lines(df, "MR_BALANCE")
     assert bal[bal["month"] == pd.Timestamp("2025-06-01")].iloc[-1]["amount"] == 10000.0
+
+
+def test_llp_catalogue_rate_uses_start_year_price_and_follows_catalogue_years():
+    ds = _llp_ds('{"llp_source": "catalog"}')
+    ds.sheets["LLP_Catalog"] = pd.DataFrame([
+        {"Engine_Type": "X", "LLP_PN": "PA", "Life_Limit_Cycles": 20000, "Catalog_Price": 440000, "Price_Year": 2026,
+         "Price_History": '{"2024": 380000, "2025": 400000, "2026": 440000}', "Currency": "USD"},
+        {"Engine_Type": "X", "LLP_PN": "PB", "Life_Limit_Cycles": 10000, "Catalog_Price": 110000, "Price_Year": 2026,
+         "Price_History": '{"2025": 100000, "2026": 110000}', "Currency": "USD"}])
+    ds.sheets["Leases"] = pd.DataFrame([{**LEASE, "Delivery_Date": "2025-01-01", "Redelivery_Date": "2027-12-31"}])
+    ds.sheets["Lease_Events"]["Rate_Start_Date"] = "2025-01-01"
+    ds.sheets["Lease_Events"]["Escalation_Pct"] = 5
+    ds.sheets["Lease_Events"]["Escalation_Frequency"] = "Annual"
+    acc = _lines(fe.run(ds, _llp_proj()), "MR_ACCRUAL")
+    by = acc.groupby(acc["month"].dt.year)["rate"].first().round(4).to_dict()
+    assert by[2025] == 30.0          # 400k/20k + 100k/10k  (2025 prices)
+    assert by[2026] == 33.0          # 440k/20k + 110k/10k  (catalogue 2026)
+    assert by[2027] == round(33.0 * 1.05, 4)   # no 2027 catalogue price → Escalation %
