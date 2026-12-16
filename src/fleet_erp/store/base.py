@@ -819,6 +819,15 @@ class Store(ABC):
             return ups, dels, cols
         return self._edit(ctx, sheet, mutate)
 
+    def table_delete_where(self, ctx, sheet, pred) -> dict:
+        """Delete the rows of one sheet for which pred(row) is true."""
+        def mutate(sp, rows, cols):
+            keys = [k for k, r in rows.items() if pred(r.get("data", r))]
+            for k in keys:
+                rows.pop(k)
+            return [], keys, cols
+        return self._edit(ctx, sheet, mutate)
+
     def table_clear(self, ctx, sheet) -> dict:
         """Delete every row of one sheet."""
         def mutate(sp, rows, cols):

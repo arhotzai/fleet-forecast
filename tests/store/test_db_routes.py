@@ -1239,3 +1239,16 @@ def test_thrust_map_upload(api):
     assert [(x["Aircraft_Type"], x["Thrust"]) for x in rows] == [("A320neo", "27K"), ("A321neo", "33K")]
     assert c.post("/db/thrust-map/save", json={"rows": rows}, headers=as_("A")).json()["saved"] == 2
     assert len(c.get("/db/table/Thrust_Map", headers=as_("A")).json()["rows"]) == 2
+
+
+def test_delete_one_rate(api):
+    c = api
+    test_rates_by_asset_and_applied_rate(api)
+    before = [r for r in c.get("/db/table/Lease_Events", headers=as_("A")).json()["rows"] if r["Lease_ID"] == "3714"]
+    assert any(r["Event_ID"] == "PRSV" for r in before)
+    assert c.delete("/db/rates/3714/event?event_id=NOPE", headers=as_("A")).status_code == 404
+    r = c.delete("/db/rates/3714/event?event_id=PRSV", headers=as_("A"))
+    assert r.status_code == 200 and r.json().get("ok", True) is not False, r.text
+    after = c.get("/db/table/Lease_Events", headers=as_("A")).json()["rows"]
+    assert not any(r["Lease_ID"] == "3714" and r["Event_ID"] == "PRSV" for r in after)
+    assert not any(r["Lease_ID"] == "3714" and r["Event_ID"] == "PRSV" for r in c.get("/db/table/Rate_History", headers=as_("A")).json()["rows"])

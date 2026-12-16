@@ -1962,3 +1962,16 @@ def db_thrust_map_save(body: dict = Body(...), reload: bool = True):
         raise HTTPException(400, "No rows with an aircraft type and thrust.")
     out = _after_edit(ctx, _run(get_store().upsert_records, ctx, {"Thrust_Map": rows}, "thrust-map"), reload)
     return {**out, "saved": len(rows)} if isinstance(out, dict) else out
+
+
+@router.delete("/db/rates/{lease_id}/event")
+def db_rates_delete(lease_id: str, event_id: str, unit_id: str = "", reload: bool = True):
+    """Delete one rate: its Lease_Events rows (every period) and its Rate_History rows."""
+    ctx = _ctx()
+    st = get_store()
+    same = lambda r: (str(r.get("Lease_ID") or "") == lease_id and str(r.get("Event_ID") or "") == event_id
+                      and str(r.get("Unit_ID") or "") == (unit_id or ""))
+    if not any(same(r) for r in _run(st.table_get, ctx, "Lease_Events")["rows"]):
+        raise HTTPException(404, "No such rate.")
+    _run(st.table_delete_where, ctx, "Rate_History", same)
+    return _after_edit(ctx, _run(st.table_delete_where, ctx, "Lease_Events", same), reload)
