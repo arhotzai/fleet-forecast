@@ -783,7 +783,10 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                 sched[str(y)] = round((tot / prev - 1) * 100, 6) if prev else 0.0
                 prev = tot
             prm["escalation_schedule"] = sched
-        levs = [{**v, "method": "FLAT", "rate": llp["total"], "rate_table_id": None, "params": prm} for v in levs]
+        cat_esc = str(p0.get("llp_escalation") or "catalog").lower() == "catalog"
+        # catalogue prices are calendar-year lists: the rate steps once a year, on 1 January
+        step = {"esc_freq": "Annual", "esc_date": pd.Timestamp(y0 + 1, 1, 1)} if cat_esc else {}
+        levs = [{**v, "method": "FLAT", "rate": llp["total"], "rate_table_id": None, "params": prm, **step} for v in levs]
         lev0 = levs[0]
     llp_w = {str(x["sn"]): x["weight"] for x in (llp["parts"] if llp else [])}
     llp_claimed: dict[str, float] = {}

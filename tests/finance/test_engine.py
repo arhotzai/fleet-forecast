@@ -417,3 +417,20 @@ def test_tat_claim_falls_when_the_unit_is_back():
 def test_tat_days_blank_means_none():
     assert tech._tat({"tat": None}) == 0 and tech._tat({"tat": float("nan")}) == 0
     assert tech._tat({"tat": 45.0}) == 45 and tech._tat({"tat": -3}) == 0
+
+
+@pytest.mark.parametrize("freq", ["Annual", "Semi-annual", "Quarterly", "None"])
+def test_llp_catalogue_escalation_steps_once_a_year_whatever_the_frequency(freq):
+    ds = _llp_ds('{"llp_source": "catalog"}')
+    ds.sheets["LLP_Catalog"] = pd.DataFrame([
+        {"Engine_Type": "X", "LLP_PN": "PA", "Life_Limit_Cycles": 20000, "Catalog_Price": 422000, "Price_Year": 2026,
+         "Price_History": '{"2025": 400000, "2026": 422000}', "Currency": "USD"},
+        {"Engine_Type": "X", "LLP_PN": "PB", "Life_Limit_Cycles": 10000, "Catalog_Price": 100000, "Price_Year": 2025, "Currency": "USD"}])
+    ds.sheets["Leases"] = pd.DataFrame([{**LEASE, "Delivery_Date": "2025-04-24", "Redelivery_Date": "2026-12-31"}])
+    ev = ds.sheets["Lease_Events"]
+    ev["Rate_Start_Date"], ev["Escalation_Pct"], ev["Escalation_Frequency"], ev["Escalation_Date"] = "2025-04-24", 3, freq, "2025-10-24"
+    acc = _lines(fe.run(ds, _llp_proj()), "MR_ACCRUAL")
+    by = acc.groupby(acc["month"].dt.to_period("M"))["rate"].first().round(4)
+    assert by[pd.Period("2025-12")] == 30.0          # 400k/20k + 100k/10k
+    assert by[pd.Period("2026-01")] == 31.1          # 2026 catalogue: 422k/20k + 100k/10k, from 1 January
+    assert by[pd.Period("2026-12")] == 31.1

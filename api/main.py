@@ -55,7 +55,7 @@ SUPABASE_ANON_KEY = os.environ.get(
     "SUPABASE_ANON_KEY", "sb_publishable_EGefI_TNzU9x_TSqVo8Q5Q_om1V3pvG")
 ALLOWED_ORIGINS = os.environ.get(
     "ALLOWED_ORIGINS",
-    "https://fleet-forecast.vercel.app,http://localhost:8080").split(",")
+    "https://fleet-forecast.vercel.app,http://localhost:8080,http://127.0.0.1:8080").split(",")
 
 # public endpoints that don't need a session
 _PUBLIC_PATHS = {"/", "/health", "/sample", "/docs", "/redoc", "/openapi.json"}
