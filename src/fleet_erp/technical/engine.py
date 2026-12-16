@@ -197,8 +197,20 @@ def _events_by_type(ds: Dataset) -> dict[str, list[dict]]:
             # is triggered. Blank = no redelivery requirement for this event.
             "redeliv_min": _num(r.get("Redelivery_Min_Remaining",
                                       r.get("Redelivery_Min_Life_Years"))),
+            # turnaround time in days (shop visit start → back in service); blank = none
+            "tat": _num(r.get("TAT_Days")),
         })
     return out
+
+
+def _tat(e) -> int:
+    """Turnaround time of an event in whole days (blank / negative = 0)."""
+    t = e.get("tat")
+    try:
+        t = float(t)
+    except (TypeError, ValueError):
+        return 0
+    return 0 if np.isnan(t) or t < 0 else int(round(t))
 
 
 def _links_by_type(ds: Dataset) -> dict[str, list[tuple[str, str, str]]]:
@@ -719,6 +731,7 @@ def _apply_resets(live, reset_now, hard_children, soft_children,
                 reason = f"Performed earlier with {src_name} — hard link"
         out_events.append({
             "Date": date, "Tail": tail or "SPARE", "Position": position,
+            "TAT_Days": _tat(e), "Return_Date": pd.Timestamp(date) + pd.Timedelta(days=_tat(e)),
             "Unit_ID": unit_id, "Unit_Kind": kind, "Unit_Type": unit_type,
             "Event_ID": e["event_id"], "Event": e["event_name"],
             "Driver": e["driver"], "SLSV_at_SV": round(e["slsv"], 1),

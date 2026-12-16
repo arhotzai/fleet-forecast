@@ -403,3 +403,17 @@ def test_llp_catalogue_rate_uses_start_year_price_and_follows_catalogue_years():
     assert by[2025] == 30.0          # 400k/20k + 100k/10k  (2025 prices)
     assert by[2026] == 33.0          # 440k/20k + 110k/10k  (catalogue 2026)
     assert by[2027] == round(33.0 * 1.05, 4)   # no 2027 catalogue price → Escalation %
+
+
+def test_tat_claim_falls_when_the_unit_is_back():
+    ev = _llp_proj().events.copy()
+    ev["Return_Date"] = pd.Timestamp("2025-08-05")              # 2025-06-15 + 51 days TAT
+    df = fe.run(_llp_ds('{"llp_reserve": "pooled"}', rate=10000), SimpleNamespace(events=ev, unit_series=[], dates=[]))
+    claim = _lines(df, "MR_CLAIM")
+    assert list(claim["month"]) == [pd.Timestamp("2025-08-01")]
+    assert list(claim["amount"]) == [-80000.0]                  # 8 months collected by August, cost 100k
+
+
+def test_tat_days_blank_means_none():
+    assert tech._tat({"tat": None}) == 0 and tech._tat({"tat": float("nan")}) == 0
+    assert tech._tat({"tat": 45.0}) == 45 and tech._tat({"tat": -3}) == 0

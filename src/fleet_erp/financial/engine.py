@@ -307,7 +307,7 @@ class _Ctx:
             return out
         for _, r in ev.iterrows():
             e = str(r.get("Event_ID"))
-            if str(r.get("Unit_ID")) == uid and e.upper().startswith("LLP_") and _ms(r.get("Date")) == m:
+            if str(r.get("Unit_ID")) == uid and e.upper().startswith("LLP_") and _done(r) == m:
                 c = r.get("Est_Cost") if "Est_Cost" in ev.columns else None
                 out.append({"event_id": e, "name": str(r.get("Event") or e),
                             "cost": None if c is None or pd.isna(c) else float(c), "actual": False})
@@ -374,6 +374,15 @@ def covers(lev) -> list[str]:
     return [str(x).strip() for x in c if str(x).strip()]
 
 
+def _done(e):
+    """Month a projected shop visit is claimed: when the unit is back in service (Return_Date =
+    Date + TAT_Days), else its date."""
+    d = e.get("Return_Date") if hasattr(e, "get") else None
+    if d is None or (not isinstance(d, str) and pd.isna(d)):
+        d = e.get("Date")
+    return _ms(d)
+
+
 def _pool_visits(ctx, lease, uid, ids) -> dict:
     """Month → covered events with a shop visit that month (projected + Event_History), on the
     asset of the lease (any unit on that tail) or on the unit itself."""
@@ -385,7 +394,7 @@ def _pool_visits(ctx, lease, uid, ids) -> dict:
         for _, e in ev.iterrows():
             eid = str(e.get("Event_ID"))
             if eid.upper() in want and (str(e.get("Tail")) == tail or str(e.get("Unit_ID")) in (uid, tail)):
-                out.setdefault(_ms(e.get("Date")), set()).add(eid)
+                out.setdefault(_done(e), set()).add(eid)
     for (u, e), months in ctx._visits.items():
         if e.upper() in want and (u in (uid, tail) or u in ctx.units_on(tail)):
             for m in months:
@@ -427,7 +436,7 @@ def _sv_months(proj, uid, eid) -> set[pd.Timestamp]:
         sel = sel[ids.str.startswith("LLP_")]
     else:
         sel = sel[ids == eid]
-    return {_ms(d) for d in pd.to_datetime(sel["Date"])}
+    return {_done(r) for _, r in sel.iterrows()}
 
 
 def _rate_fn(lev, fm):

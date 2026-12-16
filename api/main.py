@@ -633,6 +633,7 @@ def _events(ds) -> list[dict]:
             "event": _str(e.get("Event")) or _str(e.get("Event_ID")),
             "category": _category(e.get("Unit_Kind")),
             "dueDate": _date(e.get("Date")), "reason": _reason(e.get("Trigger")),
+            "tatDays": int(_num(e.get("TAT_Days")) or 0), "returnDate": _date(e.get("Return_Date")) or _date(e.get("Date")),
             "reasonText": _str(e.get("Reason")),   # full descriptive wording from the engine
             "cost": _num(e.get("Est_Cost")), "costCurrency": _str(e.get("Cost_Currency")) or None,
             "position": {"AIRFRAME": "AIRFRAME", "LHENG": "LH", "RHENG": "RH", "APU": "APU",
