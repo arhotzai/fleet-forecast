@@ -418,7 +418,11 @@ def _pool_visits(ctx, lease, uid, ids) -> dict:
         for _, e in ev.iterrows():
             eid = str(e.get("Event_ID"))
             if eid.upper() in want and (str(e.get("Tail")) == tail or str(e.get("Unit_ID")) in (uid, tail)):
-                out.setdefault(_done(e), set()).add(eid)
+                m = _done(e)
+                rd = _ms(lease["redelivery"])
+                if _ms(e.get("Date")) <= rd < m:       # started in the lease, back after redelivery
+                    m = rd
+                out.setdefault(m, set()).add(eid)
     for (u, e), months in ctx._visits.items():
         if e.upper() in want and (u in (uid, tail) or u in ctx.units_on(tail)):
             for m in months:

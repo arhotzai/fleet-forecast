@@ -1,3 +1,29 @@
+# FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
+
+Version: v1.2 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 adds the TAT
+round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
+overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
+Reserves & claims, and the open findings of the product review (§B11). It covers both
+repositories up to backend `07e7b1a` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and frontend
+`7c31951` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
+
+How this document is built:
+- **Part A** is the approved data-platform schema v0.2 of 2026-12-07, kept word for word. It holds
+  the user's decisions.
+- **Part B** is the full specification of the app as it is today: purpose, architecture, every
+  table, the engine rules with formulas, every API route, every screen, the upload formats, the
+  conventions and the change log.
+- Where today's code differs from Part A, Part B describes the code and marks the difference
+  with **[code ≠ doc]**.
+
+The document contains no secrets, keys, e-mail addresses or personal data. The backend database
+is called "the app's own Supabase project" throughout.
+
+---
+
+# PART A — Data platform schema v0.2 (verbatim, user decisions)
+
 # Fleet Forecast — Hybrid data platform: schema v0.2 (2026-12-07)
 
 Status: APPROVED DIRECTION (user decisions below). Build LOCAL only — do not push,
@@ -268,3 +294,1354 @@ names, ids or tenant link) can be proposed; approval before others see it.
 | C | finance-frontend-dev | Cash Flows page, Data editor page, database mode UI (status, preview + conflicts, save, erase, export), Documents page + reconciliation view |
 
 Live Supabase migration + pushing: only after user approval.
+
+
+---
+
+# PART B — The app as it is today (2026-12-17)
+
+## B1. Purpose, users, deployment
+
+**What it is.** Fleet Forecast is a web app for an airline's fleet / technical / maintenance-planning
+team and its finance / fleet-management leadership. It has two halves:
+- **Technical.** A month-by-month projection of every serialized unit (airframe, engines, APUs,
+  propellers, landing gear, life-limited parts). It shows when each shop visit, check or LLP
+  replacement falls due, applying hard / soft links and the redelivery condition.
+- **Finance.** Lease cash flows for rent, maintenance reserves (MR), end-of-lease compensation (EOL),
+  annual reconciliations (true-ups) and special provisions. Reserve balances and claims, invoice
+  reconciliation, notifications and reminders.
+
+It also has:
+- **Market Intelligence**: lessor-market analysis from an uploaded asset report.
+- **Claude**, the AI assistant: Ask Claude, a side panel on every page, management reports, reading
+  contracts / invoices / claim invoices.
+
+**Users.**
+- Accounts are created by an administrator. Sign-up is disabled, and users are invited from the
+  Supabase Auth dashboard.
+- Each user has their own private workspace (tenant). The model is ready for airline teams
+  (tenant + members, roles owner / admin / member).
+
+**Deployment.**
+
+| Part | Where | Notes |
+|---|---|---|
+| Frontend `fleet-forecast-ui` | Vercel, auto-deploy from GitHub `main` | API base: `VITE_API_BASE_URL`, default the Render backend URL. `VITE_USE_MOCKS` defaults to `"false"`. |
+| Backend `fleet-erp` | Render | `Procfile`: `web: python -m uvicorn api.main:app --host 0.0.0.0 --port $PORT`; runtime python-3.11. The `RENDER` env var switches the store to Supabase. |
+| Auth + database + files | the app's own Supabase project | Auth (email + password), Postgres with RLS, private storage bucket `fleet-docs`. Moved off the Lovable-owned project on 2026-12-08 (commit 4d34c45). |
+| AI | Anthropic API | Key in the backend environment only. `/health` reports `ai_configured` without revealing anything. |
+
+Environment variables (names only):
+- `SUPABASE_URL`, `SUPABASE_ANON_KEY` (public anon key). [code note: `api/main.py` carries
+  defaults for both; they are deliberately not reproduced here.]
+- `ANTHROPIC_API_KEY`
+- `FLEET_STORE` (`sqlite` | `supabase`) and `FLEET_STORE_PATH`
+- `RENDER`
+- `ALLOWED_ORIGINS` (comma-separated CORS origins). Default: the production frontend domain,
+  `http://localhost:8080` and `http://127.0.0.1:8080` (the last added in 032e516 so the local UI
+  opened as 127.0.0.1 can call the API).
+
+**Release rule (from Part A, still in force for new migrations).** The user decides when backend
+work is pushed and when migrations run on the live database. The live database has the tenancy,
+workbook, documents, erase and storage migrations. These later migrations must be run by the user:
+- `20261213000100_provisions.sql`: Unit_Movements, Lease_Provisions
+- `20261215000100_llp_catalog.sql`: LLP_Catalog, Thrust_Map
+
+Until a migration has run, those tables read as empty, and saving to them returns a message that
+names the migration file.
+
+## B2. Architecture, repositories, running locally, tests
+
+```
+fleet-forecast-ui (React SPA, Vercel)  ──HTTPS + user's Supabase JWT──►  fleet-erp (FastAPI, Render)
+        │ Supabase Auth                                                   │  per-user in-memory session
+        ▼                                                                 ├─ store: SQLite (local) | Supabase PostgREST (RLS, user's JWT)
+  the app's own Supabase project  ◄───────────────────────────────────────┘  └─ Anthropic API (Claude)
+```
+
+**Backend `~/fleet-erp`** (Python 3.11, FastAPI, pandas, numpy, openpyxl, xlsxwriter, anthropic):
+- `api/main.py`: session model, fleet / forecast / finance / market / AI / export routes.
+- `api/db_routes.py`: the saved database (`/db/*`), documents, contracts, claims and every upload
+  tab.
+- `src/fleet_erp/ingestion/loader.py`: reads and validates the workbook (the only code that knows
+  sheet names).
+- `src/fleet_erp/technical/engine.py`: the projection engine, plus the LLP catalogue, thrust and
+  proration helpers.
+- `src/fleet_erp/financial/`:
+  - `loader.py`: contract sheets → model
+  - `engine.py`: the cash-flow engine
+  - `provisions.py`
+  - `rates_view.py`: rate cards by year
+  - `reconcile.py`: invoice reconciliation
+  - `methods/`: the self-registering method registry ("puzzle pieces")
+- `src/fleet_erp/consistency.py`: checks C01–C12, X01, X02 and derived counters
+  (`apply_derived`).
+- `src/fleet_erp/notifications.py`
+- `src/fleet_erp/store/`:
+  - `schema.py`: one spec per sheet (columns, key, group, Postgres table)
+  - `base.py`: the shared store logic (merge, preview, audit, rates, rename, escalation, erase)
+  - the SQLite store and the Supabase store
+- `src/fleet_erp/market/`: Market Intelligence.
+- `src/fleet_erp/export/`: Excel exports.
+- `supabase/migrations/`: SQL migrations (§B3.6).
+- `scripts/build_test_database.py` and `scripts/build_release_files.py`: these write
+  `assets/FLEET_FORECAST_TEST_DATABASE.xlsx`, `assets/FLEET_FORECAST_TEMPLATE.xlsx` and
+  `assets/FLEET_FORECAST_OVERVIEW.pptx` (the deck comes from `docs/guide/build_deck.js`).
+  `assets/SAMPLE_fleet_database.xlsx` is a pytest fixture only.
+- `docs/finance/*.md`: the analyst specs. Each one's worked example is a test.
+
+**Frontend `~/fleet-forecast-ui`** (TypeScript, React 19, TanStack Start / Router, TanStack Query,
+Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
+- `src/lib/api.ts`: every API call.
+- `src/routes/_authenticated/*.tsx`: one file per page.
+- `src/components/`: shared components, including `SheetEditor`, the Lease Manager parts, the
+  `RateTableWizard` ("Add a rate"), `ExportMenu` (CSV / Excel / PNG on every table), the assistant
+  panel and `DatabaseSettings`.
+
+**Run locally.**
+- Backend:
+  ```
+  cd ~/fleet-erp
+  python -m uvicorn api.main:app --port 8000
+  ```
+  The store is SQLite at `data/store/fleet_store.sqlite3`, unless `FLEET_STORE_PATH` is set.
+- Frontend:
+  ```
+  cd ~/fleet-forecast-ui
+  VITE_API_BASE_URL=http://127.0.0.1:8000 npm run dev
+  ```
+  It is served on port 8080.
+- After a backend change, restart the local backend: sessions and routes are loaded at start.
+
+**Tests.**
+- Backend: `cd ~/fleet-erp && python -m pytest`. Suites:
+  - `tests/finance/test_engine.py`: worked examples (MR, EOL, true-up, combined / currency /
+    per-engine / LLP rates, turnaround: claim month and no flight-based MR in the shop, LLP
+    catalogue escalation once a year)
+  - `tests/finance/test_platform_engine.py`: lease periods, rate history, opening balances,
+    reimbursement, lessor contribution
+  - `tests/finance/test_provisions.py`
+  - `tests/store/test_db_routes.py`: about 55 route tests, including the uploads, the LLP
+    catalogue / registry / thrust / proration and deleting a rate
+  - technical tests: APU hours (`tests/technical/test_apu_hours.py`, also the TAT downtime and
+    `downtime_fraction` tests), interpolation, consistency, and others
+- Frontend: `npm run test` (vitest), `npm run lint`, `npm run build`.
+
+## B3. Data model
+
+### B3.1 Storage rules
+- One spec per sheet in `store/schema.py`. A sheet's Postgres table is `wb_` + its name in lower
+  case with the underscores removed. For example, `Lease_Events` → `wb_leaseevents`.
+- Each `wb_*` row has `tenant_id`, then one text column `k_<col>` per key column (the primary key is
+  `tenant_id` + the keys), then `row_no` (keeps the Excel order), `data jsonb` (every column,
+  including user-added ones) and `updated_at`.
+- Keys are canonicalised to text. Dates become `YYYY-MM-DD`, and numbers have no trailing `.0`.
+- Saving merges rows by key. A file row with the same key updates the row, and a new key inserts a
+  row. Nothing is deleted unless the user asks (delete row, Erase this tab, replace-the-list for
+  the LLP registry).
+- Every change writes one `audit_log` entry with an action name.
+- `tenant_sheets` stores each sheet's column order and row count, so an export rebuilds the same
+  layout.
+- `tenants.last_updated_at` is "the date of the latest update" shown in the app.
+- Positional sheets (`Settings`, `_Lists`) are keyed by `_Row`.
+- Ignored on upload: `Instructions`, `Financial_Scenarios`, `Financial_Rules`, `MR_Rates`,
+  `SV_Cost_Matrix`, `EOL_Terms`, `Financial_Params`. The `Documents` sheet is listing-only (the
+  files live in storage).
+
+### B3.2 Status sheets (current state)
+
+| Sheet (table) | Key | Columns | Meaning / allowed values |
+|---|---|---|---|
+| Config (wb_config) | Setting | Setting, Value, Notes | One setting per row. `As_Of_Date`: the snapshot date. Blank means today; the engine uses its month end. `LLP_Prorate_By_Aircraft`: Yes/No, default off (§B4.6). `MR_Without_Utilisation`: Yes keeps MONTH-basis MR accruing in months without utilisation; default off. |
+| Unit_Types (wb_unittypes) | Unit_Kind, Unit_Type | Unit_Kind, Unit_Type, LLP_Driver, LLP_Link_To_Event, LLP_Soft_Threshold_Years, Notes | `LLP_Driver` FC / FH / NONE. `LLP_Link_To_Event` is chosen from that unit type's events, and together with `LLP_Soft_Threshold_Years` it soft-bundles LLPs with that event. |
+| Events (wb_events) | Unit_Kind, Unit_Type, Event_ID | Unit_Kind, Unit_Type, Event_ID, Event_Name, Driver, Hard_Limit, Soft_Threshold_Years, Workscope_Class, TAT_Days (+ read: Redelivery_Min_Remaining, legacy Redelivery_Min_Life_Years) | `Driver` FH / FC / CALENDAR_MONTHS / APU hours (`APUH`, `APU_HR`, `APU_HOURS`, `APU_HRS`), always a pick-list. `_Lists.Driver` replaces the built-in list. `Hard_Limit` is in the driver's unit. `TAT_Days`: turnaround time in days, from the start of the shop visit until the unit is back in service; blank (or negative) = none; rounded to whole days (§B4.9). No migration needed: the column lives in `data jsonb`. |
+| Event_Links (wb_eventlinks) | Unit_Type, Source_Event, Target_Event | Unit_Type, Source_Event, Target_Event, Link_Type | `Link_Type` HARD (default) / SOFT. |
+| Fleet (wb_fleet) | Tail | Tail, Aircraft_Family, MSN, Manufacture_Date, Operator, Owner, Leased_Owned, Status, Delivery_Date, Redelivery_Date, Extension_Date, LHENG_ESN, RHENG_ESN, APU_SN, Rent_Type, Monthly_Rent_USD, Monthly_Rent_EUR, Lease_Category, Asset_Kind | One row per asset. `Asset_Kind` is Aircraft / Spare Engine / APU; any spelling is accepted (AIRCRAFT, ENGINE…). A spare engine / APU row uses `Tail` = its serial. `Status` ACTIVE / SPARE, for spares only. `Leased_Owned` Leased / Owned. `Rent_Type` is FIXED / POWER BY FH / POWER BY DAY / POWER BY FC; owned assets have none. `Lease_Category` is never an entity name. |
+| Components (wb_components) | Component_ID | Component_ID, Unit_Kind, Unit_Type, Installed_On_Tail, Position | Propellers, landing gear and spare units. `Position` SPARE means a spare. |
+| Utilization (wb_utilization) | Unit_ID | Unit_ID, Unit_Kind, Annual_FH, Annual_FC, FH_FC_Ratio, Annual_Evolution_Pct, Min_Annual_FH, Max_Annual_FH, AOG_Lead_In_Months, Annual_APU_Hours, APU_Hours_Per_FH, Jan…Dec | Forward utilisation assumptions. The month columns hold the seasonal split. |
+| LLP_Registry (wb_llpregistry) | Unit_ID, LLP_PN, LLP_SN | Unit_ID, Unit_Kind, LLP_PN, LLP_SN, Description, Counter, Limit_Cycles, ToGo, SLSV, Expected_Date | Installed LLPs per engine / APU. `SLSV` = cycles used (CSN). `Limit_Cycles` blank means the limit comes from the LLP catalogue. |
+| LLP_Catalog (wb_llpcatalog) — migration 20261215000100 | Engine_Type, LLP_PN, Thrust | Engine_Type, LLP_PN, Thrust, Description, Life_Limit_Cycles, Catalog_Price, Currency, Price_Year, Price_History, Manufacturer, Notes | Manufacturer limits and prices. `Thrust` is normalised (27K, 33K, 24.5K); blank means any thrust. `Price_History` is JSON `{"2025": 500000, "2026": 520000}`. `Price_Year` / `Catalog_Price` hold the latest year. |
+| Thrust_Map (wb_thrustmap) — migration 20261215000100 | Aircraft_Type, Engine_Type | Aircraft_Type, Engine_Type, Thrust, Notes | Aircraft type → thrust its engines run at. Blank `Engine_Type` means any engine. |
+| Unit_Status (wb_unitstatus) | Unit_ID, Event_ID | Unit_ID, Event_ID, Driver, SLSV_FH, SLSV_FC, SLSV_Months, SLSV_APUH, TSN, CSN, TSN_CSN_As_Of, Last_SV_Date, TSN_At_LSV, CSN_At_LSV, WS_Type, Redelivery_Min_Remaining, Redelivery_Min_Life_Years | Since-last-shop-visit counters per unit and event. A per-unit `Driver` overrides the Events driver. Can be derived from Event_History (§B4.8). |
+| Settings, _Lists | _Row (positional) | free | `_Lists` columns feed the dropdowns: UnitKind, Driver, LinkType, WorkscopeClass, AircraftStatus, LeasedOwned, Position, RentType. Dropdowns always take the user's own values first; the built-in lists are fallbacks only. |
+
+### B3.3 History sheets
+
+| Sheet (table) | Key | Columns | Meaning |
+|---|---|---|---|
+| Historic_Utilization (wb_historicutilization) | Tail, Year, Month | Tail, Month, Year, FHs, FCs, Unit_Kind, Period_From, Period_To, TSN, CSN | Actual FH/FC per month. `Tail` = aircraft tail or unit serial. TSN/CSN are at the end of the reported period. |
+| Event_History (wb_eventhistory) | Unit_ID, Event_ID, Event_Date | Unit_ID, Event_ID, Event_Date, TSN_At_Event, CSN_At_Event, Workscope, Shop, Cost, Currency, Notes | Past shop visits. `Cost` is the actual cost, used for lesser-of-cost and LLP claims. |
+| Derate (wb_derate) | Unit_ID, Year, Month | Unit_ID, Year, Month, Derate_Pct, Assumed_Derate_Pct | Engine derate % per month (actual, or assumed). |
+| Unit_Movements (wb_unitmovements) — migration 20261213000100 | Unit_ID, Installed_Date | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes, Part_No, Installed_TSN, Installed_CSN, Removed_TSN, Removed_CSN | On-wing periods of engines / APUs. `Position` is LH / RH / APU (1/L/Left → LH, 2/R/Right → RH). A blank `Removed_Date` means still on wing. |
+
+### B3.4 Contract sheets
+
+| Sheet (table) | Key | Columns | Meaning / allowed values |
+|---|---|---|---|
+| Leases (wb_leases) | Lease_ID | Lease_ID, Asset_Kind, Asset_ID, Asset_Type, Lessor, Leased_Owned, Delivery_Date, Redelivery_Date, Currency, Monthly_Rent, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Notes | One lease per asset. `Asset_Kind` AIRCRAFT / ENGINE / APU. `Asset_ID` = tail for aircraft, serial for engine / APU. New aircraft leases get `Lease_ID` = the tail code after the dash (SX-DVS → DVS), and engines / APUs get the serial. Owned leases produce no lines. |
+| Lease_Periods (wb_leaseperiods) | Lease_ID, Period_No | Lease_ID, Period_No, Period_Start, Period_End, Monthly_Rent, Currency, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Reason, Notes | `Reason` Original / Extension / Amendment. With no rows, one implicit period runs from Delivery_Date to Redelivery_Date with the lease's rent. |
+| Lease_Events (wb_leaseevents) | Lease_ID, Event_ID, Unit_ID, Period_No | Lease_ID, Event_ID, Unit_ID, Payment_Type, Method, Basis, Rate, Rate_Table_ID, Rate_Start_Date, Escalation_Pct, Escalation_Date, Escalation_Frequency, Reimbursable, Reimbursement_Cap, Delivery_Condition, EOL_Direction, Adjustment_Method, Adjustment_Date, Params, Period_No, Currency | One rate. `Payment_Type` MR / EOL. `Method`: §B5.2. `Basis` FH / FC / MONTH / APU_HR. Blank `Unit_ID` means every unit carrying the event on the asset. `Currency` is the rate's own currency (blank = the lease currency). `Reimbursable` Yes (blank = Yes) / No. `EOL_Direction` MIRROR / ONE_WAY. `Adjustment_Method` ANNUAL_TRUE_UP or blank. `Params`: JSON, §B3.7. |
+| Rate_History (wb_ratehistory) | Lease_ID, Event_ID, Unit_ID, Effective_From | Lease_ID, Event_ID, Unit_ID, Effective_From, Period_No, Rate, Rate_Table_ID, Basis, Currency, Escalation_Frequency, Reason, Source, Notes | Dated rates and tables. `Reason` Contract / Escalation / True-up / Amendment. `Source` Invoice / Letter / Calculated. Notes "Applied rate" marks the applied (billed) rate of a reconciliation year. |
+| Rate_Tables (wb_ratetables) | Rate_Table_ID, Ratio, Derate | Rate_Table_ID, Ratio, Derate, Derate_To, Rate | Rate matrices. `Ratio` = FH/FC. `Derate` % (and `Derate_To` for bands). Table IDs written by the app: `<Lease_ID>-<Event_ID>[-<Unit_ID>]-<year>`. |
+| MR_Opening_Balances (wb_mropeningbalances) | Lease_ID, Event_ID, Unit_ID, As_Of_Date | Lease_ID, Event_ID, Unit_ID, As_Of_Date, Balance, Currency, Notes | Reserve balance on a date. The reserve continues from the next day. Rows entered with a rate carry Notes "Entered with the rate". |
+| MR_Ledger (wb_mrledger) | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference, Amount, Currency, Notes | `Type` Accrual / Payment / Claim / Reimbursement / Adjustment. Claims entered on Reserves & claims are `Claim` rows. |
+| Lease_Provisions (wb_leaseprovisions) — migration 20261213000100 | Lease_ID, Provision_ID | Lease_ID, Provision_ID, Type, Start_Date, End_Date, Params, Notes | `Type` RENT_REDUCTION ("Rent reduction — spare engine / APU installed") / OTHER ("Other provision"). `Provision_ID` = `RR-` or `SP-` + a base-36 time stamp. `Params`: §B3.7. |
+
+### B3.5 Documents, invoices, notifications, workspace
+- **Invoice_Lines (table `invoice_lines`):**
+  - Key: Doc_ID, Invoice_No, Line_No.
+  - Columns: Lease_ID, Event_ID, Unit_ID, Year, Month, Line_Type, Quantity, Quantity_Unit, Rate,
+    Amount, Currency, Notes, Reported_FH, Reported_FC, Allocation_Confidence, Approved, Asset_Ref,
+    Allocation.
+  - `Line_Type` Rent / MR / EOL / Adjustment / Other. `Quantity_Unit` FH / FC / Month.
+- **documents:** one row per stored file.
+  - Fields: Doc_ID, Kind, File_Name, Lease_ID, Asset_ID, Year, Month, Uploaded_At,
+    Extraction_Status, Notes, Status, Invoice_No, Invoice_Date, Lessor, Currency, Total_Amount,
+    Approved_By, Approved_At, Reject_Reason.
+  - Kinds: Contract / Invoice / Statement / Other.
+  - Statuses: uploaded → read → pending_approval → approved / approved_with_difference / rejected.
+  - Files are in the private bucket `fleet-docs` at `<tenant_id>/…`.
+- **notifications:** stored per tenant, with read / dismissed flags.
+- **tenants:** id, name (default "My workspace"), created_at, last_updated_at, as_of_date,
+  updated_at.
+- **tenant_members:** role owner / admin / member.
+- **audit_log** and **tenant_sheets**: as described in §B3.1.
+
+### B3.6 Migrations (`supabase/migrations/`, applied in the Supabase SQL editor or with the CLI)
+
+| File | Creates |
+|---|---|
+| 20261207000100_tenancy.sql | tenants, tenant_members, audit_log, tenant_sheets, `set_updated_at()`, `create_tenant()`, RLS (member of the tenant) |
+| 20261207000200_workbook_tables.sql | one `wb_*` table per sheet (generated from schema.py), RLS |
+| 20261207000300_documents.sql | documents, invoice_lines, notifications |
+| 20261207000400_erase.sql | `erase_tenant()`: deletes every row of the tenant |
+| 20261207000500_storage.sql | private bucket `fleet-docs` and its per-tenant policies |
+| 20261213000100_provisions.sql | wb_unitmovements, wb_leaseprovisions |
+| 20261215000100_llp_catalog.sql | wb_llpcatalog, wb_thrustmap; replaces `erase_tenant()` to include them |
+
+### B3.7 Params JSON (Lease_Events and Lease_Provisions)
+
+**Lease_Events.Params keys:**
+
+| Key | Values | Meaning |
+|---|---|---|
+| escalation_schedule | `{"2027": 4.2, "2028+": 3.0}` | Escalation % by year. A single-year entry wins over `YYYY+` ("from that year on, until the next YYYY+"). Years not covered use Escalation_Pct. |
+| covers | list or ";"/","-separated string of Event_IDs | Combined rate: one reserve on the asset; a visit of any covered event is claimed from it. |
+| ratio_lookup | interpolate (default) / bands | FH/FC lookup in the matrix. |
+| initial_ratio, initial_derate | number | First-year provisional inputs for ANNUAL_TRUE_UP. |
+| reimbursement | full (default) / lesser_of_cost | Claim basis. |
+| event_cost, event_cost_date, event_cost_escalation_pct | number, date, % | Estimated shop-visit cost, and how it escalates. |
+| lessor_contribution, lessor_contribution_escalated | number, bool (default escalated) | Lessor contribution paid at the first shop visit. |
+| running_rate, running_rate_date | number, date | Rate running now as entered (shown, not used in the maths). |
+| llp_source | catalog / direct | LLP rate from catalogue prices, or a typed rate. |
+| stub_pct | % | Stub life % for the catalogue LLP rate. |
+| llp_reserve | per_llp / pooled | How an LLP reserve pays claims. |
+| llp_escalation | catalog (default) / pct | Escalation of a catalogue LLP rate. |
+| opening_balance | number (legacy) | Still read. New balances go to MR_Opening_Balances. |
+
+**Lease_Provisions.Params keys (RENT_REDUCTION):**
+- `positions`: subset of LH, RH, APU.
+- `basis`: amount | percent, with `amount` or `percent` (percent of the month's rent).
+- `start_rule`: install | days_after, with `days`.
+- `spares`: list of serials. Empty means any known engine / APU that is not the aircraft's own.
+- `settlement`: monthly | end_of_lease.
+- `periods`: `[{from, to, amount|percent, note}]`.
+- `replacement`: `{on, positions}`.
+- `excerpts`: references to the contract excerpts kept in Documents.
+- `title`: for OTHER.
+
+## B4. Technical engine rules (`technical/engine.py`)
+
+### B4.1 Horizon and utilisation
+- `as_of` is the month end of Config `As_Of_Date` (blank → today).
+- Months are month ends from `as_of` to the later of `as_of` + 144 months
+  (`DEFAULT_HORIZON_MONTHS`) and the latest Redelivery_Date / Extension_Date in Fleet.
+- Utilisation for month m in year y after as_of:
+  - `growth = (1 + Annual_Evolution_Pct/100)^y`
+  - `FH_m = clamp(Annual_FH × growth, Min_Annual_FH, Max_Annual_FH) × share_m`
+  - `FC_m = Annual_FC × growth × share_m` (no clamp)
+  - `share_m` = that month's column ÷ the sum of the month columns. If there are none, or they sum
+    to 0, it is 1/12.
+  - `APUH_m = Annual_APU_Hours × growth × share_m`, else `FH_m × APU_Hours_Per_FH` (default 1).
+  - `AOG_Lead_In_Months` = n sets the first n months to zero.
+- An engine or APU installed on an aircraft uses the aircraft's utilisation unless it has its own
+  row.
+
+### B4.2 Starting counters
+- Taken from Unit_Status. The per-unit `Driver` beats the Events driver.
+- FC prefers the counter difference `CSN − CSN_At_LSV`.
+- APU hours fall back to `SLSV_FH`.
+- Any SLSV column present is used (tolerant pick-up).
+
+### B4.3 Monthly loop (per unit, per event)
+- Month 0 has no increment. Each later month adds the driver's utilisation; a calendar event adds 1
+  per month.
+- **Limit reached** (`slsv ≥ Hard_Limit`): a visit with trigger `LIMIT`.
+  - FH / FC events keep the overshoot: `slsv = slsv − limit`.
+  - Calendar and linked events reset to 0.
+- **Links:**
+  - A HARD target always resets with its source (trigger `HARD_LINK`).
+  - A SOFT target resets only if `limit − slsv ≤ Soft_Threshold_Years × annual utilisation of the
+    next 12 months` (calendar: × 12), trigger `SOFT_BUNDLE`.
+  - Reason text example: "Performed earlier with X — soft link (within N months of its limit)".
+- **LLPs:**
+  - Each registry part becomes event `LLP_<serial>`, FC-driven.
+  - The limit is `Limit_Cycles`, else the catalogue (§B4.6). SLSV = the registry SLSV.
+  - At the limit: trigger `LLP_REPLACEMENT`.
+  - When Unit_Types has `LLP_Link_To_Event` + `LLP_Soft_Threshold_Years`, LLPs within that many
+    years of their limit are replaced at that event's visit (soft bundle). With no threshold there
+    is no bundling.
+- **Redelivery condition:**
+  - In the redelivery month (Extension_Date, else Redelivery_Date), if
+    `limit − slsv < Redelivery_Min_Remaining` (in the driver's own unit), a visit is added with
+    trigger `REDELIVERY`.
+  - It cascades HARD links only.
+  - The per-unit Unit_Status value beats the Events value. Legacy `Redelivery_Min_Life_Years` is
+    still read.
+- **Units projected:**
+  - Airframe, LH/RH engines and APU from Fleet.
+  - Installed propellers and landing gear from Components (landing gear belongs to the tail).
+  - Spare units: Position SPARE, or Fleet spare-engine / APU rows (family "Spares").
+
+### B4.4 Outputs
+- **Event log:** one row per visit, with Date, Tail, Position, TAT_Days, Return_Date, Unit_ID,
+  Unit_Kind, Unit_Type, Event_ID, Event, Driver, SLSV_at_SV, Trigger, Reason, Est_Cost,
+  Cost_Currency. `TAT_Days` = the event's own `_tat` (0 when blank; LLP events always 0);
+  `Return_Date = Date + TAT_Days` days (§B4.9).
+- **Unit series:** the monthly counters, for the Excel export and the EOL calculation.
+- **Powerplant units:** the next date, next event and reason per engine / APU.
+- **LLP projected date:** the soonest projected replacement among all `LLP_<sn>` events, including
+  bundles.
+
+### B4.5 Interpolation (shared helpers)
+- `interp_1d` interpolates linearly. `step_1d` uses from–to bands, without interpolation.
+- Both clamp at the table edges and never extrapolate.
+- Derate bands are `[Derate, Derate_To)`, with the top band inclusive:
+  - Below the lowest band → the lowest band. Above the highest → the highest.
+  - A value in a gap uses the band with the nearest bound (a tie goes to the lower band).
+- A grid of points (FH/FC × derate) is interpolated bilinearly.
+
+### B4.6 Thrust, LLP catalogue and proration
+- **`norm_thrust`:** "27,000 lbf" / "27k" / 27000 → "27K"; 24500 → "24.5K".
+- **`thrust_map`:** (aircraft type, engine type or "") → thrust.
+- **`unit_application(serial)`:** the thrust mapped for the aircraft type the engine is on, else
+  that aircraft type.
+- **`catalog_entry(engine type, P/N, application)`** picks, in order:
+  1. the row for that application;
+  2. the row with no application;
+  3. the only row with that P/N in any type;
+  4. a loose match;
+  5. the lowest limit.
+
+  When the thrust is unknown, it takes the lowest limit. Tests:
+  - P/N ambiguous across types → none.
+  - "thrust unknown: the lowest limit" (15,000 vs 20,000).
+- **Proration** (Config `LLP_Prorate_By_Aircraft` = Yes; off by default):
+  - Cycles flown per application come from Unit_Movements (`Installed_CSN` → `Removed_CSN`); an
+    open period runs to the current CSN.
+  - `life used = Σ cycles_a ÷ limit_a`. Cycles at an unknown application count at the lowest
+    limit.
+  - Equivalent cycles = `life used × the current limit`. Used only when the registry has no limit.
+  - Worked test: 6,000 FC at limit 25,000 + 4,000 FC at limit 20,000 → 24 % + 20 % = 44 %
+    → remaining ≈ 11,200 of 20,000.
+- **`llp_rate(parts, stub, year)`:**
+  - `rate_part = price_in(year) ÷ (limit × (1 − stub%/100))`
+  - `total = Σ rate_part`
+  - `weight_part = rate_part ÷ total`
+  - It returns the parts, their years and the missing parts (parts with no price or limit).
+  - `price_in(year)` = that year's price, else the latest earlier year, else the earliest year.
+
+### B4.7 Consistency (`consistency.py`)
+- C01–C09, X01, X02: as in Part A §4.
+- Codes added since:
+  - **C10**: a ledger claim is greater than the reserve balance.
+  - **C11**: an opening balance or ledger row in a currency other than the lease / rate currency.
+    It is an error, and the row is excluded.
+  - **C12**: TSN/CSN differ across a unit's rows (info).
+  - **C00**: the check itself failed.
+- Derived counters: `SLSV_Months = days ÷ 30.4375`.
+
+### B4.8 Event_History → counters
+- Event_History (date + TSN/CSN at the event) derives the since-visit counters (one source of
+  truth).
+- Every inconsistency is flagged, both within the file and between the Excel file and the
+  database (Part A §4).
+
+### B4.9 Turnaround time (TAT) and downtime
+Source: `Events.TAT_Days` (backend ea73f74, fc04fc8, 07e7b1a; frontend e7a4faf). The round-2
+rules (07e7b1a) answer findings T1, T2, T3, T4 and T6 of `docs/qa/PRODUCT_REVIEW_20261217_0119.md`;
+its other findings are listed in §B11.
+
+- **Reading.** `_events_by_type` reads `TAT_Days` into the event as `tat`. `_tat(e)` turns it into
+  whole days: `int(round(tat))`; blank, text, NaN or negative → 0. Tests: blank / NaN → 0, 45.0 → 45,
+  −3 → 0.
+- **Event log.** Every projected visit (LIMIT, HARD_LINK, SOFT_BUNDLE, LLP_REPLACEMENT, REDELIVERY)
+  carries `TAT_Days = _tat(event)` and `Return_Date = Date + TAT_Days` days. `Date` is the
+  projection month end.
+- **LLP events take the engine visit's TAT (T3).** When the unit type has an `LLP_Link_To_Event`
+  (Unit_Types) and that event is on the unit, every LLP event (`LLP_<sn>`) of the unit gets
+  `tat` = the link event's `tat` (whether or not `LLP_Soft_Threshold_Years` is set). An LLP that
+  reaches its limit on its own therefore grounds the engine for that TAT. Without a link event,
+  LLP events have no `tat` (0).
+- **`downtime_fraction(dates, start, days)`.** For each projection month (month-end dates), the
+  share of the calendar month inside `[start, start + days)`:
+  `share = min(1, overlap_days ÷ days_in_month)`; 0 when `days` ≤ 0. Test: months Jan–Mar 2027,
+  start 31 Jan 2027, 29 days (→ 1 Mar exclusive) → Jan 1/31, Feb 1.0, Mar 0.
+- **`off_union(ms, me, intervals)` (T6).** Share of the period `[ms, me)` covered by the union of
+  `[start, end)` intervals: each interval is clipped to the period, the clipped intervals are
+  sorted and merged (overlaps counted once), and
+  `share = min(1, merged_days ÷ max(days of the period, 1))`. Test
+  (`test_overlapping_downtimes_count_once`): June 2027, intervals 1–16 Jun and 10–26 Jun → 25/30.
+- **`downtime_union(dates, intervals)`.** For each projection month (month start of each date to
+  one month later), `off_union` of all the intervals.
+- **Downtime intervals per unit.** `_project_unit` keeps the unit's original monthly FH, FC and
+  APU hours (`fh0`, `fc0`, `apuh0`) and a list `off` of downtime intervals
+  `(start, start + TAT_Days days)`: the airframe groundings of its tail (below) and its own visits.
+  The flying used is always `original × (1 − downtime_union(dates, off))`, so overlapping
+  downtimes (an engine visit while the aircraft is in a check) are counted once.
+- **The unit's own downtime (technical engine).** When events reset in month i (limit reached):
+  - **One downtime per visit (T2):** `tat` = the largest `TAT_Days` among all events of this unit
+    written to the event log in that step: the events that reached their limit, the HARD- and
+    SOFT-linked events done with them, and LLPs replaced with them. The longest workscope sets
+    the downtime.
+  - The interval `(month-end date, + tat days)` is added to `off`, and months i+1 onward are
+    recomputed as `original × (1 − downtime_union)`; month i itself and earlier months are left
+    unchanged. FH / FC / APU-hour counters stand still while the unit is in the shop, and its next
+    FH / FC visit moves later.
+  - **Calendar checks count from release (T4):** for each event done in that visit whose driver
+    starts with `CALENDAR`, after the reset `slsv = slsv − tat ÷ (365.25 ÷ 12)` (months), so its
+    next due date counts from `Return_Date`, not from the visit start. Calendar events still add
+    1 per month.
+  - Redelivery visits carry TAT_Days / Return_Date but add no downtime.
+  - Test (`test_tat_freezes_the_unit_and_moves_the_next_visit`): 300 FH / 100 FC a month, limit
+    3,000 FH, SLSV 2,900. Without TAT: TAT_Days 0. With 92 days: TAT_Days 92,
+    Return_Date = Date + 92 days, and the next visit is at least 85 days later than without TAT.
+  - Test (`test_linked_event_tat_sets_the_downtime`): engine E1, 300 FH a month from 31 Dec 2026;
+    event A (FH limit 3,000, SLSV 2,900, TAT 30) HARD-linked to B (FH limit 20,000, SLSV 1,000,
+    TAT 90). A is due in January 2027 and B goes with it; the downtime is 90 days, so A's
+    since-visit series for Feb–May 2027 is 200.0, 200.0, 200.0, 200.0 (no FH Feb–Apr).
+  - Test (`test_calendar_check_counts_from_release`): airframe C-check, CALENDAR_MONTHS limit 24,
+    23 months used, TAT 61, 300 FH a month from 31 Dec 2026. The check is done in January 2027
+    and the unit is back early April 2027; the next check is on or after 31 Mar 2029 (24 months
+    after release, not January 2029).
+- **Aircraft on the ground (airframe events).** Airframes are projected first, then each tail's
+  engines / APU, propellers and landing gear. For every unit that is not an AIRFRAME and has a
+  tail, each AIRFRAME event of that tail with TAT_Days multiplies the unit's FH, FC and APU hours by
+  `1 − downtime_union(dates, intervals)` where each AIRFRAME visit gives the interval
+  `(airframe Date, + TAT_Days days)` (this includes the visit month). The unit's own visits are
+  added to the same interval list later (union, above).
+  [code note: the commit message says "engines / APU"; the code applies it to every non-airframe
+  unit on the tail, so installed propellers and landing gear too.]
+- **Soft-link look-ahead.** The forward 12-month sums (annual FH / FC / APU hours for
+  Soft_Threshold_Years tests) are computed once, before the monthly loop: they include the airframe
+  grounding but not the unit's own later TAT downtime.
+- **Finance effects** (§B5.1, §B5.4):
+  - MR claims for projected visits fall in the month of `Return_Date` (`_done`), not the visit
+    month. A visit that starts inside the lease and returns after redelivery is claimed in the
+    redelivery month (T1, §B5.4).
+  - Projected months: utilisation is reduced by the share of the month in the shop
+    (`_Ctx.off_share` = `off_union` of the unit's own visit intervals plus its tail's AIRFRAME
+    intervals, overlaps counted once), so flight-based MR (FH / FC / APU hours) stops during TAT.
+    MONTH-basis MR and rent continue.
+  - [code note: the projection leaves the visit month itself at full flying (months ≤ i are not
+    recomputed), while finance takes the shop days of that month off (e.g. 1/31 for a visit
+    dated 31 Jan). This is open finding T7, §B11.]
+- **API.** `/forecast/events` returns `tatDays` (integer, 0 = none) and `returnDate`
+  (`Return_Date`, else the due date).
+- **Screens.** "Back in service" column in event tables and in the Event Log export (§B7.2).
+
+## B5. Finance engine rules (`financial/engine.py`, `provisions.py`, `rates_view.py`)
+
+### B5.1 General rules
+- **Months.** Keyed by their first day.
+- **Proration.** Rent and MR in the delivery and redelivery months are prorated by days.
+- **Rounding.** Amounts are rounded to 2 dp, half-up.
+- **Sign.** The lessee pays = positive. Claims, credits and reductions are negative.
+- **Line columns:** month, lease_id, asset_id, unit_id, event_id, type, amount, currency, units,
+  rate, ratio, derate, source, note, period_no, line_type, balance_after, tag.
+  - `tag` is actual / computed / projected.
+  - `source` is HISTORICAL / PROJECTED.
+- **Order of lines within a month:** RENT 0, RENT_REDUCTION 0.5, MR_ACCRUAL 1,
+  ADJ_DEBIT / ADJ_CREDIT 2, LESSOR_CONTRIBUTION 2.9, MR_CLAIM 3, MR_REIMBURSEMENT / MR_PAYMENT 3.5,
+  MR_BALANCE 4, EOL_COMP 5.
+- **Utilisation:**
+  - Months ≤ the As_Of month use Historic_Utilization: the unit's own row, else its tail's.
+  - Later months use the projection.
+  - **Shop downtime (TAT, fc04fc8).** In projected months after the As_Of month,
+    `FH = FH × (1 − off)` and `FC = FC × (1 − off)`, where `off = _Ctx.off_share(unit, month)`:
+    - Built once from the projected events with `TAT_Days > 0` (any trigger, linked events
+      included): each gives the interval `[Date, Date + TAT_Days)`, kept under its Unit_ID; an
+      AIRFRAME event is also kept under its tail (aircraft on the ground).
+    - `off = min(1, max over the unit's intervals and its tail's airframe intervals of
+      overlap_days ÷ days_in_month)` (the largest single overlap, not a sum).
+    - Months with Historic_Utilization (≤ As_Of) are never reduced.
+    - Effect: FH / FC / APU_HR-basis MR stops while the unit is in the shop. MONTH-basis MR
+      (`units` = the month fraction) and rent are not reduced. The FH/FC ratio is unchanged.
+    - Test (`test_no_flight_mr_while_the_unit_is_in_the_shop`): engine E1, 3,650 FH / 1,825 FC a
+      year, FLAT FH 100, visit 28 Feb 2025 with TAT 32 days (back 1 Apr 2025) → the March accrual
+      has 0.0 units; April accrues again.
+  - Ratio = FH/FC. When FC = 0 it is the previous ratio, else the default / lowest ratio.
+- **Derate:**
+  - Order: actual → assumed → the mean of the last 12 months → the method default.
+  - An aircraft uses the mean of its engines.
+- **Owned and contract-only assets.**
+  - Owned leases produce nothing.
+  - A contract-only asset (not in Fleet) gets rent and MONTH-basis MR only.
+
+### B5.2 Methods (registry, "puzzle pieces")
+- Categories: RATE / ADJUSTMENT / EOL / RENT.
+- Parameter types: number / text / date / choice / table / bool.
+- `GET /finance/methods` lists the methods, and the frontend builds its forms from it.
+
+| Method | Rate for a month |
+|---|---|
+| FLAT | `Rate` |
+| RATIO_CURVE | the Rate_Tables curve at that month's FH/FC (interpolate, or bands by `ratio_lookup`) |
+| RATIO_DERATE_POINTS | bilinear on the FH/FC × derate grid |
+| RATIO_DERATE_BANDS | FH/FC (interpolate) within derate bands `[Derate, Derate_To)` |
+| ANNUAL_TRUE_UP (adjustment) | §B5.6 |
+
+### B5.3 Escalation
+- `rate_m = base × Π (1 + pct_k/100)` over the escalation dates k with
+  `rate_start < date_k ≤ month start`.
+- The first date is `Escalation_Date`. If it is blank: `Rate_Start_Date + one frequency step`.
+- The step is `Escalation_Frequency`: Annual 12 months, Semi-annual 6, Quarterly 3, Monthly 1,
+  Once 0 (one step only), None = no escalation. Blank = Annual.
+- `pct_k` comes from `escalation_schedule` for that date's year (single year beats `YYYY+`), else
+  `Escalation_Pct`.
+- **Rent** escalates per lease period from `Period_Start`, using that period's
+  Rent_Escalation_Pct / Date / Frequency.
+- **Rate_History:**
+  - The latest usable row with `Effective_From ≤ date` sets the base. Escalation continues from
+    Effective_From.
+  - A rate-only row on a table event is used only while the event has ANNUAL_TRUE_UP; it expires at
+    the next adjustment date (provisional).
+  - A row that holds Rate + Rate_Table_ID with Notes "Applied rate" is split by the loader into an
+    applied-rate row and a table row.
+
+### B5.4 MR accrual, reserve, claims
+- **Accrual:**
+  - `accrual = units × rate`, where units = FH / FC / APU hours / 1 (MONTH), prorated in boundary
+    months.
+  - It starts at `Rate_Start_Date` and only in months with utilisation. MONTH basis also accrues
+    without utilisation when Config `MR_Without_Utilisation` = Yes.
+- **Units:**
+  - A blank `Unit_ID` on an aircraft lease gives every unit carrying the event its own reserve.
+  - A per-unit row replaces the all-engines row for that unit. The engine issues the INFO "has its
+    own rate — the all-engines rate does not apply to it" (no double accrual).
+- **Combined rate (Params covers):**
+  - One reserve on the aircraft (event_id = the combined name).
+  - A visit of any covered event is claimed from it: projected or Event_History, on any unit of
+    that tail.
+- **Currency.** A rate's own `Currency` sets the reserve, claim and check currency. There is no
+  conversion; a mismatch gives a warning.
+- **Claim at a shop visit:**
+  - Visits come from the projection, plus Event_History up to as_of. Event_ID `LLP` matches
+    `LLP_*`.
+  - **Claim month (TAT, ea73f74).** A projected visit is claimed in the month the unit is back in
+    service: `_done(e)` = the month start of `Return_Date`, else of `Date`. This applies to single
+    events (`_sv_months`), combined rates (`_pool_visits`) and LLP replacements
+    (`llp_replacements`). Event_History visits keep their own date.
+  - **Visit returning after redelivery (T1, 07e7b1a).** A projected visit with
+    `month(Date) ≤ redelivery month < month(Return_Date)` (it starts inside the lease and is back
+    after it) is claimed in the redelivery month instead of the return month:
+    - single events: in `_mr_lines` the visit's `_done` month is replaced by the redelivery month
+      (Event_ID `LLP` matches every `LLP_*` event of the unit);
+    - LLP replacements: `llp_replacements(uid, m, hist, rd)` also returns such an LLP event when
+      `m` = the redelivery month;
+    - combined rates (pooled `covers`) are not changed by this rule [code note: a combined-rate
+      visit returning after redelivery is still claimed only in its return month, which is
+      outside the lease].
+    - The claim is a normal MR_CLAIM line in the redelivery month; there is no separate
+      "post-lease claim" line, and redelivery-condition visits are not moved earlier to finish by
+      redelivery.
+    - Test (`test_visit_started_in_the_lease_and_finished_after_redelivery_is_claimed`): aircraft
+      lease SX-T1 1 Jan 2025 → 31 Dec 2025, engine E1 3,650 FH / 1,825 FC a year, PRSV FLAT FH
+      100, Reimbursable Yes; PRSV visit 30 Nov 2025, TAT 45, Return_Date 14 Jan 2026 → exactly one
+      MR_CLAIM, in December 2025, amount below −300,000.
+  - Test
+    (`test_tat_claim_falls_when_the_unit_is_back`): LLP visit 15 Jun 2025, Return_Date 5 Aug 2025,
+    pooled LLP reserve at 10,000 a month, cost 100,000 → one MR_CLAIM in August 2025 of −80,000.00
+    (8 months collected by August).
+  - `claim = min(balance, Reimbursement_Cap)`, and the balance resets to 0 (the excess is forfeited
+    to the lessor).
+  - `reimbursement = lesser_of_cost`: `claim = min(claim, cost)`, and the rest stays in the reserve.
+    The cost is the Event_History cost, else `event_cost` escalated from `event_cost_date` by
+    `event_cost_escalation_pct` (else the rate's %).
+  - `Reimbursable` = No: no claim.
+  - A visit outside the lease: no claim.
+  - Provision `replacement` on for that position: a projected visit of that engine gives no claim,
+    and MR keeps accruing.
+- **Lessor contribution.**
+  - Paid once, at the first shop visit, as line type `LESSOR_CONTRIBUTION` (negative).
+  - It is escalated (default) or fixed, and capped at the visit cost.
+- **Ledger:**
+  - Claims entered in MR_Ledger count on their own, on any date, and replace the computed claim in
+    that month.
+  - A claim entered ahead of time is kept.
+  - The ledger replaces computed history only when it has Accrual / Payment / Adjustment rows.
+  - C10 flags a claim greater than the balance.
+- **Opening balance.** An MR_Opening_Balances row starts the reserve the day after `As_Of_Date`,
+  shown as an MR_BALANCE line tagged actual.
+- **End of lease.** The balance left at redelivery is shown as "end-of-lease balance — retained by
+  lessor".
+- **Lease periods and gaps:**
+  - The MR balance carries across lease periods.
+  - A gap between periods is off lease: no rent and no MR, plus a warning and a notification.
+  - Overlapping periods are an ERROR, and that lease produces no lines.
+
+### B5.5 LLP reserve
+- **Catalogue rate** (`Params.llp_source = catalog`):
+  - The rate is `llp_rate(...).total` for the start year (Rate_Start_Date, else delivery), from the
+    engine's registry parts with the catalogue prices and limits, and `stub_pct`. The method
+    becomes FLAT.
+  - `llp_escalation = catalog` (default): `escalation_schedule[y] = (total_y ÷ total_{y−1} − 1) × 100`
+    for every catalogue year. After the last catalogue year, Escalation_Pct applies.
+  - **Once a year on 1 January (032e516).** With `llp_escalation = catalog` the rate's
+    Escalation_Frequency is set to Annual and its first escalation date to 1 January of the start
+    year + 1, whatever Escalation_Frequency / Escalation_Date say (catalogue prices are
+    calendar-year lists). With `pct` the entered frequency and date apply.
+    Test (`test_llp_catalogue_escalation_steps_once_a_year_whatever_the_frequency`, run for Annual,
+    Semi-annual, Quarterly and None; Escalation_Date 2025-10-24, 3 %): PA 2025 400,000 / 2026
+    422,000 at 20,000 cycles, PB 100,000 at 10,000 cycles, start 24 Apr 2025 → Dec 2025 rate 30.0;
+    Jan 2026 31.1 (422k/20k + 100k/10k); Dec 2026 31.1.
+  - `pct`: Escalation_Pct only.
+- **Claims:**
+  - `llp_reserve = per_llp`:
+    `share = weight × (balance + claimed so far) − claimed for that part`, and
+    `claim = min(cost, share, room under the cap, balance)`.
+  - `pooled`: `claim = min(cost, room, balance)`.
+- **Replacement cost:**
+  1. the Event_History cost;
+  2. else the catalogue price of that year (after the last year: `last × (1 + esc%)^(years after)`);
+  3. else the price × the escalation factor.
+- **Warnings:** no price or limit for a part; catalogue currency ≠ rate currency.
+
+### B5.6 ANNUAL_TRUE_UP
+- Reconciliation dates are `Adjustment_Date + n years`. A stub last year is reconciled in the last
+  month.
+- **Provisional rate** for a year = the matrix at the previous year's actual ratio (+ derate). The
+  first year uses:
+  1. the 12 historical months before it;
+  2. else `initial_ratio` / `initial_derate`;
+  3. else the first month's ratio.
+- **Adjustment:** `ADJ = Σ (R_actual × escalation factor − billed rate) × units`. It is posted as
+  ADJ_DEBIT (> 0) or ADJ_CREDIT (< 0) at the reconciliation date.
+- **Applied rates.** In the database they are Rate_History rows with Notes "Applied rate". "Rates
+  applied per year" shows them.
+
+### B5.7 EOL compensation
+- Used at return = the counter at redelivery − `Delivery_Condition`.
+- The rate is taken at the average ratio / derate since the last shop visit, escalated to the
+  redelivery date.
+- `EOL = used × rate`, once, at final redelivery.
+- MIRROR pays both ways. ONE_WAY floors at 0.
+
+### B5.8 Rent and provisions
+- **Rent** per period: `Monthly_Rent × escalation`, prorated by days in the boundary months
+  (§B5.3).
+- **RENT_REDUCTION** (`provisions.py`):
+  - **Segments.** For each Unit_Movements row on the leased tail, in a covered position, of a
+    counting spare, the segment runs from `max(install + days if days_after, provision start,
+    delivery)` to `min(removal, provision end, redelivery)`.
+  - **Unknown install date.** Notes "Installed before …" mean the install date is unknown, so the
+    segment runs from the provision start.
+  - **Monthly amount** = the amount, or the percent × that month's rent. It is taken from the
+    period in force; an earlier open period stops when an amendment starts. The amount is prorated
+    by days.
+  - **Line type** `Rent` (nets the rent invoice). Settlement monthly, or one sum in the redelivery
+    month (`end_of_lease`).
+  - **Notification:** an open installation gives the warning `rent_reduction` ("applies since
+    <date>").
+
+### B5.9 Reminders and notifications
+- `reminders(model, from, days)` returns the kinds RENT_ESCALATION, RATE_ESCALATION, ADJUSTMENT,
+  PERIOD_END, REDELIVERY.
+- Notification kinds: `escalation_due`, `adjustment_due`, `redelivery_due`, `off_lease_gap`,
+  `rent_reduction`, plus invoice and approval notices (Part A §7.2).
+
+### B5.10 Invoice reconciliation (`reconcile.py`)
+- **Type mapping:**
+  - Rent → RENT.
+  - MR ≥ 0 → MR_ACCRUAL; MR < 0 → MR_CLAIM.
+  - EOL → EOL_COMP.
+  - Adjustment → ADJ.
+  - Other is never matched.
+- **Aggregation.** Both sides are aggregated per (Lease, Event, Unit, Year, Month, type).
+- **Differences:**
+  - `ΔA = A_invoice − A_calc`. Flag C09 when |Δ| ≥ 0.01 in amount, quantity or rate
+    (`FLAG_MIN_DIFF = 0.01`; the tolerance band is kept but off).
+  - Split: utilisation part `(Q_i − Q_c)·R_c`, rate part `(R_i − R_c)·Q_i`, residual.
+- **Status per row:** matched / invoice_only / calculated_only.
+
+### B5.11 Worked examples (all in tests; all data fictional)
+
+| Test | Inputs | Result |
+|---|---|---|
+| MR example 1 (`test_mr_example1_fourteen_months_one_claim`) | Engine lease 2025-03-16 → 2026-04-20, FLAT FH 200, +3 % from 2026-01-01, cap 800,000; 300 FH / 150 FC a month; visit 2026-02-28 | 14 accruals. The first is 30,967.74 (154.8387 FH, prorated). Claim −694,567.74 in Feb 2026. Accruals total 797,567.74. Final balance 103,000.00, "retained by lessor". February order: MR_ACCRUAL → MR_CLAIM → MR_BALANCE. |
+| MR example 2 (cap binding) | APU, MONTH 15,000, cap 100,000, visit 2025-08-31 | Claim −100,000.00, final balance 60,000.00 (blank Reimbursable = Yes) |
+| MR example 3 | Same, visit 2026-02-28 (after redelivery) | No claim, final balance 180,000.00 |
+| Rent escalation / owned | 10,000/month, +5 % from 2026-01-01 | 15 rent lines, 10,000.00 → 10,500.00; the owned lease has none |
+| EOL | Delivery condition 2,000 FC, FLAT 90, +3 %/yr from 2023 | 5,500 used, MIRROR or ONE_WAY → 365,171.33. 1,200 used, MIRROR → −83,467.73; ONE_WAY → 0.00. RATIO_CURVE (1.0→100, 2.0→80) → 348,941.50, or 324,596.74 at 2.6 FH/FC. |
+| True-up example 1 | Curve 1.0→320, 1.5→280, 2.0→250; FH basis | 2025 accrual 82,200.00/month. ADJ_CREDIT −43,200.00 on 2026-01-01. 2026 provisional rate 262.00. |
+| True-up example 2 | With +2 % from 2025-07-01 | ADJ_DEBIT 163,620.00 on 2026-01-01 |
+| Lease periods 1 | Two periods meeting in March 2027 | March: 128,108.47 (P1) + 139,838.71 (P2) = 267,947.18 |
+| Lease periods 2 | MR 18.00 → 20.00 from 2027-03-15; opening balance 52,400 | March accruals 1,323.79 + 1,700.00 (70 + 85 FC). Rate 18.91125. Balance 55,423.79. |
+| Lease periods 3 (implicit period) | 285,000, +2 % from 2024-11-01 | Nov 2026 302,444.28; Oct 2030 258,835.72 (prorated) |
+| Lease periods 4 (extension) | 18,000 +3 % → period 2 16,500 +2 % | Dec 2028 19,669.09; Jan 2029 16,500.00; Jan 2030 16,830.00 |
+| Rate history 1 | FLAT history then escalation | 38.00 → 39.20 → 40.00 → 41.20 (Feb 2027 accrual 6,180.00) → 42.436 → 43.70908 (Feb 2029, 5,245.09, period 2) |
+| Rate history 3 | Billed provisional 275.00 + true-up | 2025 accruals 82,500.00 × 12 = 990,000.00; ADJ_CREDIT −46,800.00 |
+| Combined rate | LANDING GEAR covers NOSE_LG, MLG_LH, MLG_RH, MONTH 10,000 | Claims −60,000 (Jun) and −40,000 (Oct). A visit on another tail and a PRSV are ignored. |
+| Rate currency | MONTH 1,000, Currency "eur" | 3 accruals in EUR |
+| Per-engine rate | All engines 100 + E1 300, 3 months | E1 900, E2 300 |
+| LLP catalogue rate | PA 400k / 20,000 cyc, PB 100k / 10,000 cyc, stub 20 % | 37.5 per cycle |
+| LLP per-LLP reserve | Rate 10,000/month, visit of part PA in June | Claim −40,000 (2/3 of the 60,000 collected) |
+| LLP pooled reserve | Cost 50,000 | Claim −50,000, June balance 10,000 |
+| LLP catalogue years | Price_History 2024–2026, +5 % | 2025: 30.0; 2026: 33.0; 2027: 34.65 (no 2027 price → Escalation %) |
+| LLP catalogue escalation once a year | PA 400k (2025) / 422k (2026), 20,000 cyc; PB 100k, 10,000 cyc; frequency Annual / Semi-annual / Quarterly / None, Escalation_Date 2025-10-24, 3 % | Dec 2025 30.0; Jan 2026 31.1; Dec 2026 31.1 (steps on 1 January only) |
+| TAT claim month | LLP visit 15 Jun 2025, back 5 Aug 2025; pooled, 10,000/month, cost 100,000 | One claim −80,000.00 in Aug 2025 |
+| TAT, no flight MR in the shop | E1 3,650 FH/yr, FLAT FH 100; visit 28 Feb 2025, TAT 32 days | March accrual 0.0 units; April accrues |
+| TAT downtime (technical) | 300 FH/month, limit 3,000, SLSV 2,900, TAT 92 days | Return_Date = Date + 92 d; next visit ≥ 85 days later than without TAT |
+| `downtime_fraction` | Start 31 Jan 2027, 29 days | Jan 1/31, Feb 1.0, Mar 0 |
+| TAT visit back after redelivery | Lease 1 Jan – 31 Dec 2025; PRSV FLAT FH 100; 3,650 FH/yr; visit 30 Nov 2025, TAT 45, back 14 Jan 2026 | One MR_CLAIM, in Dec 2025, below −300,000 (not "retained by lessor") |
+| TAT, one downtime per visit | A (FH 3,000, SLSV 2,900, TAT 30) HARD-linked to B (TAT 90); 300 FH/month | 90 days off; A series Feb–May 2027 = 200, 200, 200, 200 |
+| TAT, calendar from release | C-check 24 months, 23 used, TAT 61, done Jan 2027 | Next check ≥ 31 Mar 2029 (from release, not Jan 2029) |
+| `off_union` | June 2027, 1–16 Jun and 10–26 Jun | 25/30 (overlap counted once) |
+| Rent reduction | 31,000/month, spare on wing 16 Mar – 10 May 2026 | Mar −16,000.00 (16/31), Apr −31,000, May −10,000.00 (10/31); rent itself unchanged |
+| Rent reduction, amendment | 31,000 to 31 Mar 2026, then 40,000 | Mar −16,000, Apr −40,000, May −12,903.23 |
+| Rent reduction, end of lease | Same movement | Nothing monthly; one total (−57,000.00) in Feb 2031 |
+
+## B6. API
+
+All routes need `Authorization: Bearer <Supabase access token>`, except `/` and `/health`. Each user
+has an in-memory session bucket.
+
+### B6.1 Session model
+- **Two sources** per session: `database` (the saved database) and `excel` (an uploaded workbook,
+  memory only).
+  - `POST /data/source` switches between them; every page follows.
+  - `PUT /data/sheets` refuses with 409 while the database is shown.
+- **Opening and sign-out.** On open and on sign-out the app calls `POST /data/clear`; on open it
+  then calls `/db/load` when a database exists.
+- **After a backend restart** the saved database reopens automatically. Parallel requests wait for
+  that one reopen.
+
+### B6.2 `api/main.py`
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | / , /health | Liveness; `ai_configured` |
+| GET | /snapshot | Loaded state, as-of, counts |
+| GET | /fleet/summary, /fleet/aircraft?as_of, /fleet/aircraft/{tail}, /fleet/status, /fleet/rent | Fleet views (active fleet as of a date) |
+| GET | /fleet/utilisation, /fleet/utilisation/units, /utilisation/historic | Utilisation (forward, per unit, actual history by kind) |
+| GET | /forecast/events, /llps, /powerplant/units | Projection outputs. Each `/forecast/events` row has id, tail (a spare shows its own serial), unit, kind, family, event, category, dueDate, reason, reasonText, cost, costCurrency, position (LH / RH / APU / AIRFRAME / LG / SPARE), and `tatDays` (integer, 0 = none) / `returnDate` (Return_Date, else dueDate) (§B4.9) |
+| GET | /llp-rate?units&stub&year | Catalogue LLP rate preview (parts, weights, missing) |
+| GET | /data/sheets, /data/sheets/names, /data/sheets/{name} | Session sheets |
+| POST | /data/upload | Load an Excel workbook into the session (source = excel) |
+| PUT | /data/sheets | Edit the session Excel (409 if the database is shown) |
+| POST | /data/clear | Empty the session |
+| POST | /ai/ask {question, page, history} | Claude with tools over the fleet and lease finance |
+| POST | /report | Management briefing |
+| GET/POST | /market/upload, status, report, operators, operator, lessor, types, type, settings, export; POST /market/insights | Market Intelligence |
+| GET | /finance/methods, /finance/status, /finance/cashflows (lease_id/lease, asset_id/asset, from, to), /finance/consistency, /finance/notifications, /finance/reconciliation, /finance/reminders, /finance/leases | Finance |
+| PUT/DELETE | /finance/leases/{id} | Edit / delete a lease |
+| GET | /export/{name} | Excel exports and the guide files (sample, template, presentation) |
+
+### B6.3 `api/db_routes.py`
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | /db/status, /db/sheets, /db/export, /db/audit | Database state, sheets, "Download everything (Excel)", audit |
+| POST | /db/open, /db/start, /db/load | Open / start (empty or from the session) / load into the session |
+| POST | /db/preview, /db/preview-excel {sheets} | Preview a save (all sheets, or chosen sheets of the session Excel) |
+| POST | /db/save {resolutions, name, load, keep_view} | Save the previewed changes |
+| POST | /db/erase {password} | Erase everything; 403 on a wrong login password. [code ≠ doc: Part A §2 and §8 say typed "ERASE" / `{confirm:"ERASE"}`; since abe594c the route requires the login password, checked with Supabase Auth. The store method still checks the word internally.] |
+| POST | /data/source | Switch database ↔ excel |
+| GET | /db/table/{sheet} | Rows of one sheet |
+| POST/PUT/DELETE | /db/table/{sheet}/row | Add / edit (a key change renames) / delete one row |
+| DELETE | /db/table/{sheet}/rows | Erase this tab (every row of one sheet) |
+| GET | /db/rates/{lease} | Rate cards per event and unit (matrix by year, applied, revisions, covers, LLP fields, running and history from the forecast) |
+| POST | /db/rates/{lease}/event | Edit a rate in place: editable columns + Params keys reimbursement, event_cost, event_cost_escalation_pct, event_cost_date, lessor_contribution, lessor_contribution_escalated, ratio_lookup, initial_ratio, running_rate, running_rate_date, llp_source, llp_reserve, stub_pct, llp_escalation |
+| POST | /db/rates/{lease}/setting {mode monthly \| annual_reconciliation} | Rate adjustment |
+| POST | /db/rates/{lease}/escalation {year, pct, onward} | One year's or "from year on" escalation; pct null removes it |
+| DELETE | /db/rates/{lease}/event?event_id&unit_id | Delete a rate: its Lease_Events rows (all periods) and Rate_History rows; 404 if none |
+| POST | /db/rate-table | Save a whole rate table + the Lease_Events / Rate_History row that uses it, in one change |
+| POST | /db/leases/{lease}/rename {new_id} | Rename a Lease_ID everywhere (sheets, table IDs `<id>-…`, documents) |
+| GET | /db/reserves/{lease}?as_of&last_invoice | Reserve per event: entered balance, claims, balance at today / last invoice / a date, next projected claim |
+| GET | /db/provisions/{lease} | Provisions, reductions to date, replaced engines, installations |
+| POST | /db/movements/read, /db/movements/save | Installations file for provisions |
+| POST | /contracts/read (file, amendment, lease_id), /contracts/apply | Claude reads a contract → proposal → apply; the file is kept |
+| POST/GET/DELETE | /documents, /documents/{id}/file, /documents/{id}, /documents/{id}/extract, /documents/{id}/lines, /approval-preview, /approve, /reject | Documents and invoice workflow (Part A §7.1) |
+| GET/POST | /notifications, /notifications/{id}/read, /notifications/{id}/dismiss | Notifications |
+| POST | /claims/read | Claude reads a claim invoice |
+| GET/POST | /db/utilisation/template, /read (file, sheet), /save {rows, update_status} | Utilisation upload |
+| GET/POST | /db/derate/template, /read, /save | Derate upload |
+| GET/POST | /db/engines/template, /read, /save; GET /db/engines/locations | Engines log |
+| GET/POST | /db/llp-catalog/template, /read (engine_type), /save | LLP catalogue (merges price years into Price_History) |
+| GET/POST | /db/thrust-map/template, /read, /save | Thrust map |
+| GET/POST | /db/llp-registry/template, /read (unit_id), /save {rows, replace = true} → {saved, removed} | LLP registry |
+
+## B7. Screens (`fleet-forecast-ui`)
+
+### B7.1 Shell
+- **Navigation groups:**
+  - Monitor: Overview, Current Fleet Status, Fleet, Utilisation, Notifications.
+  - Planning: SV Dashboard, Event Log.
+  - Assets: Aircraft Detail, Powerplant (Engines & APUs, LLP Status), Lease Manager, Cash Flows.
+  - Analyst: Ask Claude, Market Intelligence.
+  - Data: Excel Database, My Database, Export, Guide & Templates.
+  - `/contracts`, `/leases` and `/documents` redirect to Lease Manager (`/data-editor`).
+- **Sidebar badge:** "Opening my database…" / "Showing Excel · <name>" / "My database · <updated
+  date>" / "Session only — nothing saved".
+- **Source switch** (Overview only): "Showing my database" / "Showing the Excel file".
+- **Assistant:** a discreet header button (⌘J) opens the side panel. It knows the page and the
+  lease, and offers suggestions.
+- **Database settings:**
+  - Shows the updated date, the as-of date and the row counts.
+  - "Download everything (Excel)".
+  - "Erase everything" opens a password dialog: "Your login password", with the text "All rows and
+    files in your database. Cannot be undone. Download everything (Excel) first if you may need
+    it."
+
+### B7.2 Monitor / Planning / Assets
+- **Overview:** "Live total fleet", "Aircraft in service", aircraft by family, spare engines,
+  "Spare APUs".
+- **Current Fleet Status, Fleet, Utilisation:** TSN/CSN monitor, active fleet as of a date,
+  forward and actual utilisation.
+- **SV Dashboard, Event Log:** projected visits with trigger and reason text, position and family
+  filters.
+  - Shared table `EventTable` columns: Due date, Back in service, Tail, Position, Unit, (Kind),
+    Family, Category, Event, Reason.
+  - **Back in service** (TAT): `returnDate` followed by "· n d" (TAT days) when the event has a
+    turnaround time, else "—". Header hover (title): "Due date + the event's turnaround time (TAT,
+    days) from My Database → Events".
+  - Event Log export (CSV / Excel) columns: Due, Back in service (blank when no TAT), TAT days (0 =
+    none), Tail, Position, Unit, Kind, Type, Family, Category, Event, Reason.
+- **Aircraft Detail, Powerplant:** per-unit next event.
+- **LLP Status:** "Life-limited parts with consumed versus remaining cycles per part". Columns
+  include Engine, Part, Limit, "Life (consumed ▸ remaining)" and "Projected date". It shows the
+  prorated life used when proration is on. Empty state: "No parts match these filters."
+- **Cash Flows:** filters by lease, asset and dates. Lines are tagged Actual / computed / Projected.
+- **Notifications:** bell and page.
+- **Every table** has ExportMenu (CSV / Excel / PNG).
+
+### B7.3 Data pages
+- **Excel Database** ("Edit the Excel file uploaded in this session — assumptions, utilisation,
+  any sheet — then re-run. Your saved database is not touched."):
+  - Add row / Delete row / "Apply changes" ("Changes applied — forecast recalculated").
+  - "Add to database" lets the user pick one or several tabs → preview → save, keeping the Excel
+    shown.
+  - When the database is shown: "Your saved database is shown right now." with a switch hint.
+- **Guide & Templates:** downloads "Blank template", "Test database" and "Overview presentation"
+  (PowerPoint), plus "Fill the tabs in this order" and "Two ways to work" (Session only / My
+  database).
+
+### B7.4 My Database (`/database`)
+- **Subtitle:** "What applies to the whole fleet, the checks, and the database itself. Asset by
+  asset: Lease Manager."
+- **Panels:** "My database" (settings), "Fleet-wide tables", "Consistency · n".
+- **Tabs, in order:** Fleet, Events, Unit Types, Event Links, LLP registry, LLP catalogue, Thrust
+  map, Config, Settings, Lists, Utilisation, Derate, Engines location.
+- Column headers of the SheetEditor tables carry an ⓘ InfoTip when `COLUMN_HINTS` has a text for
+  that sheet and column (list in §B7.6).
+- Each upload tab (Utilisation, Derate, Engines location, LLP registry, LLP catalogue, Thrust map)
+  has an ⓘ beside its upload / sample buttons (texts in §B7.6, "Upload tabs").
+- **Fleet:** pills "Aircraft" | "Engines & APUs" (the Fleet / Components sheets as the app reads
+  them).
+- **Events / Unit Types / Event Links / Config / Settings / Lists:** SheetEditor.
+  - Driver and LLP Driver are pick-lists.
+  - The LLP link event is chosen from that unit type's events.
+- **Utilisation and Derate:**
+  - "Download sample" → "Upload file" (choose the tab) → review: tab selector, "n rows", "Update TSN
+    / CSN" (utilisation only), "Save into database".
+  - Toast: "Saved into database · n rows · TSN/CSN updated on n status rows".
+- **Engines location:**
+  - Buttons: "Upload installations / removals", "Sample file".
+  - Table:
+    - Search "ESN or aircraft…".
+    - Filters: engine ("All engines"), status ("On wing and removed").
+    - Sorts: date / engine / aircraft / status.
+    - Columns: ESN, Status (On wing / Removed), Aircraft ("from X" if removed), Position, Since,
+      TSN, CSN.
+  - Clicking an ESN shows its history: Aircraft, Position, Installed, Removed, TSN at removal, CSN
+    at removal.
+  - Empty state: "No installations or removals saved yet."
+  - The Unit_Movements SheetEditor sits below.
+- **LLP registry:**
+  - Input "Engine / APU serial (if not in the file)", "Upload LLP status", "Sample file".
+  - Checkbox, on by default: "This file is the full LLP list of X — remove their LLPs that are not
+    in it (parts taken off since)".
+  - Warnings: missing serial; "Not in your fleet:".
+  - Toast: "Saved into database · n LLPs · n no longer installed removed".
+- **LLP catalogue:**
+  - Switch "Prorate LLP life by thrust" (Config LLP_Prorate_By_Aircraft), with an ⓘ after the label.
+    Hint when on: "life used
+    = cycles at each thrust ÷ that limit". Hint when off: "the limit for the thrust the engine runs
+    at now applies".
+  - Engine type input (offered from Unit Types; typing is still allowed), "Upload LLP list",
+    "Sample file".
+  - Columns: Engine type, P/N, Description, Thrust, Life limit (cycles), Catalogue price, Ccy,
+    Year, Prices by year.
+- **Thrust map:**
+  - Add form:
+    - Aircraft type (from the Fleet families).
+    - Engine type (optional, "Any engine").
+    - Thrust (suggestions 22K, 24K, 24.5K, 27K, 30K, 33K, 35K).
+    - "Add".
+  - Buttons: "Upload thrust map", "Sample file".
+- **SheetEditor (shared):**
+  - Search and "n of m".
+  - "Erase this tab", with the confirm "Erase all n rows of X?".
+  - Export.
+  - "Add item": "Add one row"; rate sheets also offer "Paste rate table".
+  - Per row: Edit / Delete.
+  - Empty state: "No rows."
+  - Linked fields (Lease_ID, Unit_ID, Event_ID…) are dropdowns from the user's own sheets plus
+    "type another".
+  - Amounts are formatted $/€ with separators.
+
+### B7.5 Lease Manager (`/data-editor`)
+- **Server not reachable:** when the database status request fails with a network error (not an
+  API error), the page shows only the title "Lease Manager" and the message "Cannot reach the
+  server — check your connection and reload. Your database is not affected." (8ed2787).
+- **No database yet:** the start screen offers "Save to my database" / "Start my database".
+- **Filter bar:**
+  - "Aircraft / engine / APU" select, grouped Aircraft / Spare engines / APUs / Leases without a
+    fleet item.
+  - A Lease select, when there is more than one lease.
+  - "Add an asset": Aircraft / Spare engine / APU first, then the fields. Date of manufacture comes
+    after MSN, and Aircraft_Family is a dropdown with "+ New family".
+  - "Upload a contract" / "Upload a contract or amendment": "Read a contract with Claude" →
+    amendment checkbox → review the proposal → apply. The document is kept as kind Contract.
+- **Empty text:** "Choose an aircraft, spare engine or APU above…".
+- **Tabs:** Overview, Rates, Reserves & claims, Special provisions, Documents (Files + Invoice
+  reconciliation).
+- **Footer:** a link to My Database.
+
+**Overview.**
+- Header fields:
+  - Tail.
+  - Lease ID, editable with the pencil. It suggests the tail code and renames the lease
+    everywhere.
+  - MSN / ESN / APU serial.
+  - Manufactured (editable date) and Age (years).
+  - Asset kind, Category, Monthly rent with currency.
+- "Engines & APU on this asset" table: Position, Kind, Serial, Type, TSN, CSN, and the as-of date.
+- "Maintenance compensation" chips.
+
+**Rates** (panel "Rates by asset").
+- **Buttons:** "Rates applied per year" / "Back to rates"; "Add an event rate" / "Add a rate".
+- **Columns:**
+  - Event, with edit / copy / delete icons beside it.
+  - Type, Paid per.
+  - Source: "FH/FC matrix [× derate]", "LLP catalogue · stub x%" or "Single rate".
+  - Escalation.
+  - Rate set: Monthly | Annually toggle for matrices, else Fixed.
+  - Reimbursement, Lessor contribution, Running now.
+- **Applies-to text:** "each engine: LH … · RH …", or "not used — every engine has a separate X
+  rate". A combined rate shows "covers …".
+- **Delete:** inline confirm "Delete this rate?". It deletes every period of the rate and its
+  applied rates.
+- **Expanded row:**
+  - "Edit rate".
+  - For a matrix, tabs "Rates applied by year" / "Matrix" ("Edit matrix"). Escalation cells are
+    editable per year ("Y only" / "from Y on").
+  - A single rate shows Current rate and Next year, and "Show all years (a–b)". The years run from
+    the start to max(today + 1, lease end).
+  - Range note: "A range is the lowest – highest monthly rate…".
+  - Applied rates: "Rate charged now", "New rate charged".
+
+**Add a rate** (dialog title "Add a rate" / "Edit rate · X" / "Copy rate · X"). Field labels with a
+`RATE_HINTS` entry carry an ⓘ InfoTip (§B7.6).
+- **Mode pills:** "New rate" / "Rates change from a date (keeps history)". A change writes a
+  Rate_History row with Reason Amendment and Source Letter.
+- **Asset.** Lease ID = the existing lease, or a new one (tail code for aircraft, else the serial).
+- **Event**, grouped by unit kind. Extra choices:
+  - "+ Combined rate (name it, choose its events)…": a name (for example LANDING GEAR) and
+    "Covers — one reserve; a shop visit of any of these is claimed from it", with at least 2
+    events.
+  - "+ Other … event…".
+  - For engines and APUs: "LLP reserve (life-limited parts)".
+- **Applies to** (unit pills):
+  - Unticking gives one engine its own rate. `Unit_ID` is set only when exactly 1 of more than 1
+    unit is chosen.
+  - For LLP rates every engine is listed, greyed "· no LLPs registered" when it has none.
+- **Rate:**
+  - Table (FH/FC, derate) / Single rate.
+  - For LLP: "From LLP catalogue prices" / "Direct rate".
+- **Currency:** pills USD / EUR. Default = the contract currency, else the lease currency, else
+  USD. All the rate's amounts are in it.
+- **LLP options:**
+  - Stub life %.
+  - Reserve use: Per LLP / Pooled.
+  - Escalation: Catalogue prices, year on year / Escalation %.
+  - Parts table: Part, P/N, S/N, Catalogue price, Price year, Limit, Life used, Rate/cycle, Share,
+    Total.
+- **Table options:**
+  - Derate yes / no; ratio points / bands; derate points / bands.
+  - A paste area with preview. Later pasted years that are pure escalation collapse into one matrix
+    + escalation.
+- **Fields:**
+  - "Rates apply from *".
+  - Escalation % and First escalation (default: start + one frequency step).
+  - Escalation frequency: Annual / Semi-annual / Quarterly / Monthly / None.
+  - Rate adjustment: "Monthly — interpolated" / "Annually — applied rate, reconciled each year".
+    For annual reconciliation: Reconciliation date, first-year FH/FC, and the applied rate per
+    year.
+  - Paid per, Payment type. For EOL: Delivery condition and Direction.
+  - Reimbursable: fully / lesser of cost / No. Then Estimated event cost and Reimbursement cap.
+  - Current reserve balance + Balance as of (saved to MR_Opening_Balances, Notes "Entered with the
+    rate").
+  - Lessor contribution + escalated?.
+  - "Different escalation in some years" ("Add a year").
+  - Rate running now / Took effect on / As of.
+- **Footer:** "Needed: …" lists the missing fields.
+- **Method mapping:** single → FLAT; table without derate → RATIO_CURVE; derate bands →
+  RATIO_DERATE_BANDS; else RATIO_DERATE_POINTS.
+- **Copy** is refused for the same event and unit.
+
+**Reserves & claims.**
+- "Balance as of" selector (Today / Last invoice entered / A date…) has an ⓘ (`PROVISION_HINTS`).
+- **Columns:** Event, Balance entered, Claims entered, Balance (today / at the last invoice / at a
+  chosen date), Next projected claim.
+- **"Enter balance" / "Update balance".** Toast: "Balance saved — reserve recalculated".
+- **"Add a claim":** upload a claim invoice that Claude reads (`/claims/read`), or type it.
+  - The claims table shows Date, Event, Amount, Reference, Notes.
+  - Toast: "Claim saved — reserve balance recalculated".
+- **Empty state:** "No maintenance-reserve rates on this asset yet. Add a rate first (Rates tab)."
+
+**Special provisions.**
+- **"Add a provision"**, with the types "Rent reduction (spare engine / APU installed)" and Other.
+- **Fields:**
+  - Applies from, until.
+  - Positions.
+  - "Spares that count" (All spares).
+  - Reduction basis: Amount per month, per spare / Percent.
+  - Reduction starts: On the installation date / A number of days after installation (field
+    label "Starts", with ⓘ).
+  - Settled: Monthly, on the rent invoice / At the end of the lease (field label "Settled", with ⓘ).
+  - "Replacement engine by lessor" (with ⓘ): "No shop visit in the projection · MR keeps accruing".
+  - "Add a period (amendment)".
+  - Contract excerpt (paste a screenshot or upload an image / PDF; it is kept in Documents).
+  - Notes.
+- **Panels:** Rent reductions ("Saved to date"); Replaced engines; "Engine & APU installations ·
+  <tail>" ("Add installation", file upload).
+- **Empty state:** "No special provisions on this lease yet."
+
+**Documents.**
+- Files by kind.
+- Invoice reconciliation, with the approval workflow of Part A §7.1.
+
+### B7.6 Hover help (ⓘ InfoTip)
+- **Component** `src/components/ff/InfoTip.tsx`: a small ⓘ (lucide `Info`) after a label, as a
+  focusable `span` (`role="img"`, `tabIndex 0`, aria-label "Help: <text>"); a click does nothing
+  (prevented, not propagated, so it never sorts or submits). Hover or focus shows the text in a
+  tooltip (delay 100 ms, max width xs, small text).
+- **Texts** live in `src/lib/hints.ts`, each "what it is, how to fill it, one example".
+
+**`COLUMN_HINTS`** (My Database SheetEditor column headers; `columnHint(sheet, column)`):
+
+| Sheet | Column | Hover text |
+|---|---|---|
+| Events | Event_ID | Short code of the maintenance event, used everywhere else. Example: PRSV, 6Y, NOSE_LG. |
+| Events | Driver | What uses up the event's life: FH, FC, CALENDAR (months) or APUH. Example: an engine performance restoration runs on FH. |
+| Events | Hard_Limit | Life between two shop visits, in the driver's unit. Example: 20000 (FH) or 72 (months). |
+| Events | Soft_Threshold_Years | Bundle this event into a linked shop visit when less than this many years of life remain. Example: 1 = do it if under a year is left. |
+| Events | TAT_Days | Turnaround time: days from the start of the shop visit until the unit is back in service. Blank = no turnaround time. Example: 60. |
+| LLP_Registry | SLSV | Cycles the part has used (CSN). Example: 14200. |
+| LLP_Registry | Limit_Cycles | Life limit of this part in cycles. Leave blank to use the LLP catalogue limit. |
+| LLP_Registry | ToGo | Cycles left = limit − cycles used. |
+| LLP_Catalog | Thrust | Thrust rating the limit applies to (e.g. 27K, 33K). Blank = one limit for every thrust. |
+| LLP_Catalog | Price_Year | Year of the catalogue price. Upload one row per year to keep a price history. |
+| LLP_Catalog | Price_History | All catalogue prices kept for this part, by year. Filled by the upload. |
+
+The Driver hover names the stored value `CALENDAR_MONTHS` (frontend 7c31951).
+
+**`RATE_HINTS`** (Add a rate dialog; `rateHint(label)` drops a trailing " *" and trims, then takes
+the entry whose key equals the label exactly; if none, the first entry (in this order) whose key
+the label starts with, skipping the key "Rate" (so "Rates apply from" and "Rate adjustment" never
+fall back to the "Rate" text). Frontend 7c31951; test in `src/components/db/LlpRegistry.test.ts`:
+"Rate *" → "One number…", "Rates apply from *" → "First day…", "Reimbursement cap (optional) ·
+USD" → "Maximum…", "Nothing" → none):
+
+| Label starts with | Hover text |
+|---|---|
+| Aircraft / engine / APU | Pick the aircraft, engine or APU this rate belongs to. An aircraft shows its airframe, gear, both engines and the APU. |
+| Event | The maintenance event the reserve pays for. Combined = one rate and one reserve shared by several events; any of them can claim from it (e.g. LANDING GEAR = nose + main gear). |
+| Applies to | Choose the engines this rate applies to; each keeps its own reserve. Untick one to give the other its own rate. |
+| Rate (exact match only) | One number per unit of the basis, in the money of the start date. Example: 95.50 USD per FH. |
+| Stub life | Part of each LLP's life expected to be lost at removal; it raises the rate. Example: 10% → 279 ÷ 0.9 = 310 per cycle. |
+| Reserve use | Per LLP = each part can only use its own share; Pooled = any LLP can use the whole LLP reserve. |
+| Escalation % | % added at each escalation date when no year-specific % is set. Example: 3% Annual: 100 → 103 → 106.09. |
+| Escalation frequency | How often the % is applied. Example: Semi-annual at 1.5% ≈ 3.02% a year. |
+| Escalation | Catalogue = each year's rate follows that year's price list, stepping on 1 January; % = the start rate grows by your %. |
+| First escalation | Date of the first increase; later ones follow the frequency. Example: the lease anniversary. |
+| Rates apply from | First day this rate is charged; for LLP rates it also picks the catalogue price year. |
+| New rates apply from | Date the new rate replaces the old one; the old one stays in the history. |
+| Rate adjustment | Monthly = each month uses the rate of its actual FH/FC; Annually = a fixed applied rate, trued up once a year. |
+| Paid per | What the rate is multiplied by: FC for LLPs, FH for engine performance, Month for airframe checks. |
+| Payment type | MR = paid monthly into a reserve; EOL = settled once at redelivery from the condition. |
+| Delivery condition | Life used at delivery, in the rate's unit; EOL pays for the change from it. Example: 4,000 FH since last shop visit. |
+| Direction | One way = only the lessee pays if returned worse; Mirror = the lessor also pays if returned better. |
+| Reimbursable | How much comes back at the shop visit. Example: lesser of 4.2M cost and 3.8M reserve = 3.8M. |
+| Estimated event cost | Expected shop visit cost, used for 'lesser of cost'. Example: 5,500,000. |
+| Reimbursement cap | Maximum paid out per event, whatever the balance. Blank = no cap. |
+| Current reserve balance | Balance the lessor confirms on a date; the forecast starts from it. |
+| Balance as of | Date of that confirmed balance. |
+| Lessor contribution | Lessor's share of the first shop visit for life used before delivery. Example: 600,000. |
+| Contribution escalated | Yes = the contribution grows like the rate; No = fixed amount. |
+
+- "Applies to" (the unit pills heading) shows its hint directly.
+- Labels with no hover: "Paste the table from Excel *", "Reconciliation date", "First-year FH/FC
+  (optional)", "Rate running now · <ccy>", "Took effect on *" / "As of".
+
+**`PROVISION_HINTS`** (`src/lib/hints.ts`; Special provisions `Field` labels look up the label text
+exactly; Reserves & claims "Balance as of"):
+
+| Label | Where | Hover text |
+|---|---|---|
+| Type | (no matching field label) | Rent reduction = lower rent while your own spare engine or APU is fitted to the leased aircraft. |
+| Starts | Special provisions, rent reduction | From the installation date, or a set number of days after it. Example: 30 days after installation. |
+| Settled | Special provisions, rent reduction | Monthly = deducted on each rent invoice; End of lease = built up and paid at redelivery. |
+| Replacement engine by lessor | Special provisions | The lessor provides an engine instead of a shop visit; no claim is made in that window. |
+| Balance as of | Reserves & claims | Show balances today, at the last invoice entered, or on any date you choose. |
+
+[code note: the provision type field is labelled "Provision", so the "Type" text is never shown.]
+
+**Upload tabs** (My Database; ⓘ beside the upload / sample buttons, frontend 9df1371):
+
+| Tab | Hover text |
+|---|---|
+| Utilisation | FH and FC flown per aircraft, engine or APU, per period. Past months are history; the forecast projects from them. Example: SX-ABC, Oct 2026, 310.5 FH, 142 FC. |
+| Derate | Average take-off derate % per engine and period; rate tables with derate read it. Example: V10001, Oct 2026, 12.5%. |
+| Engines location | Upload the engine installation and removal log; it tells which aircraft each engine flies on and for how long. Example: Removal V10001 from SX-ABC on 14 Mar 2025. |
+| LLP registry | Upload an engine's LLP status sheet (P/N, S/N, cycles used, limit). The engine serial can be a column or typed above. Example: one file with 15 LLPs per engine. |
+| LLP catalogue | OEM life limits and catalogue prices per engine type; one row per year keeps a price history. Example: Fan disk 2026 = 520,000 USD, 2027 = 548,600 USD. |
+| LLP catalogue, switch "Prorate LLP life by thrust" | Counts each cycle against the limit of the thrust the engine flew at (from Engines location and the Thrust map). Example: cycles flown on an A321neo use the 33K limit. |
+| Thrust map | Which thrust an engine type runs at on each aircraft type; it picks the LLP limit. Example: PW1100G-JM on A321neo = 33K. |
+
+- **Other hover titles:** event tables "Back in service" header (§B7.2).
+
+## B8. Upload formats
+
+Every upload tab reads any sheet layout. The header row can sit under a title block: the reader
+tries skipping 0–5 rows (0–7 for the LLP registry). Column names match case-insensitively through
+aliases. Each tab offers a sample file with 2–3 example rows.
+
+| Upload | Columns (aliases) | Rules | Sample |
+|---|---|---|---|
+| Utilisation | Tail / Serial (tail, serial, esn, s/n, registration, msn), From (start), To (end, until), FH (hours), FC (cycles, landings), TSN, CSN | A period is split into calendar months by days. TSN/CSN go on the last month only. The kind comes from the database (no Kind column). Saves to Historic_Utilization. Optional "Update TSN / CSN" on Unit_Status. | `utilisation_sample.xlsx`, sheet Utilisation, columns Tail / Serial, From, To, FH, FC, TSN, CSN: the first 3 units of the database (else SX-ABC, V10001, P-1001), period 2026-10-01 → 2026-10-31, figures 310.5 / 142 / 41,250.5 / 19,820; 305.0 / 140 / 38,110.0 / 17,405; 295.0 / 160 / 21,030.0 / 30,210 (FH / FC / TSN / CSN). |
+| Derate | Tail / Serial, From, To, Average derate % | A tail expands to its engines. A value between 0 and 1 is × 100. Per month into Derate. | `derate_sample.xlsx`, sheet Derate, columns Tail / Serial, From, To, Average derate %: the first 2 engines of the database (else V10001, V10002), 2026-10-01 → 2026-10-31, 12.5 and 10.0. |
+| Engines log | Date, Booking (INST… / ON / FIT = install; REM… / OFF = removal), SN / BN, A/C, Position, TSN (h:mm or duration), CSN, PartNo | Sorted per unit and date (removal before install on the same day). An install while a period is open closes the old one that day, with an issue. A removal with no open install → Notes "Installed before dd/mm/yyyy (first record of the file)". On save, such a removal closes the matching open period already in the database. Locations = the latest period per engine. | 3 rows: V10001 removal, V10003 install, V10001 install on SX-ABD |
+| LLP catalogue | Engine type, P/N, Thrust, Description, Life limit, Price, Currency, Price year, year columns ("2025", "Price 2026") | One row per engine type + P/N + thrust. Year columns become Price_History. Save merges years with the saved ones; Price_Year / Catalog_Price = the latest year. Engine type can be given on screen. | V2500-A5 PN-0001: 2026 520,000, 2027 548,600; PW1100G-JM PN-0101 33K 690,000 |
+| LLP registry | Engine_SN, LLP_PN, LLP_SN, Description, CSN, Life_Limit, Cycles_Remaining (aliases) | CSN = limit − to-go, or to-go = limit − CSN. Rows get Unit_Kind ENGINE and Counter FC; SLSV = CSN (or 0). Replace (default on) removes that unit's parts not in the file → `removed`. | 3 rows |
+| Thrust map | Aircraft_Type, Engine_Type, Thrust, Notes | Thrust normalised (27,000 → 27K) | A320neo PW1100G-JM 27K; A321neo 33K; A320ceo V2500-A5 27K |
+| Installations (provisions) | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes (aliases) | Positions normalised to LH / RH / APU | — |
+| Full workbook | All sheets of §B3 | Excel upload (session) → optional save to the database with preview and conflict resolutions | Guide & Templates: template and test database |
+
+## B9. Conventions and user preferences
+- **Words.** Never the word "correction"; say edit / update / change. Use plain wording such as
+  Edit and Save.
+- **Text.** Minimal on-screen explanation. No small explanation lines under fields, and hover help
+  (ⓘ InfoTip, §B7.6) instead of paragraphs. A hover text says what the item is, how to fill it
+  and gives one example.
+- **Tables.** Simple tables, not cards or tiles. One rates table per asset.
+- **Data.**
+  - No hard-coded or prefilled data. Built-in lists are fallbacks only, and the user can always
+    type another value.
+  - Samples are clearly labelled sample files with example rows.
+  - The test database uses fake data only.
+- **Empty start.** The app starts empty unless the user has a saved database. Session-only remains
+  a clear choice.
+- **Assets.** Lease = asset. An aircraft lease uses the tail code, and an engine / APU lease uses
+  its serial. Installed engines / APUs are units of the aircraft, never separate assets.
+- **Lease_Category.** OA is an entity, never a lease category.
+- **Dates and positions.** Dates are shown dd/mm/yyyy in notes and as ISO in data. Positions are
+  LH / RH / APU.
+- **Releases.** The user decides pushes and live migrations (Part A header).
+- **Documentation.** Every change is recorded in this document (change log below).
+
+## B10. Change log (newest first)
+
+### 2026-12-17 — v1.2 (TAT round 2, hover help on uploads and provisions, open findings)
+- **TAT round 2** (backend 07e7b1a) (§B4.9, §B5.4, §B5.11). Why: product review round 2
+  (`docs/qa/PRODUCT_REVIEW_20261217_0119.md`) findings T1, T2, T3, T4, T6.
+  - T1: a projected visit that starts inside the lease and returns after redelivery is claimed in
+    the redelivery month (single events in `_mr_lines`; LLP replacements via
+    `llp_replacements(..., rd)`), instead of the whole reserve showing as retained by the lessor.
+  - T2: one downtime per visit = the longest TAT_Days among all events done in it (trigger,
+    linked, LLPs).
+  - T3: LLP events take the TAT of the unit type's `LLP_Link_To_Event` engine visit.
+  - T4: calendar checks count from release (`slsv` reduced by TAT in months after the reset).
+  - T6: overlapping downtimes counted once: `off_union` / `downtime_union` in
+    `technical/engine.py`; finance `_Ctx.off_share` uses `off_union`.
+  - Files: `src/fleet_erp/financial/engine.py`, `src/fleet_erp/technical/engine.py`,
+    `tests/finance/test_engine.py`, `tests/technical/test_apu_hours.py` (4 new tests).
+- **Hover help** (§B7.4, §B7.5, §B7.6). Frontend 9df1371: ⓘ on the My Database upload tabs
+  (Utilisation, Derate, Engines location, LLP registry, LLP catalogue and its prorate switch,
+  Thrust map), on Special provisions ("Starts", "Settled", "Replacement engine by lessor") and on
+  Reserves & claims ("Balance as of"); new `PROVISION_HINTS`. Files: `src/components/db/
+  EnginesLocation.tsx`, `LlpCatalog.tsx`, `LlpRegistry.tsx`, `ReservesClaims.tsx`,
+  `SpecialProvisions.tsx`, `ThrustMap.tsx`, `UtilisationUpload.tsx`, `src/lib/hints.ts`.
+  Frontend 7c31951: `rateHint` matches the exact label first, so the "Rate *" text now shows
+  (key "Rate *" → "Rate"); the Driver text says `CALENDAR_MONTHS`; test in
+  `src/components/db/LlpRegistry.test.ts`.
+- Document: §B11 Open findings added (the review's still-open items); the v1.1 code notes on the
+  "Rate *" hover and the "CALENDAR (months)" wording are resolved and removed; new code notes on
+  the unused "Type" provision hint, combined-rate visits after redelivery and the visit-month
+  difference (T7).
+
+### 2026-12-17 — v1.1 (turnaround time, downtime, hover help)
+- **Turnaround time (TAT)** (§B3.2, §B4.4, §B4.9, §B5.4, §B6, §B7.2). Why: a shop visit takes the
+  unit out of service, so claims and flying should follow the return date.
+  - Backend ea73f74: `Events.TAT_Days` (blank = none) in `store/schema.py`; `_tat`; projected
+    events carry TAT_Days and Return_Date; `/forecast/events` returns `tatDays` / `returnDate`;
+    MR claims fall in the month the unit is back (`_done` in `financial/engine.py`). Files:
+    `api/main.py`, `src/fleet_erp/financial/engine.py`, `src/fleet_erp/store/schema.py`,
+    `src/fleet_erp/technical/engine.py`, `tests/finance/test_engine.py`.
+  - Backend fc04fc8: downtime. `downtime_fraction`; the unit flies no FH / FC during its TAT, so its
+    next visit moves later; an AIRFRAME event grounds the units on that tail; finance utilisation
+    is reduced by the share of the month in the shop (`_Ctx.off_share`), so flight-based MR stops.
+    Files: `financial/engine.py`, `technical/engine.py`, `tests/finance/test_engine.py`,
+    `tests/technical/test_apu_hours.py`.
+  - Frontend e7a4faf: "Back in service" column in `EventTable` (SV Dashboard, Event Log) and
+    "Back in service" / "TAT days" in the Event Log export. Files:
+    `src/components/ff/EventTable.tsx`, `src/routes/_authenticated/events.tsx`, `src/types.ts`.
+- **LLP catalogue escalation once a year on 1 January** whatever the frequency (backend 032e516,
+  `financial/engine.py`, test parametrised over 4 frequencies) (§B5.5). Why: catalogue prices are
+  calendar-year lists.
+- **CORS:** `http://127.0.0.1:8080` added to the default `ALLOWED_ORIGINS` (032e516,
+  `api/main.py`) (§B1).
+- **ⓘ hover help** (§B7.6, §B9). Frontend e7a4faf: `InfoTip.tsx`, `hints.ts` `COLUMN_HINTS`,
+  SheetEditor headers. Frontend 8ed2787: `RATE_HINTS` on every Add a rate field
+  (`RateTableWizard.tsx`); InfoTip became a focusable span that swallows clicks.
+- **Lease Manager** shows "Cannot reach the server — check your connection and reload. Your
+  database is not affected." when the server cannot be reached (8ed2787, `data-editor.tsx`)
+  (§B7.5).
+- Document: TAT placeholder replaced by the full rules; sample-file descriptions now describe the
+  files the code writes (utilisation / derate); code notes added for the "Rate *" hover lookup,
+  the "CALENDAR (months)" hover wording and the airframe grounding scope.
+
+### 2026-12-17 — this document v1.0
+- First full write of the master schema (Part B added; Part A kept verbatim).
+- **Turnaround time (TAT), placeholder only (§B4.9)** — completed in v1.1 above.
+  - Backend ea73f74: Events.TAT_Days, Return_Date, claims when the unit is back. At the time of
+    writing, further TAT edits were uncommitted (since committed as 032e516 and fc04fc8).
+  - Frontend e7a4faf: "Back in service" column; info icons with hover help on My Database columns.
+- Sample files with 2–3 example rows for every upload tab (backend 4547f61; frontend ab5e906 adds
+  the buttons on Engines location and Thrust map).
+- LLP catalogue Price_History (price years per part). The LLP rate uses the start year's prices and
+  escalates with the catalogue or by % (467d753 / 9af306a).
+- LLP registry upload: any layout, preview, save. A new list removes parts no longer installed
+  (1d8182d / 32240f1).
+- LLP rate from the catalogue: stub life %, per-LLP or pooled reserve, preview endpoint
+  `/llp-rate` (e8abd00 / a941766).
+- Engines are always listed under Applies to, greyed when no LLPs are registered (4eea458).
+- Edit / copy / delete icons beside the event (dc08de6).
+
+### 2026-12-16
+- Delete one rate, with all its periods and applied rates (6cdc820 / 765888c).
+- A rate for one engine replaces the all-engines rate for that engine (91218fa); Copy a rate
+  (664d3e4).
+- A rate in its own currency, USD / EUR per rate (840ac58 / 76ae912). The first escalation follows
+  the frequency.
+- Combined rate with Params covers (e12428b / ed08dc5).
+- Rates applied per year, and a range explained (352066e). Edit inside the expanded panel
+  (aaf30d6). Engine(s) shown per rate (3ba8754). A single rate shows the current and next year
+  (ff6866c).
+
+### 2026-12-15
+- LLP catalogue: a single limit (the lowest) when there is no thrust map (076a47d).
+- Thrust map upload (d71c4ea / ca2386f). The catalogue is keyed by thrust, and Thrust_Map picks the
+  limit (de0e89b / 021089b).
+- Proration across aircraft types (03082ed / 14da1dd). Application in the key, Module removed
+  (ce71829 / 5657458). LLP catalogue table (01c6c94 / b0d9f98).
+- Engines location: log → on-wing periods. A rent reduction counts any known engine that is not the
+  aircraft's own (28b1eca / 30fd184 / c7f1cd0). Erase this tab.
+- Rent reduction periods (amendments) (59d8f61 / 7e3836a).
+- My Database Fleet tab: Aircraft | Engines & APUs (09e5985 / a2c1454). Engine types offered from
+  Unit Types (671efc9).
+
+### 2026-12-13
+- Derate and utilisation uploads into the database (f555a37, e8b45d2, f1ed951 / c233848, f55efbd,
+  d6a2274).
+- Manufacture_Date (0035278 / d67e89e, 3dee479).
+- Driver / LLP Driver pick-lists (0d50be2 / 9dc6d16). APU hours driver (3b68c51).
+- Assistant on every page with lease-finance tools (66c5661 / f83c171).
+- Special provisions:
+  - rent reduction, prorated, days-after option (f8cc1e6 / 4360fd1);
+  - settled monthly or at end of lease (6316a19 / 52dff59);
+  - replacement engine (e510e0c / 0b2ab5a);
+  - excerpts and notes (6b68179).
+- Lease ID = tail code, and rename everywhere (8c9e63b / 40b770c).
+- Reserves & claims (de5c52e, a498728 / c235ffe, b2dd395). MR accrues only from the rate start and
+  in months with utilisation (525a25d).
+- Rates:
+  - years to the lease end (6e97efa);
+  - applied rate on the same date as a new matrix (5d8317d);
+  - running rate (8cb921c / f4c8876);
+  - simple table and Source column (268da1f, 6d5a0ac);
+  - rates applied by year (664b101).
+- Excel Database → save chosen sheets (e9bc638 / 980d78f).
+- Lease Manager rebuilt per asset, with Overview, TSN/CSN as-of (a81afb6, fc27d7a, fb14d56).
+
+### 2026-12-09
+- Rates edited in place. Reimbursement basis full / lesser of cost; estimated event cost; lessor
+  contribution (35d9064, a54c975).
+
+### 2026-12-08
+- Lease finance, the per-user database, and Guide & Templates downloads (79b77bb). Moved to the
+  app's own Supabase project (4d34c45).
+- Start my database (16cb4ab). Erase needs the login password (abe594c).
+- Two data sources per session (d30bed9). Reopen after a restart (4c897c9, 13a2fe2).
+- Contracts read by Claude (c56d8f2). The Excel Database edits only the session Excel (bbd7e72).
+- Rate tables:
+  - bands, per-year escalation schedule, `/db/rate-table` (690a9b9, 7b7cb6e);
+  - rates by asset (40457af);
+  - escalation per year or onward (b4c5d9f).
+- Fleet:
+  - rent types (d13db38);
+  - Asset_Kind spellings and dropdowns (a65ba8a);
+  - the TEST database cleaned (9974443);
+  - As_Of_Date defaults to today (b38cc9a).
+
+### November 2026
+- **11-27, 11-26:** Market Intelligence (9aae170, debb142).
+- **11-14:** generic historic utilisation by unit kind (8f907ec).
+- **11-12, 11-11, safety:**
+  - persistence removed, `/data/clear` (a07d88a);
+  - the app starts empty (0e73ccd);
+  - `/utilisation/historic` (4552365);
+  - per-unit Driver authoritative, tolerant SLSV (28d08c9);
+  - redelivery condition in the driver unit (b90e80e, bd9e92f).
+- **11-05:** per-user isolation, token auth, CORS lock (b10123d); redelivery horizon and category
+  (06abfed).
+- **11-03:** deploy config (f5d4aad); rents and Leases (b8b5129, 258102b).
+- **11-02:** LLP next shop visit from the soonest projected replacement (27d6e70, 20631a5);
+  powerplant next event (b91f5a4).
+- **11-01:** FastAPI backend wrapping the projection engine (0f92bf7). Claude analyst `/ai/ask`
+  (3dea681, 630f1c2). As-of concepts (a0ba5c4). Landing gear unit kind (a778397).
+
+### October 2026
+- **10-20 → 10-29:** first version as a Streamlit app (c2bd54b … c6b42ea): SV Dashboard,
+  utilisation and stats, login, Fleet Status TSN/CSN monitor, Guide & Templates.
+
+### Earlier spec decisions
+- See Part A §0, §0.1, §2.1, §7.1, §7.2 (2026-12-07).
+
+## B11. Open findings (product review round 2, 2026-12-17 01:19)
+
+Source: `docs/qa/PRODUCT_REVIEW_20261217_0119.md`. T1, T2, T3, T4 and T6 are done (07e7b1a,
+§B4.9, §B5.4). Still open, not built:
+
+| id | Open item |
+|---|---|
+| T5 | A visit is dated at month end and the in-month overflow is carried as flown after it; with TAT the downtime should start on the removal day inside the month and the post-visit SLSV should be 0. |
+| T7 | The projection leaves the visit month at full flying, while finance takes the shop days of that month off, so dashboard FH and MR differ slightly. |
+| T8 | The claim in the return month includes MR accrued after the return; proposed option "claim from balance at: removal / return". |
+| T9 | The replacement-engine window (`is_replaced`) is tested on the claim (return) month, not the removal month. |
+| F9 | Replacement engine by lessor: the physical swap (replacement ESN, its condition and MR, reserve at swap) is not modelled. |
+| S1 | Spare engine cover is not modelled (spare assumed); proposed Config `Engine_Removal_Cover` with spare pool or aircraft grounded and AOG days. |
+| F5 | Per-LLP sub-ledger (each part's own accrual at its own price, balance and claims) not built. |
+| F7 | LLP reimbursement prorated by life used during the lease (`llp_reimb`, cycles at delivery) not built. |
+| F10 | Claim checks in Reserves & claims (Max claimable, warnings C1–C9, claim Status) not built. |
