@@ -1124,6 +1124,71 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
     return {"lease_id": lease_id, "items": sorted(items.values(), key=lambda x: (x["event_id"], x["unit_id"] or ""))}
 
 
+@router.get("/db/claims/check")
+def db_claim_check(lease_id: str, event_id: str, date: str, amount: float | None = None, unit_id: str = "",
+                   currency: str = "", invoice: float | None = None, contribution: float | None = None,
+                   reference: str = "", old_reference: str = ""):
+    """Checks a claim before it is saved: Max claimable (and which limit binds), the balance before /
+    after, and warnings (above the reserve, cap, invoice; not reimbursable; no shop visit near the
+    date; visit outside the lease; currency; duplicate). Reads only."""
+    from fleet_erp.financial.claim_check import check_claim
+    ctx = _ctx()
+    st = get_store()
+    t = {s: _run(st.table_get, ctx, s)["rows"] for s in ("Leases", "Lease_Events", "MR_Ledger", "Event_History")}
+    lease = next((r for r in t["Leases"] if str(r.get("Lease_ID") or "") == lease_id), None)
+    if lease is None:
+        raise HTTPException(404, f"Lease {lease_id} not found.")
+    same = lambda r: str(r.get("Lease_ID") or "") == lease_id and str(r.get("Event_ID") or "") == event_id \
+        and str(r.get("Unit_ID") or "") in (unit_id, "")
+    rates = [r for r in t["Lease_Events"] if same(r)]
+    rate = next((r for r in rates if str(r.get("Unit_ID") or "") == unit_id), rates[0] if rates else None)
+    claims = [{"date": str(r.get("Date") or "")[:10], "amount": r.get("Amount"), "reference": r.get("Reference")}
+              for r in t["MR_Ledger"] if same(r) and str(r.get("Type") or "").lower() == "claim"
+              and str(r.get("Reference") or "") != old_reference]
+    d = pd.Timestamp(date).normalize()
+    m = d.replace(day=1)
+    balance = None
+    visits: list = []
+    tail = str(lease.get("Asset_ID") or "")
+    try:
+        res = _H["finance"]() if _H.get("finance") else None
+        ll = getattr(res, "lines", None)
+        if ll is not None and not ll.empty:
+            g = ll[(ll["lease_id"].astype(str) == lease_id) & (ll["event_id"].astype(str) == event_id)]
+            if unit_id:
+                g = g[g["unit_id"].astype(str) == unit_id]
+            mo = pd.to_datetime(g["month"])
+            b = g[(g["type"] == "MR_BALANCE") & (mo < m)].sort_values("month")
+            balance = float(b.iloc[-1]["amount"]) if not b.empty else 0.0
+            acc = g[(g["type"] == "MR_ACCRUAL") & (mo == m)]["amount"].sum()
+            days = (m + pd.offsets.MonthBegin(1) - m).days
+            balance += float(acc) * d.day / days
+            # actual claims entered earlier in the claim month
+            balance += sum(float(c["amount"] or 0) for c in claims if c["date"][:7] == d.strftime("%Y-%m") and c["date"] < date) \
+                if all(_num_ok(c["amount"]) for c in claims) else 0.0
+        from api import main as _m
+        ev = getattr(_m.STATE.get("proj"), "events", None)
+        if ev is not None and not ev.empty:
+            ids = ev["Event_ID"].astype(str)
+            sel = ev[(ids.str.startswith("LLP_") if event_id.upper() == "LLP" else ids == event_id)
+                     & ((ev["Unit_ID"].astype(str) == unit_id) if unit_id else (ev["Tail"].astype(str) == tail))]
+            visits += [{"start": r["Date"], "back": r.get("Return_Date")} for _, r in sel.iterrows()]
+    except Exception:
+        pass
+    visits += [{"start": r.get("Date"), "back": r.get("Return_Date") or r.get("Date")} for r in t["Event_History"]
+               if str(r.get("Event_ID") or "") == event_id and str(r.get("Unit_ID") or "") in ((unit_id,) if unit_id else (tail,))]
+    return check_claim(lease=lease, rate=rate, date=date, amount=amount, currency=currency or None, invoice=invoice,
+                       contribution=contribution, reference=reference, balance=balance, claims=claims, visits=visits)
+
+
+def _num_ok(v) -> bool:
+    try:
+        float(v or 0)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 @router.post("/db/leases/{lease_id}/rename")
 def db_lease_rename(lease_id: str, body: dict = Body(...), reload: bool = True):
     """{new_id} → the Lease_ID changes everywhere (rates, reserves, claims, provisions, documents)."""

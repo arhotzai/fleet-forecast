@@ -1318,3 +1318,22 @@ def test_every_upload_tab_has_a_sample_with_rows_the_reader_accepts(api):
     for path in ("/db/utilisation/template", "/db/derate/template"):
         df = pd.read_excel(__import__("io").BytesIO(c.get(path, headers=as_("A")).content))
         assert 2 <= len(df) <= 3, path
+
+
+def test_claim_check_route(api):
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    assert c.post("/db/table/Leases/row", json={"row": {"Lease_ID": "L1", "Asset_Kind": "AIRCRAFT", "Asset_ID": "SX-DVS",
+                  "Leased_Owned": "Leased", "Delivery_Date": "2020-01-01", "Redelivery_Date": "2030-12-31", "Currency": "USD"}},
+                  headers=as_("A")).status_code == 200
+    assert c.post("/db/table/Lease_Events/row", json={"row": {"Lease_ID": "L1", "Event_ID": "PRSV", "Unit_ID": "V1",
+                  "Payment_Type": "MR", "Method": "FLAT", "Basis": "FH", "Rate": 100, "Reimbursable": "No",
+                  "Reimbursement_Cap": 500}}, headers=as_("A")).status_code == 200
+    r = c.get("/db/claims/check", params={"lease_id": "L1", "event_id": "PRSV", "unit_id": "V1", "date": "2027-05-10",
+              "amount": 900, "invoice": 800, "currency": "EUR"}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["max_claimable"] == 500 and j["binding"].startswith("cap")
+    assert {"C2", "C3", "C4", "C5", "C7"} <= {w["id"] for w in j["warnings"]} and j["blocking"]
+    assert c.get("/db/claims/check", params={"lease_id": "NOPE", "event_id": "PRSV", "date": "2027-05-10"},
+                 headers=as_("A")).status_code == 404
