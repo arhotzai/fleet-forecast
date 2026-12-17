@@ -1,6 +1,6 @@
 # FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
 
-Version: v1.9 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+Version: v1.10 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
 downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 added the TAT
 round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
 overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
@@ -27,8 +27,15 @@ event with a yearly escalation, §B3.2, §B5.14, migration `20261217000100_event
 run on the live database), its use in MR claims after Event_History and the lease's own cost
 (§B5.4), the My Database Events tab with the sub-tabs "Events" / "Event costs" (§B7.4, §B7.6), the
 Postgres table names written as the code builds them (§B3.1), and the planned Cash Flows rebuild
-and Invoice Controlling tab (§B12, not built yet).
-It covers both repositories up to backend `d33fa97` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and
+and Invoice Controlling tab (§B12, not built yet); v1.10 adds the backend of the cash flow by asset
+(`financial/cashflow_asset.py`, routes `GET /finance/cashflows/assets`, `/finance/cashflows/asset`,
+`/finance/cashflows/asset/export`, §B5.15, §B6.2) and the engine changes that apply to every run:
+one shop visit per unit and date (projection and Event_History), claims in the return month of
+every visit (Event_History too), visit cost priced at the visit start, entered balances that
+reset the running balance from their own date (also after As_Of_Date, flag `balance_entered`),
+a ledger that replaces only its own month and reserve, approved invoice lines applied in the
+per-asset runs, the Gap line and the `no_utilisation` flag (§B5.1, §B5.4, §B5.5, §B5.14).
+It covers both repositories up to backend `e82fdb1` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and
 frontend `0faff31` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
 
 How this document is built:
@@ -460,18 +467,25 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
     the installed engines `test_all_engines_rate_without_projection_uses_installed_engines_minus_own_rate`,
     amended-rate escalation `test_amended_rate_escalates_with_the_contract_from_its_date`)
   - `tests/finance/test_platform_engine.py`: lease periods, rate history, opening balances,
-    reimbursement, lessor contribution
+    reimbursement, lessor contribution (since e82fdb1 `test_ob_example1_opening_balance_and_ledger`
+    and `test_ob_example3_mid_month_opening_balance` assert the entered-balance rules of §B5.4)
+  - `tests/finance/test_cashflow_by_asset.py` (backend e82fdb1, 19 tests): the cash flow by asset
+    (§B5.15) — T1 and its variants, Gap G1 / G2, entered balances B1 / B1-mid, approved invoices
+    B2, the difference threshold, filters, engine selection and missing status, Performed with a
+    recorded visit, idle, owned asset, export, visit dates equal to the technical projection (a
+    built fixture and the sample workbook) and the API routes
   - `tests/finance/test_provisions.py`
   - `tests/finance/test_claim_check.py`: the claim checks (review worked example, C4–C8)
   - `tests/finance/test_event_costs.py`: the Event_Costs lookup and the claim-cost order
-    (examples in §B5.14)
+    (examples in §B5.14); since e82fdb1 also E1 a–e, E2 and the claim priced in the visit year
   - `tests/store/test_event_costs_store.py`: Event_Costs as a stored table (Excel round trip on
     SQLite and Supabase, registry, pick-list, numbers typed as text, missing-table rule)
-  - `tests/store/test_db_routes.py`: 59 route tests, including the uploads, the LLP
+  - `tests/store/test_db_routes.py`: 60 route tests, including the uploads, the LLP
     catalogue / registry / thrust / proration, deleting a rate, the claim check route
     (`test_claim_check_route`) and the rent steps (`test_rent_steps_keep_history_and_shift_periods`,
     `test_rent_step_keeps_the_fleet_rent_when_the_lease_has_none`,
-    `test_period_rates_follow_rent_steps`)
+    `test_period_rates_follow_rent_steps`) and the cash flow by asset in database mode
+    (`test_cashflow_by_asset_in_database_mode`)
   - technical tests: APU hours (`tests/technical/test_apu_hours.py`, also the TAT downtime and
     `downtime_fraction` tests), interpolation, consistency, and others
 - Frontend: `npm run test` (vitest), `npm run lint`, `npm run build`. Among the suites:
@@ -573,8 +587,8 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 | Lease_Events (wb_lease_events) | Lease_ID, Event_ID, Unit_ID, Period_No | Lease_ID, Event_ID, Unit_ID, Payment_Type, Method, Basis, Rate, Rate_Table_ID, Rate_Start_Date, Escalation_Pct, Escalation_Date, Escalation_Frequency, Reimbursable, Reimbursement_Cap, Delivery_Condition, EOL_Direction, Adjustment_Method, Adjustment_Date, Params, Period_No, Currency | One rate. `Payment_Type` MR / EOL. `Method`: §B5.2. `Basis` FH / FC / MONTH / APU_HR. Blank `Unit_ID` means every unit carrying the event on the asset. `Currency` is the rate's own currency (blank = the lease currency). `Reimbursable` Yes (blank = Yes) / No. `EOL_Direction` MIRROR / ONE_WAY. `Adjustment_Method` ANNUAL_TRUE_UP or blank. `Params`: JSON, §B3.7. `Period_No` blank = the row governs every lease period; a number = only that period (its own row first, else the blank row; a period with neither gets no MR / EOL). Rent steps shift these numbers, copy a split period's rows to its new part and move a removed period's rows to the period it joins (§B5.8.1). |
 | Rate_History (wb_rate_history) | Lease_ID, Event_ID, Unit_ID, Effective_From | Lease_ID, Event_ID, Unit_ID, Effective_From, Period_No, Rate, Rate_Table_ID, Basis, Currency, Escalation_Frequency, Reason, Source, Notes | Dated rates and tables. `Reason` Contract / Escalation / True-up / Amendment. `Source` Invoice / Letter / Calculated. Notes "Applied rate" marks the applied (billed) rate of a reconciliation year. `Period_No` blank = every period; a row numbered for a period follows the rent steps (§B5.8.1). `Escalation_Frequency` blank = the Lease_Events row's. An Amend row (§B7.5) has blank Period_No and Escalation_Frequency, so it escalates with the Lease_Events row's %, frequency and anniversary dates (§B5.3). |
 | Rate_Tables (wb_rate_tables) | Rate_Table_ID, Ratio, Derate | Rate_Table_ID, Ratio, Derate, Derate_To, Rate | Rate matrices. `Ratio` = FH/FC. `Derate` % (and `Derate_To` for bands). Table IDs written by the app: `<Lease_ID>-<Event_ID>[-<Unit_ID>]-<year>`. |
-| MR_Opening_Balances (wb_mr_opening_balances) | Lease_ID, Event_ID, Unit_ID, As_Of_Date | Lease_ID, Event_ID, Unit_ID, As_Of_Date, Balance, Currency, Notes | Reserve balance on a date. The reserve continues from the next day. Rows entered with a rate carry Notes "Entered with the rate". |
-| MR_Ledger (wb_mr_ledger) | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference, Amount, Currency, Notes | `Type` Accrual / Payment / Claim / Reimbursement / Adjustment. Claims entered on Reserves & claims are `Claim` rows with a positive `Amount`, `Reference` (typed, else `CLAIM-<date>`) and `Currency` = the form's Currency field upper-cased (blank = null = the lease currency; frontend 1051b48). |
+| MR_Opening_Balances (wb_mr_opening_balances) | Lease_ID, Event_ID, Unit_ID, As_Of_Date | Lease_ID, Event_ID, Unit_ID, As_Of_Date, Balance, Currency, Notes | Reserve balance at the close of a date (e.g. a lessor statement). Every row resets the running balance from its date, also rows dated after Config As_Of_Date; older rows stay in force for their own date (§B5.4, backend e82fdb1). A row dated before delivery stands at delivery; a row dated after redelivery is not used; a row in another currency than the reserve's is left out (C11). Rows entered with a rate carry Notes "Entered with the rate". |
+| MR_Ledger (wb_mr_ledger) | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference, Amount, Currency, Notes | `Type` Accrual / Payment / Claim / Reimbursement / Adjustment. Each row replaces the computed line of its own month and reserve only, in any month (§B5.4, backend e82fdb1). Claims entered on Reserves & claims are `Claim` rows with a positive `Amount`, `Reference` (typed, else `CLAIM-<date>`) and `Currency` = the form's Currency field upper-cased (blank = null = the lease currency; frontend 1051b48). |
 | Lease_Provisions (wb_lease_provisions) — migration 20261213000100 | Lease_ID, Provision_ID | Lease_ID, Provision_ID, Type, Start_Date, End_Date, Params, Notes | `Type` RENT_REDUCTION ("Rent reduction — spare engine / APU installed") / OTHER ("Other provision"). `Provision_ID` = `RR-` or `SP-` + a base-36 time stamp. `Params`: §B3.7. |
 
 ### B3.5 Documents, invoices, notifications, workspace
@@ -584,6 +598,10 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
     Amount, Currency, Notes, Reported_FH, Reported_FC, Allocation_Confidence, Approved, Asset_Ref,
     Allocation.
   - `Line_Type` Rent / MR / EOL / Adjustment / Other. `Quantity_Unit` FH / FC / Month.
+  - `Approved` Yes (yes / true) marks an approved line. Since backend e82fdb1 the per-asset cash
+    flow (§B5.15) applies approved MR / Adjustment lines not yet in MR_Ledger as ledger rows and
+    lets approved Rent lines replace the rent estimate of their month; rejected or pending lines
+    leave the estimate.
 - **documents:** one row per stored file.
   - Fields: Doc_ID, Kind, File_Name, Lease_ID, Asset_ID, Year, Month, Uploaded_At,
     Extraction_Status, Notes, Status, Invoice_No, Invoice_Date, Lessor, Currency, Total_Amount,
@@ -857,9 +875,14 @@ its other findings are listed in §B11.
   Soft_Threshold_Years tests) are computed once, before the monthly loop: they include the airframe
   grounding but not the unit's own later TAT downtime.
 - **Finance effects** (§B5.1, §B5.4):
-  - MR claims for projected visits fall in the month of `Return_Date` (`_done`), not the visit
-    month. A visit that starts inside the lease and returns after redelivery is claimed in the
-    redelivery month (T1, §B5.4).
+  - MR claims fall in the month the unit is back in service, not the visit month (§B5.4): a
+    projected visit in the month of its return (the latest `Return_Date` of the visit, else Date +
+    the longest TAT_Days); since backend e82fdb1 an Event_History visit too, in the month of
+    Event_Date + the visit's longest TAT from the Events sheet. A visit that starts inside the
+    lease and returns after redelivery is claimed in the redelivery month (T1, §B5.4).
+  - Per-asset cash flow (§B5.15): each MR_ACCRUAL line carries `in_shop_days` (days of the month
+    the unit is in the shop: its own visits plus its tail's airframe visits, overlaps once; after
+    the status month from projected visits, up to it from recorded ones) and flag `in_shop`.
   - Projected months: utilisation is reduced by the share of the month in the shop
     (`_Ctx.off_share` = `off_union` of the unit's own visit intervals plus its tail's AIRFRAME
     intervals, overlaps counted once), so flight-based MR (FH / FC / APU hours) stops during TAT.
@@ -882,9 +905,31 @@ its other findings are listed in §B11.
   rate, ratio, derate, source, note, period_no, line_type, balance_after, tag.
   - `tag` is actual / computed / projected.
   - `source` is HISTORICAL / PROJECTED.
-- **Order of lines within a month:** RENT 0, RENT_REDUCTION 0.5, MR_ACCRUAL 1,
-  ADJ_DEBIT / ADJ_CREDIT 2, LESSOR_CONTRIBUTION 2.9, MR_CLAIM 3, MR_REIMBURSEMENT / MR_PAYMENT 3.5,
-  MR_BALANCE 4, EOL_COMP 5.
+  - `line_type` (engine `LINE_TYPE`, what an invoice line is matched on): RENT / RENT_REDUCTION →
+    Rent, MR_ACCRUAL → MR, GAP → MR, MR_PAYMENT → Payment, MR_CLAIM → Claim, MR_REIMBURSEMENT →
+    Reimbursement, LESSOR_CONTRIBUTION → Contribution, MR_BALANCE → Balance, ADJ_DEBIT /
+    ADJ_CREDIT → Adjustment, EOL_COMP → EOL, EVENT_COST → "Event cost" (GAP and EVENT_COST added
+    in e82fdb1).
+  - **Detailed runs** (`opts.detail`, used by the per-asset cash flow, §B5.15) add the columns
+    `DETAIL_COLUMNS` = flags, in_shop_days, visit_id, estimate_amount, cf_source, quantity_unit.
+    The classic run keeps LINE_COLUMNS only.
+- **Order of lines within a month** (`_TYPE_ORDER`): RENT 0, RENT_REDUCTION 0.5, MR_ACCRUAL 1,
+  GAP 1.5, ADJ_DEBIT / ADJ_CREDIT 2, EVENT_COST 2.5, LESSOR_CONTRIBUTION 2.9, MR_CLAIM 3,
+  MR_REIMBURSEMENT / MR_PAYMENT 3.5, MR_BALANCE 4, EOL_COMP 5.
+- **`run_full(ds, proj, use_ledger=True, opts=None)`** (e82fdb1). `opts` None = the classic run
+  (`/finance/cashflows`, Reserves, reconciliation). Options, used only by the per-asset runs:
+  - `strict_history`: a month ≤ the As_Of month without Historic_Utilization (unit or tail) gets
+    an MR_ACCRUAL of 0.00 with `units` blank, note "no utilisation" and flag `no_utilisation`
+    instead of the projected-utilisation fallback (MONTH basis with Config
+    `MR_Without_Utilisation` = Yes still accrues); such rows take no part in ANNUAL_TRUE_UP;
+  - `gap`: the GAP line in the status month (§B5.15);
+  - `projected_visits` (default True): False = Event_History visits only;
+  - `require_status`: a projected visit of an event with no current status gives no claim
+    (single-unit reserves only, not combined rates);
+  - `invoices`: approved Invoice_Lines not yet in MR_Ledger are added as ledger rows (§B5.4
+    Ledger);
+  - `detail`: the extra columns above and `in_shop_days`.
+  The result also carries `.ctx` (the run's context) since e82fdb1.
 - **Utilisation:**
   - Months ≤ the As_Of month use Historic_Utilization: the unit's own row, else its tail's.
   - Later months use the projection.
@@ -1006,78 +1051,157 @@ its other findings are listed in §B11.
     that tail.
 - **Currency.** A rate's own `Currency` sets the reserve, claim and check currency. There is no
   conversion; a mismatch gives a warning.
-- **Claim at a shop visit:**
-  - Visits come from the projection, plus Event_History up to as_of. Event_ID `LLP` matches
-    `LLP_*`.
-  - **Claim month (TAT, ea73f74).** A projected visit is claimed in the month the unit is back in
-    service: `_done(e)` = the month start of `Return_Date`, else of `Date`. This applies to single
-    events (`_sv_months`), combined rates (`_pool_visits`) and LLP replacements
-    (`llp_replacements`). Event_History visits keep their own date.
-  - **Visit returning after redelivery (T1, 07e7b1a).** A projected visit with
-    `month(Date) ≤ redelivery month < month(Return_Date)` (it starts inside the lease and is back
-    after it) is claimed in the redelivery month instead of the return month:
-    - single events: in `_mr_lines` the visit's `_done` month is replaced by the redelivery month
-      (Event_ID `LLP` matches every `LLP_*` event of the unit);
-    - LLP replacements: `llp_replacements(uid, m, hist, rd)` also returns such an LLP event when
-      `m` = the redelivery month;
-    - combined rates (pooled `covers`, backend 019d941): in `_pool_visits` a projected visit of a
-      covered event with `month(Date) ≤ redelivery month < _done(e)` is placed in the redelivery
-      month (no dedicated test for the combined case).
-    - The claim is a normal MR_CLAIM line in the redelivery month; there is no separate
-      "post-lease claim" line, and redelivery-condition visits are not moved earlier to finish by
-      redelivery.
-    - Test (`test_visit_started_in_the_lease_and_finished_after_redelivery_is_claimed`): aircraft
-      lease SX-T1 1 Jan 2025 → 31 Dec 2025, engine E1 3,650 FH / 1,825 FC a year, PRSV FLAT FH
-      100, Reimbursable Yes; PRSV visit 30 Nov 2025, TAT 45, Return_Date 14 Jan 2026 → exactly one
-      MR_CLAIM, in December 2025, amount below −300,000.
-  - Test
-    (`test_tat_claim_falls_when_the_unit_is_back`): LLP visit 15 Jun 2025, Return_Date 5 Aug 2025,
-    pooled LLP reserve at 10,000 a month, cost 100,000 → one MR_CLAIM in August 2025 of −80,000.00
-    (8 months collected by August).
-  - `claim = min(balance, Reimbursement_Cap)`, and the balance resets to 0 (the excess is forfeited
-    to the lessor).
-  - `reimbursement = lesser_of_cost`: `claim = min(claim, cost)`, and the rest stays in the reserve.
-  - **Visit cost, in this order** (backend d33fa97; one cost per computed claim):
-    1. for a visit from Event_History: its `Cost` (that unit / event / month; combined rate: the
-       sum over the covered events of the visit on the unit and the units on the tail; a history
-       row with no Cost goes on to 2) — note "actual cost (Event_History)";
-    2. else the rate's Params `event_cost`, escalated with `escalate(event_cost, event_cost_date
-       (else Rate_Start_Date, else Delivery_Date), Annual, event_cost_escalation_pct (else the
-       rate's Escalation_Pct), claim month)` — note "estimated event cost";
-    3. else the Event_Costs table (§B5.14) for the visit year — note "event cost (Event_Costs)".
-       If the row's currency is set and differs from the lease currency: WARNING "Lease <id>
-       <Event_ID> <Unit_ID>: Event_Costs cost in <ccy>, the reserve is in <lease ccy> — no
-       conversion made." and the amount is used as it is;
+- **Shop visits** (`_Ctx.visits()`, backend e82fdb1; cached per run). One visit = the events of
+  one unit with the same date:
+  - **projected** (source `projected`, only when `projected_visits` is on): the projection's
+    events grouped by (Unit_ID, Date). `tat_days` = max TAT_Days of the group; return = the
+    latest `Return_Date` of the group, else Date + that TAT (never before Date); kind / type from
+    the rows, else `unit_info`; tail = the rows' Tail (blank / SPARE → the unit's tail, an
+    AIRFRAME unit is its own tail); costs per event = `Est_Cost` (currency `Cost_Currency`);
+    names = `Event`.
+  - **recorded** (source `actual_visit`): Event_History rows dated up to the **end of the As_Of
+    month** (`status_end`; before e82fdb1: up to As_Of_Date) grouped by (Unit_ID, Event_Date).
+    Cost per event = the sum of the rows' `Cost`, currency = the row's `Currency` (upper case).
+    `tat_days` = the longest TAT of its events (`event_tat`: Events `TAT_Days` > 0 for (the
+    unit's Unit_Type, Event_ID), else the largest TAT of that Event_ID on any type; an `LLP_*`
+    part takes the TAT of the event named in Unit_Types `LLP_Link_To_Event` for the unit's type,
+    0 when none); return = Event_Date + tat_days.
+  - `visit_id` = `<Unit_ID>|<YYYY-MM-DD of the start>`. Sorted by start, then unit.
+  - `unit_info(uid)` = (Unit_Kind, Unit_Type): projection events, projection unit series,
+    Components (Component_ID, else Unit_ID; overrides), Fleet (Tail → AIRFRAME + Aircraft_Family;
+    LHENG_ESN / RHENG_ESN → ENGINE, APU_SN → APU, type blank).
+- **Claim at a shop visit** (`_reserve_visits(ctx, lease, uid, eid, pool)`):
+  - Visits of the reserve: single rate → visits of the reserve's unit holding the event (Event_ID
+    `LLP` → its `LLP_*` parts); combined rate (pool) → visits on the lease's asset (visit tail =
+    Asset_ID, or unit = the reserve's unit / the tail / a unit projected on the tail) with a
+    covered event.
+  - A visit starting before Delivery_Date or after Redelivery_Date gives no claim.
+  - With `require_status` (per-asset runs) a projected visit of a single-rate event without
+    current status gives no claim.
+  - **Claim month** = the month of the visit's return; claim date = the return date. **Back
+    after redelivery**: `month(start) ≤ redelivery month < return month` → claimed in the
+    redelivery month, claim date = Redelivery_Date, flag `claimed_at_redelivery`, note suffix
+    " — back after redelivery". This applies to projected and, since e82fdb1, recorded
+    (Event_History) visits alike (spec §13a); before e82fdb1 an Event_History visit was claimed
+    in its own Event_Date month.
+  - Provision `replacement` (projected visits with claim month after the As_Of month): no claim,
+    INFO "Lease <id>: <eid> shop visit of <uid> (<YYYY-MM>) not claimed — engine replaced by the
+    lessor (provision <Provision_ID>); MR keeps accruing." (tested on the claim month, finding T9).
+  - Combined rate: visits whose claims fall in the same month form one claim (claim date = the
+    latest).
+  - A claim is computed in its claim month even when that month has no accrual slice (no
+    utilisation, after the reserve's last accrual inside the lease); the governing rate is the
+    month's period row (`_variant`), else the first row.
+  - **Ledger claim wins** (no double claim): a computed claim is skipped when MR_Ledger holds a
+    Claim / Reimbursement of the reserve dated in a month from the visit's start month up to (not
+    including) the start month of the reserve's next visit, or in the claim month.
+  - Tests: `test_visit_started_in_the_lease_and_finished_after_redelivery_is_claimed` (lease
+    SX-T1 1 Jan – 31 Dec 2025, E1 3,650 FH / 1,825 FC a year, PRSV FLAT FH 100, visit 30 Nov
+    2025, TAT 45, back 14 Jan 2026 → one MR_CLAIM in December 2025 below −300,000);
+    `test_tat_claim_falls_when_the_unit_is_back` (LLP visit 15 Jun 2025, back 5 Aug 2025,
+    pooled LLP reserve 10,000 a month, cost 100,000 → one MR_CLAIM −80,000.00 in August 2025);
+    `test_performed_mode_uses_recorded_visits_claimed_at_their_return` (Event_History PRSV 20 Jun
+    2026, TAT 60 → claim in August 2026, back 19 Aug; §B5.15).
+  - `claim = min(balance at the claim date, Reimbursement_Cap)`, and the balance resets to 0 (the
+    excess is forfeited to the lessor: note "<x> above cap forfeited", flag
+    `above_cap_forfeited`). Flag `cap_binding` when the cap is below the balance and is the claim.
+  - `reimbursement = lesser_of_cost`: `claim = min(claim, cost left after the lessor
+    contribution)`, and the rest stays in the reserve.
+  - **Visit cost, in this order** (one cost per computed claim; all priced at the **visit
+    start**, backend e82fdb1 — before it, at the claim month):
+    1. the recorded visit's Event_History `Cost` (sum over the visit's events of that reserve;
+       combined rate: over the covered events of the merged visits; currency = the first row
+       currency) — note "actual cost (Event_History)";
+    2. else the rate's Params `event_cost`, `_lease_event_cost`: `escalate(event_cost,
+       event_cost_date (else Rate_Start_Date, else Delivery_Date), Annual,
+       event_cost_escalation_pct (else the rate's Escalation_Pct), month of the first visit's
+       start)` — note "estimated event cost";
+    3. else (not for LLP reserves) the Event_Costs table (§B5.14): per (visit, event) `_ec_lookup`
+       for the visit's unit (combined rate: also the tail and the units on it) and the visit
+       start year; summed, rounded to 2 dp; currency = the first non-blank — note "event cost
+       (Event_Costs)";
     4. else no cost: with lesser_of_cost, WARNING "Lease <id> <eid> <uid>: reimbursement is the
        lesser of the event cost and the reserve, but no event cost is known — full balance used."
+    - A cost currency set and different from the lease currency: flag `cost_currency_differs` on
+      the claim and WARNING "Lease <id> <Event_ID> <Unit_ID>: <Event_Costs cost | actual cost
+      (Event_History) | estimated event cost> in <ccy>, the reserve is in <lease ccy> — no
+      conversion made."; the amount is used as it is (no switch to the full balance — spec §13
+      #12 differs, [code ≠ doc]).
     - The cost is used only by lesser_of_cost and by the lessor-contribution cap; with `full`
       reimbursement Event_Costs changes nothing (test `test_no_event_costs_keeps_the_old_behaviour`).
-    - Claim note with a cost: "claim at shop visit (projected|Event_History); lesser of <cost
-      source> <cost 2 dp> [(after lessor contribution)] and reserve <balance 2 dp>; <rest 2 dp>
-      stays in the reserve".
-  - `Reimbursable` = No: no claim.
-  - A visit outside the lease: no claim.
-  - Provision `replacement` on for that position: a projected visit of that engine gives no claim,
-    and MR keeps accruing.
+    - Test `test_claim_cost_priced_in_the_visit_year_not_the_claim_month`: MONTH 300,000,
+      lesser_of_cost, Event_Costs ENGINE CFM56-5B4 PRSV 5,000,000 (2025, 4 %); visit 20 Dec 2027,
+      TAT 30, back 19 Jan 2028 → MR_CLAIM January 2028 −5,408,000.00 (the 2027 price; 2028's
+      would be 5,624,320.00).
+    - Claim note: "claim at shop visit[ of <covered events>] (projected|Event_History)[ — back
+      after redelivery]; lesser of <cost source> <cost 2 dp>[ (after lessor contribution)] and
+      reserve <balance 2 dp>; <rest 2 dp> stays in the reserve".
+  - Claim lines carry (detailed runs) `visit_id` of the first visit, `cf_source` actual_visit
+    (all visits recorded) or projected, and the flags above.
+  - `Reimbursable` = No: no claim. Balance ≤ 0: no claim.
 - **Lessor contribution.**
-  - Paid once, at the first shop visit, as line type `LESSOR_CONTRIBUTION` (negative).
+  - Paid once, at the first claimed shop visit, as line type `LESSOR_CONTRIBUTION` (negative),
+    `balance_after` = the balance at the claim date (it does not change the reserve).
   - It is escalated (default) or fixed, and capped at the visit cost (the cost of the order
     above, so an Event_Costs cost also caps it). With a cost, the rest after the contribution is
     what lesser_of_cost compares with the reserve.
-- **Ledger:**
-  - Claims entered in MR_Ledger count on their own, on any date, and replace the computed claim in
-    that month.
-  - A claim entered ahead of time is kept.
-  - The ledger replaces computed history only when it has Accrual / Payment / Adjustment rows.
+- **Ledger** (MR_Ledger, backend e82fdb1 — spec §8):
+  - Each row replaces the computed line of **its own month and reserve** only, in any month (also
+    after the As_Of month). Rows in another currency than the reserve's are left out (C11).
+  - Accrual → MR_ACCRUAL (tag actual, `cf_source` invoiced); the first ledger accrual of the month
+    keeps our quantity, rate, ratio and derate; when the ledger total differs from the computed
+    estimate by ≥ 0.005, `estimate_amount` = the estimate, and flag `invoice_difference` when
+    `flag_difference(total, estimate)` (§B5.10). A negative Accrual gives WARNING "MR_Ledger
+    <key> <ref>: negative Accrual (credit note)."
+  - Payment → MR_PAYMENT (cash only, no balance change). Claim → MR_CLAIM −|amount|
+    (`cf_source` actual_visit, invoiced when the row came from an approved invoice).
+    Reimbursement with a matching Claim reference → MR_REIMBURSEMENT "matches claim — cash only";
+    without one → INFO "… Reimbursement without a matching Claim — treated as Claim +
+    Reimbursement." and an MR_CLAIM. Adjustment → ADJ_DEBIT (≥ 0) / ADJ_CREDIT (< 0); a computed
+    ANNUAL_TRUE_UP adjustment of that month is then replaced (INFO).
+  - Computed claims at recorded / projected visits stay unless the ledger holds a claim for that
+    visit (rule above). Months without ledger rows keep the computed estimate; there is no
+    "ledger gap" warning any more, and a ledger Accrual no longer makes the ledger the whole
+    history.
+  - Rows dated on or before the latest entered balance date: INFO "Lease <id> <eid> <uid>: <n>
+    MR_Ledger row(s) on/before the opening balance date (already in the entered balance)."; they
+    are still shown, inside the entered figure.
   - C10 flags a claim greater than the balance.
-- **Opening balance.** An MR_Opening_Balances row starts the reserve the day after `As_Of_Date`,
-  shown as an MR_BALANCE line tagged actual.
-  - With several rows for one reserve (lease, event, unit), only the one with the latest
-    `As_Of_Date` is used (`ob = max(ok_obs, key=as_of)` in `src/fleet_erp/financial/engine.py`);
-    older rows are history and do not affect the reserve.
-  - Rows dated after Config `As_Of_Date` are ignored (WARNING "MR_Opening_Balances <key>
-    <date>: after As_Of_Date — ignored."); rows in a currency other than the lease's are left out
-    (C11). A row dated before delivery stands at delivery (INFO).
+  - With `opts.invoices` (per-asset runs) the approved Invoice_Lines not yet in MR_Ledger (same
+    Lease_ID, Event_ID and Reference `<Invoice_No or Doc_ID>/<Line_No>`) are added as ledger rows
+    (`reconcile.approved_invoice_effects`: MR ≥ 0 → Accrual, MR < 0 → Claim |amount|, Adjustment
+    with an Event_ID → Adjustment; Date = first day of Year / Month; Notes "from approved
+    invoice"). Lines need Lease_ID, Event_ID, Year, Month and Amount.
+- **Entered balances** (MR_Opening_Balances, backend e82fdb1 — spec §7). The reserve is computed
+  from its start (delivery / Rate_Start_Date) and **every** row resets the running balance at the
+  close of its date, also rows dated after Config As_Of_Date (before e82fdb1 only the latest row
+  ≤ As_Of_Date was used and later rows were ignored with a WARNING; months before it had no
+  lines).
+  - Rows in another currency than the lease's are left out (C11). A row dated before delivery
+    stands at delivery (INFO "MR_Opening_Balances <key>: dated before delivery — balance stands at
+    delivery."; the first month's MR_BALANCE gets flag `balance_entered` and note "opening balance
+    <X> entered on <YYYY-MM-DD> (before delivery)"). Rows after Redelivery_Date are not used. Two
+    rows in one month: the later date wins.
+  - In the month of a row dated D (days in month `dim`, `before = D.day ÷ dim`): `computed` = the
+    balance before the month + `before ×` each accrual + every movement dated ≤ D (ledger
+    adjustments and claims by their date, computed adjustments, claims with claim date ≤ D, a GAP
+    line, which is dated at month end); the balance becomes the entered Balance + `(1 − before) ×`
+    each accrual + the movements dated after D. Each accrual keeps its **full amount** as cash;
+    only the share after D builds the balance (the old "accrual resumes after the date"
+    proration is gone).
+  - That month's MR_BALANCE: tag actual, flag `balance_entered`, note "entered <X> on
+    <YYYY-MM-DD>; computed <Y>; difference <X − Y>" (amounts with thousands separators, 2 dp).
+  - Legacy Params `opening_balance` (no rows): the reserve starts at it in the As_Of month.
+  - Tests: `test_ob_example1_opening_balance_and_ledger` (24MT MONTH 2,100 from 1 Nov 2023, 3 %
+    from 1 Nov 2024; entered 61,250.00 on 30 Jun 2026; ledger accruals Jun 2,227.89, Jul
+    2,227.89, Aug 2,228.00, claim 20 Aug 40,000.00, reimbursement 15 Sep, payment 20 Sep, Oct
+    accrual 2,227.89; As_Of 14 Oct 2026) → June 2025 accrual 2,163.00 (history from the start);
+    June 2026 ledger accrual 2,227.89 with balance after 61,250.00 (month end: all inside the
+    entered figure); balances Jun–Nov 61,250.00 / 63,477.89 / 25,705.89 / 27,933.78 / 30,161.67 /
+    32,456.40; Sep computed 2,227.89, Nov projected 2,294.73; no "ledger gap" warning;
+    `test_ob_example3_mid_month_opening_balance` (APU FH 40.00, 124 FH in October 2026, entered
+    41,870.00 on 14 Oct) → October MR_ACCRUAL 124 FH × 40.00 = 4,960.00 with balance after
+    44,590.00 (= 41,870.00 + 4,960.00 × 17/31), one MR_BALANCE 44,590.00. B1 / B1-mid: §B5.15.
 - **End of lease.** The balance left at redelivery is shown as "end-of-lease balance — retained by
   lessor".
 - **Lease periods and gaps:**
@@ -1106,10 +1230,18 @@ its other findings are listed in §B11.
     `share = weight × (balance + claimed so far) − claimed for that part`, and
     `claim = min(cost, share, room under the cap, balance)`.
   - `pooled`: `claim = min(cost, room, balance)`.
-- **Replacement cost:**
-  1. the Event_History cost;
-  2. else the catalogue price of that year (after the last year: `last × (1 + esc%)^(years after)`);
-  3. else the price × the escalation factor.
+- **Replacement cost** (per `LLP_<sn>` part of the visit, priced at the **visit start**, backend
+  e82fdb1 — before it, at the claim month):
+  1. the visit's own cost for the part (Event_History `Cost`, or the projection's `Est_Cost`),
+     else the registry price of the part;
+  2. for a projected visit: the catalogue price of the visit-start year (after the last year:
+     `last × (1 + esc%)^(years after)`), else the price × the escalation factor at the visit
+     start month;
+  3. no cost at all → WARNING "Lease <id> LLP <uid>: no cost for <part> (<YYYY-MM>) — not
+     claimed."
+  - Claims are posted at the visit's claim date (return, or redelivery when back after it); each
+    MR_CLAIM carries the part's `visit_id`; note "claim at replacement of <part> (Event_History |
+    projected); cost <x>, from <its own share x | engine LLP reserve x>".
 - **Warnings:** no price or limit for a part; catalogue currency ≠ rate currency.
 
 ### B5.6 ANNUAL_TRUE_UP
@@ -1289,6 +1421,11 @@ Rate_History move on a removal.]
     (`FLAG_MIN_DIFF = 0.01`; the tolerance band is kept but off).
   - Split: utilisation part `(Q_i − Q_c)·R_c`, rate part `(R_i − R_c)·Q_i`, residual.
 - **Status per row:** matched / invoice_only / calculated_only.
+- **Invoice difference flag** (`engine.flag_difference(invoiced, estimate)`, backend e82fdb1,
+  spec §9.3; used by the per-asset cash flow, not by the C09 reconciliation above):
+  `d = round(|invoiced − estimate|, 2)`; flagged when `d > round(max(0.005 × |estimate|, 1.00), 2)`.
+  Test `test_difference_flag_threshold`: (1.00, 0.00) not flagged, (1.01, 0.00) flagged;
+  (37,386.00, 37,200.00) not flagged (0.5 % = 186.00), (37,386.01, 37,200.00) flagged.
 
 ### B5.11 Worked examples (all in tests; all data fictional)
 
@@ -1449,8 +1586,10 @@ dropped). `ek` = the event's kind from Events (`_event_kind`, §B5.4):
    unit is the lease's Asset_ID, the lease's `Asset_Type`. For each: (ek, type), then
    (`AIRFRAME`, type).
 
-**Cost of a visit in the claim engine** (`_table_cost(ctx, lease, uid, eids, month, pool)`): the
-year is the claim month's year. Units tried: the reserve's unit; for a combined rate (pool) also
+**Cost of a visit in the claim engine** (`_ec_lookup(ctx, lease, uid, event, year, pool)` per
+event, summed in `_mr_lines`; `_table_cost(ctx, lease, uid, eids, month, pool)` is kept and uses
+`_ec_lookup`): since backend e82fdb1 the year is the **visit start** year (before it, the claim
+month's year). `LLP_*` parts never use Event_Costs (they use the LLP catalogue). Units tried: the reserve's unit; for a combined rate (pool) also
 the tail (lease Asset_ID) and then the units projected on it (sorted). For each event of the visit
 (sorted; one event for a single rate, the covered events of the visit for a combined rate) the
 first unit with an active row gives that event's cost; the visit cost = the sum, rounded to 2 dp;
@@ -1505,7 +1644,7 @@ MR_Without_Utilisation Yes; opening balance 140,000.00 on 2026-09-30; projected 
 |---|---|
 | Params `{"reimbursement": "lesser_of_cost"}` | −102,500.00 (100,000 × 1.025), note contains "lesser of event cost (Event_Costs) 102500.00"; the rest stays in the reserve |
 | + `event_cost` 80,000, `event_cost_escalation_pct` 0 | −80,000.00, "estimated event cost" |
-| Event_History visit 2026-08-10 with Cost 95,000.00 (opening balance 2026-06-30) | August 2026 claim −95,000.00, "actual cost (Event_History)" |
+| Event_History visit 2026-08-10 with Cost 95,000.00 (opening balance 2026-06-30) | August 2026 claim −95,000.00, "actual cost (Event_History)" (48MT has no TAT_Days, so the visit returns the same day) |
 | Event_History visit 2026-08-10 without Cost | August 2026 claim −100,000.00 (2026 row, no escalation), "event cost (Event_Costs)" |
 | no Event_Costs sheet, or an empty one | full balance claimed (MR_BALANCE 0.00) and the "no event cost is known" warning; same lines either way |
 | `full` reimbursement | identical lines with or without Event_Costs |
@@ -1523,20 +1662,231 @@ unit kind / type / event, with a yearly escalation %. The row with the latest Ac
 or before the visit year applies; blank Unit_Type = every type of that kind. A lease's own event
 cost still wins for that lease."
 
-**Code vs the planned spec** (`docs/finance/specs/cashflow_by_asset.md` §1, not built beyond the
-lookup and the claim): [code ≠ doc]
+**Code vs the spec** (`docs/finance/specs/cashflow_by_asset.md` §1; the cash flow by asset is
+built in the backend since e82fdb1, §B5.15): [code ≠ doc]
 - table name: spec `wb_eventcosts`, code / migration `wb_event_costs`;
-- blank Currency: spec default USD, code `''` (no currency, taken as the reserve's);
+- blank Currency: spec default USD, code `''` (taken as the reserve's currency; on an EVENT_COST
+  line the lease currency, else Config `Base_Currency`, else USD) — kept as the code had it
+  (implementation note (c));
 - blank Active_From_Year: spec = Cost_Year, code = applies from the start; spec has Cost_Year
-  required, code accepts it blank (→ Active_From_Year);
+  required, code accepts it blank (→ Active_From_Year) — kept (c);
 - cost in another currency than the reserve: spec = no conversion and a lesser-of-cost claim
-  falls back to the full balance (flag `cost_currency_differs`); code = WARNING and the amount is
-  used as it is;
-- cost-source notes: spec "actual cost" / "lease event cost" / "Event Costs <year>", code "actual
-  cost (Event_History)" / "estimated event cost" / "event cost (Event_Costs)";
-- year: spec = year of the visit start, lease `event_cost` escalated to the visit month; code =
-  the claim month (return month with TAT) for both;
-- no EVENT_COST cash-flow line exists yet; the cost is used only in the claim (§B12).
+  falls back to the full balance (flag `cost_currency_differs`); code = WARNING, flag
+  `cost_currency_differs`, and the amount is still used for the lesser-of claim — kept (d);
+- cost-source notes: the spec's "actual cost" / "lease event cost" / "Event Costs <year>" are used
+  on the EVENT_COST lines (§B5.15); the claim notes keep "actual cost (Event_History)" /
+  "estimated event cost" / "event cost (Event_Costs)";
+- year: since e82fdb1 both the lease `event_cost` (escalated to the visit start month) and
+  Event_Costs (visit start year) are priced at the visit start, as the spec says (before: the
+  claim month).
+
+### B5.15 Cash flow by asset (`financial/cashflow_asset.py`, backend e82fdb1)
+Spec `docs/finance/specs/cashflow_by_asset.md` §1–§8, §10, §11 and the §13a decision; what was built
+is listed in `docs/finance/specs/cashflow_by_asset_IMPLEMENTED.md`. Invoice Controlling (§9 routes,
+matching, approve / reject) is not built (§B12); only "an approved invoice amount replaces the
+estimate" is in. The frontend page is not rebuilt yet (§B7.2, §B12). Never raises on finance data.
+
+**Modes** (`MODES` = performed, projection, combined; default combined). `S` = the status month =
+the month of Config `As_Of_Date`. Each mode is one detailed engine run over the whole lease
+(`run_full(ds, proj, opts)` with `strict_history`, `detail`, `invoices`, `require_status` always
+on, `gap` = combined, `projected_visits` = not performed), cached per mode on the session's finance
+result (`_asset_modes`; any data change resets it):
+- **performed**: lines with month ≤ S; Historic_Utilization only (months without it: MR_ACCRUAL
+  0.00, flag `no_utilisation`); Event_History visits only; no Gap; no missing-status names.
+- **projection**: lines with month > S; projected utilisation and the projection's visits. The
+  first line of each reserve gets flag `opening_from_history` (the reserve has a non-zero
+  accrual / GAP / adjustment / claim up to S, so it opens from the Performed balance at the end
+  of S) or `no_opening_balance` — no flag when an entered balance dated ≤ the end of S exists.
+- **combined**: both, with the GAP line in S. Balances carry across S.
+`from` / `to` (YYYY-MM) and hidden rates only filter what is returned; amounts and balances
+never change.
+
+**Asset and units** (`_Fleet`):
+- Aircraft = Fleet rows with a Tail and Asset_Kind blank / "aircraft". Its units: `LHENG_ESN`
+  (LH), `RHENG_ESN` (RH), `APU_SN` (APU), Components with `Installed_On_Tail` = the tail
+  (position = Position, else Unit_Kind), then units projected on the tail. Order: the aircraft,
+  then LH, RH, APU, others, each by id.
+- `kind` blank: an aircraft id → AIRCRAFT; else the unit's kind (ENGINE / APU / AIRFRAME →
+  AIRCRAFT). An engine / APU shows only itself. Unknown asset → the empty answer with issue
+  `["WARNING", "<asset>: unknown <kind lower case | asset>."]`.
+- Lines of the asset: every line of a lease whose Asset_ID is one of the units, plus non-rent
+  lines whose unit is one of them (an engine on a leased aircraft shows its reserves from the
+  aircraft lease, never the aircraft rent).
+- `rate_label`: rent lines "Rent"; an event on the airframe / no unit → the Event_ID; an ENGINE
+  unit → "<Event_ID> ESN <unit>"; any other unit → "<Event_ID> S/N <unit>" (examples "PRSV ESN
+  900111", "LLP ESN 900111", "6Y"). `serial`: an aircraft → its MSN (else the tail); else the
+  unit id. Rent lines show `unit_id` = the lease's Asset_ID.
+
+**Inclusion** (spec §4). Events of a unit: the projection's unit series (`LLP_*` grouped as
+`LLP`), Events rows of the unit's Unit_Type (kind matching or blank), events of its visits, its
+Unit_Status events, and `LLP` when it has LLP registry parts. An event is "known" when a rate
+applies (a Lease_Events row of a lease on the unit or its tail: a combined rate covering it, or
+the event with the unit's own row or a blank Unit_ID) or a cost exists (LLP prices; a lease
+`event_cost`; an Event_Costs row of its kind / type / event with a Cost). Current status
+(`has_status`): a Unit_Status row of (unit, event) with any of SLSV_FH, SLSV_FC, SLSV_Months,
+SLSV_APUH, TSN, CSN, CSN_At_LSV, TSN_At_LSV, or any Event_History row of (unit, event); `LLP` =
+the unit is in LLP_Registry.
+- a unit with events but no status and nothing known → `skipped` `{unit_id, event_id: null,
+  reason: "no status, no rate, no cost"}`;
+- an unknown event → `skipped` `{unit_id, event_id, reason: "no rate or cost"}` (its downtime still
+  counts);
+- a known event without status (not in performed) → named in `missing_status` `{unit_id, serial,
+  unit_kind, event_ids, text}`, text "<ESN u | APU S/N u | u | S/N u>: no current
+  status for <events joined ", "> — shop visits not projected." (ENGINE, APU, AIRFRAME, any
+  other kind); its accrual still runs, its
+  projected visits give no cost and no claim.
+
+**Visits and EVENT_COST lines** (spec §5). From `_Ctx.visits()` (§B5.4) of the asset's units,
+keeping the included events (recorded visits always; projected only with status). A leased unit
+whose visit start lies in no lease → the visit is left out. The covering lease: the unit's own
+lease first, else the tail's. One EVENT_COST line per event with a cost (`_event_cost`), in the
+**visit start month**, `in_shop_days` = the visit's TAT days, `visit_id`, `source` actual_visit /
+projected, note "<cost note>; <event name>". Cost order (currency default cur0 = the lease
+currency, else Config `Base_Currency`, else USD):
+1. recorded visit with a Cost → "actual cost" (its currency);
+2. `LLP_<sn>`: the catalogue price of the visit-start year × (1 + the LLP rate's Escalation_Pct
+   /100)^(years after the last catalogue year), currency = the part's; else the visit's cost →
+   "LLP catalogue"; else none;
+3. the covering lease's Lease_Events row of that event (the unit's row first, else blank
+   Unit_ID) with Params `event_cost`, escalated to the visit start month (§B5.4) → "lease event
+   cost" (currency = the rate's, else cur0);
+4. Event_Costs at the visit start year → "Event Costs <Active_From_Year>" (row currency, else
+   cur0);
+5. none → visit flag `no_event_cost`.
+Flag `cost_currency_differs` on the line and the visit when the cost currency differs from the
+currency of that rate's MR_ACCRUAL lines. Owned or unleased assets with Event_Costs show only
+EVENT_COST lines (`lease_id` null).
+
+**Gap** (spec §6, combined only; `_gap_info`; FH / FC / APU_HR reserves with an accrual slice in S).
+Counter = CSN for FC basis, else TSN (APU_HR uses TSN; unit word FC / FH / APUH).
+- status = Unit_Status TSN / CSN of the reserve's unit (the row of that event first, else any row
+  of the unit); none → no Gap and no flag. Flag `status_date_differs` (on the accrual and GAP
+  lines) when `TSN_CSN_As_Of` is in another month than S.
+- B = the latest Historic_Utilization month ≤ S (the unit's own rows, else its tail's); R = the
+  latest month ≤ B whose Historic_Utilization row of the unit carries TSN / CSN (new columns read
+  in `hist_counters`); none → flag `gap_unknown` on the S accrual line(s).
+- `expected = counter at R + flown in months R+1 … B` (FC or FH, the unit's own row else the
+  tail's); `gap = status − expected`.
+- `gap ≥ 1.0` → one GAP line in S after the accrual: quantity = gap, rate = the S rate in force,
+  amount = gap × rate, source estimate, note "status TSN 45,820.0 − expected 45,660.0 (TSN
+  45,050.0 at 2026-09 + flown to 2026-11) = 160.0 FH not yet billed" (TSN with 1 dp, CSN with 0
+  dp); it is posted at the month end.
+- `gap ≤ −1.0` → no line; flag `gap_negative` on the S accrual line(s) and the note "status TSN
+  45,600.0 is 60.0 FH below 45,660.0 — not credited" appended.
+- otherwise nothing.
+
+**Approved invoices** (spec §8; Invoice_Lines `Approved` = yes / true). MR / Adjustment lines:
+applied as ledger rows by the engine (§B5.4 Ledger) → MR_ACCRUAL source invoiced with our
+quantity / rate and `estimate_amount`. Rent lines (`Line_Type` Rent, same lease, Year / Month,
+Amount; only months of the mode): replace RENT + RENT_REDUCTION of that lease month with one RENT
+line: amount = Σ invoiced, currency = the first line's (else the lease's), quantity = the
+months' summed units, rate = the last rent rate, source invoiced, `estimate_amount` = the net
+estimate when different (≥ 0.005), flag `invoice_difference` when `flag_difference`, note
+"approved invoice <Invoice_No or Doc_ID>/<Line_No>[, …]". Rejected / pending lines → estimate.
+
+**Response of `GET /finance/cashflows/asset`** — keys exactly: `asset`, `kind` (AIRCRAFT /
+ENGINE / APU), `mode`, `status_month` (YYYY-MM-DD, first day of S), `last_utilisation_month`
+(latest Historic_Utilization month ≤ S of the aircraft; an engine / APU: its own, else its
+tail's; null when none), `lease_ids` (sorted: the lines' leases ∪ the leases of the units),
+`rates`, `lines`, `visits`, `totals`, `missing_status`, `skipped`, `issues` (the run's
+`[level, message]` pairs whose message names one of the units or lease ids). Empty answer (no
+Leases and no Event_Costs, no dataset): the same keys with `status_month` /
+`last_utilisation_month` null and empty lists.
+- **`lines[]`** keys (`LINE_KEYS`, also the export column order): `month` (YYYY-MM-DD), `asset`,
+  `lease_id`, `unit_id`, `serial`, `event_id`, `rate_label`, `line_type`, `quantity`,
+  `quantity_unit`, `rate`, `amount`, `currency`, `balance_after`, `source`, `estimate_amount`,
+  `in_shop_days`, `visit_id`, `flags` (list), `note`. Sorted by month, type order (§B5.1), unit,
+  label.
+  - `line_type` = the engine `type`: RENT, RENT_REDUCTION, MR_ACCRUAL, GAP, ADJ_DEBIT, ADJ_CREDIT,
+    EVENT_COST, LESSOR_CONTRIBUTION, MR_CLAIM, MR_REIMBURSEMENT, MR_PAYMENT, MR_BALANCE, EOL_COMP.
+  - `quantity` (rounded to 6 dp) null for EVENT_COST, MR_CLAIM, MR_BALANCE, LESSOR_CONTRIBUTION,
+    MR_PAYMENT, MR_REIMBURSEMENT, ADJ_DEBIT, ADJ_CREDIT; `quantity_unit` FH / FC / APUH / MONTH
+    (only with a quantity). `rate` only on MR_ACCRUAL, GAP, RENT, RENT_REDUCTION, EOL_COMP.
+    `balance_after` only on reserve lines (MR_ACCRUAL, GAP, ADJ_*, MR_CLAIM,
+    LESSOR_CONTRIBUTION, MR_BALANCE, MR_PAYMENT, MR_REIMBURSEMENT).
+  - Sign: + = cash out for the lessee (rent, MR, event cost), − = cash in (claims, contribution,
+    rent reduction).
+  - `source`: `estimate` (computed, month ≤ S), `projected` (month > S, projected visits, EOL),
+    `invoiced` (MR_Ledger rows and approved invoices; MR_BALANCE keeps estimate / projected),
+    `actual_visit` (EVENT_COST / MR_CLAIM / LESSOR_CONTRIBUTION of recorded visits, MR_Ledger
+    claims not from an approved invoice). Lines without one (rent reductions, provisions): month
+    ≤ S → estimate, else projected; tag actual → invoiced.
+  - `flags`: `part_month` (RENT, MR_ACCRUAL), `no_utilisation`, `ratio_undefined`, `in_shop`,
+    `invoice_difference`, `gap_unknown`, `gap_negative`, `status_date_differs` (MR_ACCRUAL /
+    GAP), `balance_entered` (MR_BALANCE), `claimed_at_redelivery`, `cap_binding`,
+    `above_cap_forfeited`, `cost_currency_differs` (MR_CLAIM / LESSOR_CONTRIBUTION / EVENT_COST),
+    `opening_from_history` / `no_opening_balance` (projection's first reserve line).
+- **`rates[]`**: `{rate_label, unit_id, serial, event_id, currency}`, Rent first, then by unit
+  order, then label (computed before the rate filter).
+- **`visits[]`**: `{visit_id, unit_id, serial, event_ids, start, tat_days, return, visit_month,
+  return_month, claim_month, cost, claim, lessor_contribution, own_share, currency, source,
+  flags}`. `cost` = Σ its EVENT_COST lines (null when none); `claim` = Σ its MR_CLAIM (negative);
+  `own_share = cost − |claim| − |lessor_contribution|` (null without cost); flags = the visit's
+  (`no_event_cost`, `cost_currency_differs`) ∪ its claim's (`claimed_at_redelivery`,
+  `cap_binding`, `above_cap_forfeited`, `cost_currency_differs`) ∪ `own_share_negative`. Kept
+  when the start month or the claim month (else the return month) lies in [from, to];
+  performed drops visits starting after S unless claimed by S; projection keeps projected visits
+  and recorded ones claimed after S.
+- **`totals[]`** per (month, currency) of the returned lines (after the window and the rate
+  filter; currencies never mixed): `{month, currency, rent (RENT + RENT_REDUCTION), mr
+  (MR_ACCRUAL + GAP + ADJ_*), eol, event_costs, claims (MR_CLAIM + LESSOR_CONTRIBUTION),
+  own_share = event_costs + claims, total = rent + mr + eol + event_costs + claims}`.
+- **`missing_status[]`** and **`skipped[]`**: above.
+
+**`GET /finance/cashflows/assets`** (`list_assets`, combined run): `[{kind, id, label, lease_ids,
+first_month, last_month, has_status}]` for the Fleet aircraft, their ENGINE / APU units,
+Components with Unit_Kind ENGINE / APU and every lease asset of kind AIRCRAFT / ENGINE / APU.
+Label: aircraft "<tail> (<Aircraft_Family>)", engine "ESN <id> (<Unit_Type>)", APU "APU <id>
+(<Unit_Type>)" (type part left out when blank). first / last month = the earliest / latest line
+or visit start month. `has_status` = any unit has a current status. Sorted AIRCRAFT, ENGINE, APU,
+then id. `[]` when no Leases and no Event_Costs.
+
+**Export** (`GET /finance/cashflows/asset/export?format=xlsx|csv`, same filters).
+- xlsx, sheet **"Cash flow"**: A1 "<asset> — <mode>" (bold); row 2 = one merged, centred, bold
+  header per rate label (those with lines, in `rates` order) over its five columns, then
+  "Month total <currency>" per currency over seven columns; row 3 = "Month", then per rate
+  Quantity, Rate, Amount, Balance, Source, then per currency Rent, Reserves, EOL, Event costs,
+  Claims, Own share, Total (bold). From row 4 one row per month ("YYYY-MM"): per rate quantity /
+  rate / source of its MR_ACCRUAL or RENT line (else the first line), Amount = Σ its lines
+  except MR_BALANCE / MR_PAYMENT / MR_REIMBURSEMENT, Balance = the last balance_after; then the
+  month totals. Panes frozen at B4. Sheet **"Lines"**: header `LINE_KEYS`, one row per line
+  (flags joined with ";").
+- csv: header `LINE_KEYS`, one row per line, blanks empty, flags joined with ";".
+- File name `cashflow_<asset>_<mode>` (characters other than letters, digits, "-", "_" → "_")
+  + `.xlsx` / `.csv`, sent as an attachment.
+
+**Worked examples** (`tests/finance/test_cashflow_by_asset.py`; all fictional). Base fixture T1:
+Config As_Of 30 Nov 2026 (S = Nov 2026); Fleet TS-EXA (A320X, MSN 9001, LH 900111, RH 900222, APU
+7001); Components 900111 ENGINE CFM56-5B4; lease L-EXA AIRCRAFT TS-EXA 1 Jan 2026 – 31 Dec 2029,
+USD, rent 300,000; Utilization TS-EXA 3,720 FH / 1,860 FC a year (310 FH a month); PRSV MR FLAT FH
+120.00 on 900111 from 1 Jan 2026, Reimbursable Yes, Params `{"reimbursement": "lesser_of_cost"}`;
+Events ENGINE CFM56-5B4 PRSV TAT 60, AIRFRAME A320X 12Y TAT 60, 6Y; Event_Costs ENGINE CFM56-5B4
+PRSV 5,000,000 USD (2025, 4 %, from 2025); Unit_Status 900111 PRSV SLSV_FH 20,000, TSN 45,820,
+CSN 22,915; entered PRSV balance 1,500,000.00 on 28 Feb 2027; projected PRSV visit 15 Mar 2027,
+TAT 60, back 14 May 2027.
+
+| Case | Result |
+|---|---|
+| T1 (`test_prsv_60_day_tat_from_15_march`) | PRSV ESN 900111 accruals (quantity, amount, balance, in-shop days): Mar 2027 140 FH, 16,800.00, 1,516,800.00, 17; Apr 0, 0.00, 1,516,800.00, 30; May 180 FH, 21,600.00, (1,538,400.00 before the claim), 13; Jun 310 FH, 37,200.00, 37,200.00, 0; source projected, flag `in_shop` when days > 0. RENT 300,000.00 each month. EVENT_COST Mar 2027 5,408,000.00 (5 M × 1.04²), in_shop_days 60, visit_id "900111\|2027-03-15", quantity null. MR_CLAIM May 2027 −1,538,400.00, balance 0.00. MR_BALANCE Jun 37,200.00; Feb 2027 1,500,000.00 with `balance_entered`. Month totals Mar 5,724,800.00 (rent 300,000, mr 16,800, event_costs 5,408,000, claims 0, own_share 5,408,000), Apr 300,000.00, May −1,216,800.00, Jun 337,200.00. Visit: start 2027-03-15, tat 60, return 2027-05-14, visit_month 2027-03-01, return / claim month 2027-05-01, cost 5,408,000.00, claim −1,538,400.00, contribution 0.00, own_share 3,869,600.00, USD, projected, no flags. status_month 2026-11-01. |
+| T1-b lease cost (`…_lease_cost`) | Params + `event_cost` 5,200,000, `event_cost_date` 2026-07-01, 3 % → EVENT_COST 5,200,000.00 (no anniversary by March 2027), note contains "lease event cost"; claim −1,538,400.00; own share 3,661,600.00 |
+| T1-c back after redelivery (`…_back_after_redelivery`) | Redelivery 30 Apr 2027 → Mar accrual 16,800.00; Apr accrual 0.00, rent 300,000.00; MR_CLAIM Apr 2027 −1,516,800.00, balance 0.00, flag `claimed_at_redelivery`; no lines from May 2027; visit claim month 2027-04-01, own share 3,891,200.00 |
+| T1-d airframe visit (`test_airframe_visit_grounds_the_engines`) | + 6Y MONTH 10,000; a 12Y visit of TS-EXA (15 Mar 2027, TAT 60) instead of the PRSV visit → PRSV accruals 16,800.00 / 0.00 / 21,600.00 (Mar–May); no claim; 6Y 10,000.00 and rent 300,000.00 each month; 12Y skipped "no rate or cost"; no visits |
+| G1 positive gap (`test_positive_gap_one_line_in_status_month`) | Historic_Utilization 900111: Sep 2026 310 FH / 155 FC with TSN 45,050 / CSN 22,530; Oct 310 / 155; Nov 300 / 150; + LLP MR FLAT FC 85.50; entered PRSV 800,000.00 and LLP 400,000.00 on 31 Oct 2026; no visits → Nov 2026 PRSV accrual 300 FH × 120 = 36,000.00 (balance 836,000.00, estimate), GAP 160 FH × 120 = 19,200.00 (855,200.00); LLP accrual 150 FC = 12,825.00 (412,825.00), GAP 80 FC × 85.50 = 6,840.00 (419,665.00); Dec PRSV balance 892,400.00; Dec LLP 13,252.50 → 432,917.50 (projected); Nov mr total 74,865.00. Performed: no GAP, Nov PRSV balance 836,000.00. Projection: no lines ≤ Nov; Dec PRSV balance 873,200.00 (836,000 + 37,200) |
+| G2 negative gap (`test_negative_gap_flag_only`) | Status TSN 45,600, CSN 22,835 → no GAP line; PRSV Nov accrual flag `gap_negative`, note contains "status TSN 45,600.0 is 60.0 FH below 45,660.0 — not credited", balance 836,000.00; LLP (gap 0) balance 412,825.00, no flag |
+| B1 (`test_entered_balance_resets_also_after_as_of`) | Historic_Utilization TS-EXA 310 FH Jan–Nov 2026; entered 1,000,000.00 on 31 Aug 2026 and 1,200,000.00 on 31 Jan 2027; no visits → Jul 2026 260,400.00 (7 × 37,200); Aug MR_BALANCE 1,000,000.00, `balance_entered`, note "computed 297,600.00 … difference 702,400.00"; Sep–Dec 1,037,200.00 / 1,074,400.00 / 1,111,600.00 / 1,148,800.00; Jan 2027 1,200,000.00 ("computed 1,186,000.00", "difference 14,000.00"); Feb 1,237,200.00; Nov accrual flag `gap_unknown` (no TSN in the history rows) |
+| B1-mid (`test_entered_balance_mid_month`) | Second row 1,250,000.00 on 15 Feb 2027 → Jan 2027 1,186,000.00; Feb accrual 37,200.00 (full cash), balance after 1,267,271.43 (= 1,250,000 + 37,200 × 13/28), `balance_entered`; Mar 1,304,471.43 |
+| B2 (`test_approved_invoice_replaces_the_estimate`) | B1 rows + approved INV-0007: line 1 Rent Oct 2026 300,000.00; line 2 MR PRSV 900111 Oct 2026 quantity 315, rate 120, 37,800.00 → RENT 300,000.00 source invoiced, estimate_amount null; MR_ACCRUAL quantity 310, rate 120, 37,800.00, invoiced, estimate_amount 37,200.00, `invoice_difference`; balances Oct 2026 – Feb 2027 1,075,000.00 / 1,112,200.00 / 1,149,400.00 / 1,200,000.00 ("computed 1,186,600.00") / 1,237,200.00; Sep stays estimate. The same row already in MR_Ledger (Reference "INV-0007/2") → one accrual 37,800.00, Nov 1,112,200.00. Approved "No" → 37,200.00 estimate, rent estimate, Oct 1,074,400.00 |
+| Filters (`test_window_and_hidden_rates_never_change_amounts`) | from 2027-04, to 2027-05, rates "PRSV ESN 900111" → only those months and that label, amounts and balances as unfiltered; May total {rent 0.00, mr 21,600.00, eol 0.00, event_costs 0.00, claims −1,538,400.00, own_share −1,538,400.00, total −1,516,800.00}; visits ["900111\|2027-03-15"] (claimed inside the window) |
+| Engine selection (`test_engine_shows_its_own_rates_and_missing_status_is_named`) | + PRSV on 900222 (no status) → engine 900111: only "PRSV ESN 900111"; aircraft: Rent, PRSV ESN 900111, PRSV ESN 900222; missing_status [{unit_id 900222, serial 900222, unit_kind ENGINE, event_ids [PRSV], text "ESN 900222: no current status for PRSV — shop visits not projected."}]; performed → []; 900222 Mar 2027 accrual 37,200.00; asset "NOPE" → no lines |
+| Performed, recorded visit (`test_performed_mode_uses_recorded_visits_claimed_at_their_return`) | Historic_Utilization 310 FH Jan–Nov 2026, no entered balance, Event_History 900111 PRSV 20 Jun 2026 Cost 1,000,000.00 USD → EVENT_COST Jun 2026 1,000,000.00, actual_visit, in_shop_days 60; MR_CLAIM Aug 2026 −297,600.00 (8 × 37,200), actual_visit; no June claim; Jul accrual in_shop_days 31; visit return 2026-08-19, own share 702,400.00; no line after Nov 2026 |
+| Idle (`test_idle_without_finance_sheets`) | No Leases / Lease_Events / Event_Costs / MR_Opening_Balances → lines, visits, totals empty; assets [] |
+| Owned asset (`test_owned_asset_with_event_costs_shows_cost_only`) | Event_Costs only → one line EVENT_COST 5,408,000.00, lease_id null, Mar 2027; own share 5,408,000.00 |
+| Export (`test_export_xlsx_and_csv`) | from 2027-02 to 2027-06 → sheets ["Cash flow", "Lines"]; row 2 holds "PRSV ESN 900111" and "Rent"; "Lines" columns = LINE_KEYS, one row per line; CSV header = LINE_KEYS joined by ",", one row per line |
+| E1 (`test_event_cost_row_active_in_visit_year`, test_event_costs.py) | Rows 4.2 M (2020, 3 %, from 2020), 5 M (2025, 4 %, from 2025) → 2024 4,727,137.00; 2027 5,408,000.00; 2031 6,326,595.09; 2019 none; + 5.8 M (2029, 4 %, from 2028): 2028 5,576,923.08 (× 1.04⁻¹). Owned spare 900333 visits 30 Jun 2024 / 15 Mar 2027 / 31 May 2031 → those EVENT_COST amounts; visit 31 Oct 2019 cost null, own share null, flag `no_event_cost`; the 2031 note starts "Event Costs 2025" |
+| E2 (`test_lease_event_cost_wins`) | PRSV MONTH 10,000 on 900111 with `event_cost` 5,200,000 from 1 Jul 2026, 3 % → 900111 visit 15 Mar 2027 5,200,000.00; 31 Aug 2027 5,356,000.00 (one anniversary); 900222 (no lease cost) 5,408,000.00; owned spare 900333 5,408,000.00 |
+| §10 (`test_visit_dates_equal_the_technical_projection`, `…_on_the_sample_workbook`) | Projection and Combined visits (unit, event, start) equal the technical projection's events of the asset's units inside the lease (less missing-status / skipped events); `tat_days` = the max TAT of the date's events; EVENT_COST month = visit month; MR_CLAIM month = start + TAT, or the redelivery month when back after it; `in_shop_days` = `off_union` of the projection's intervals (own + tail airframe); HARD pair C4 + CORR → one visit, TAT 90; a visit back after redelivery 30 Jun 2031 → claim month 2031-06-01; the API's projection visits ⊆ `/forecast/events`. Same check on `assets/SAMPLE_fleet_database.xlsx` (DEMO-02, lease TL2) |
+| API (`test_api_asset_routes`) | Empty session → assets [], lines []. Fixture TS-CON → assets include (AIRCRAFT TS-CON), (ENGINE E-L), (ENGINE E-R), (APU A-1); TS-CON label "TS-CON (A320X)", lease_ids ["L-CON"], has_status true, first_month 2026-01-01, last_month ≥ 2031-06-01; E-L "ESN E-L (CFMX)". 400 for mode=bad, kind=SHIP, from=bad, format=pdf; csv header starts "month,asset,lease_id"; `/finance/cashflows` unchanged |
+| Database mode (`test_cashflow_by_asset_in_database_mode`, test_db_routes.py) | Opened database (lease TLDB DEMO-02, 50,000 rent, 6Y FLAT MONTH 1,000) → asset DEMO-02 with lease_ids ["TLDB"]; Jan–Mar 2027 RENT 50,000.00 ×3; labels ⊇ {Rent, 6Y}; user B sees [] |
 
 ## B6. API
 
@@ -1571,6 +1921,9 @@ has an in-memory session bucket.
 | POST | /report | Management briefing |
 | GET/POST | /market/upload, status, report, operators, operator, lessor, types, type, settings, export; POST /market/insights | Market Intelligence |
 | GET | /finance/methods, /finance/status, /finance/cashflows (lease_id/lease, asset_id/asset, from, to), /finance/consistency, /finance/notifications, /finance/reconciliation, /finance/reminders, /finance/leases | Finance |
+| GET | /finance/cashflows/assets | Asset picker of the cash flow by asset: `[{kind AIRCRAFT\|ENGINE\|APU, id, label, lease_ids, first_month, last_month, has_status}]`; `[]` with no dataset or no Leases / Event_Costs (§B5.15, backend e82fdb1) |
+| GET | /finance/cashflows/asset?asset&kind&mode&from&to&rates | Cash flow of one aircraft (its own rates + the engines / APU installed on it) or one engine / APU. `asset` required; `kind` AIRCRAFT / ENGINE / APU (any case, blank = guessed; else 400 "kind must be AIRCRAFT, ENGINE or APU"); `mode` performed / projection / combined (default combined; else 400 "mode must be performed, projection or combined"); `from` / `to` YYYY-MM or YYYY-MM-DD (else 400 "from must be YYYY-MM or YYYY-MM-DD" / "to …"); `rates` = comma-separated rate labels to show (blank = all). → `{asset, kind, mode, status_month, last_utilisation_month, lease_ids, rates, lines, visits, totals, missing_status, skipped, issues}` (§B5.15). Reads the session dataset, so database mode works the same; the three mode runs are cached on the finance result |
+| GET | /finance/cashflows/asset/export?…&format=xlsx\|csv | The same cash flow as a file (default xlsx; else 400 "format must be xlsx or csv"): xlsx sheets "Cash flow" + "Lines", csv = the lines; attachment `cashflow_<asset>_<mode>.xlsx/.csv` (§B5.15) |
 | PUT/DELETE | /finance/leases/{id} | Edit / delete a lease |
 | GET | /export/{name} | Excel exports and the guide files (sample, template, presentation) |
 
@@ -1671,7 +2024,10 @@ has an in-memory session bucket.
   include Engine, Part, Limit, "Life (consumed ▸ remaining)" and "Projected date". It shows the
   prorated life used when proration is on. Empty state: "No parts match these filters."
 - **Cash Flows:** filters by lease, asset and dates. Lines are tagged Actual / computed / Projected.
-  A rebuild of this page in place is planned (§B12, not built yet).
+  It still calls `GET /finance/cashflows` (classic run; its shape is unchanged, but its numbers
+  follow the engine changes of backend e82fdb1, §B5.4). The backend of the per-asset rebuild
+  exists (`/finance/cashflows/assets`, `/asset`, `/asset/export`, §B5.15); the page itself is not
+  rebuilt yet (§B12, in progress).
 - **Notifications:** bell and page.
 - **Every table** has ExportMenu (CSV / Excel / PNG).
 
@@ -1720,9 +2076,9 @@ has an in-memory session bucket.
     - "Event costs": the note "Cost of one shop visit. Used in Cash Flows at each projected
       visit, escalated to the visit year." and the Event_Costs SheetEditor (column hovers
       §B7.6; Event_ID pick-list from Events; Cost, Cost_Year, Escalation_Pct, Active_From_Year
-      right-aligned number fields from `SHEET_SPEC.Event_Costs.numeric`). [code ≠ doc: the note
-      says "Used in Cash Flows", but today the cost is used only in MR claims (§B5.4); the
-      Cash Flows use is planned, §B12.]
+      right-aligned number fields from `SHEET_SPEC.Event_Costs.numeric`). [Since backend e82fdb1
+      the cost gives EVENT_COST lines in `GET /finance/cashflows/asset` (§B5.15) and drives MR
+      claims (§B5.4); the Cash Flows page that will show it is not rebuilt yet (§B12).]
     - Before the migration has run (live database) the table reads as empty ("No rows.") and
       saving shows the backend message naming `20261217000100_event_costs.sql`; a load error
       shows the backend's message in an alert.
@@ -2037,6 +2393,10 @@ new rates from a date (the older rate is kept)"). Field labels with a `RATE_HINT
   e906052).
   - Text: "The balance the reserve held on a date (e.g. from the lessor's statement). The reserve
     builds up from the latest one; claims and accruals up to that date are already in it."
+    [code ≠ doc since backend e82fdb1: the engine now resets the reserve at **every** entered
+    balance from its own date (§B5.4 Entered balances), so older entries still count for their
+    dates; the panel's text and the "used" / "history" labels still describe the old
+    latest-only rule (frontend 0faff31).]
   - **Entries list** (only when the item has entered balances, `item.opening`, sorted by date by
     the backend): a small table, newest first, one row per MR_Opening_Balances entry — date
     (`nice`), balance (`money`, right-aligned), then "used" for the newest (medium weight) and
@@ -2320,6 +2680,60 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   Active_From_Year, and older rows stay as history (§B5.14).
 
 ## B10. Change log (newest first)
+
+### 2026-12-17 — v1.10 (cash flow by asset: backend)
+- **Cash flow by asset, backend** (§B5.15, §B6.2). Why: the user approved the Cash Flows rebuild
+  per asset (plan `docs/finance/CASHFLOW_INVOICE_PLAN.md`, spec
+  `docs/finance/specs/cashflow_by_asset.md` with the §13a decision); this commit builds its backend.
+  Backend e82fdb1:
+  - `src/fleet_erp/financial/cashflow_asset.py` (new): `cashflow_by_asset` (modes performed /
+    projection / combined, EVENT_COST lines, visits with cost / claim / own share, totals per month
+    and currency, missing_status / skipped, opening flags, approved rent invoices), `list_assets`,
+    `export_xlsx` (sheets "Cash flow" and "Lines"), `export_csv`; `MODES`, `KINDS`, `LINE_KEYS`.
+  - `api/main.py`: `GET /finance/cashflows/assets`, `GET /finance/cashflows/asset`,
+    `GET /finance/cashflows/asset/export?format=xlsx|csv`; the three mode runs cached on the
+    session's finance result. `/finance/cashflows` keeps its shape.
+  - `src/fleet_erp/financial/engine.py` (every run, also the classic `/finance/cashflows`, §B5.1,
+    §B5.4, §B5.5, §B5.14): one shop visit = the events of one unit with the same date
+    (`_Ctx.visits()`, projection and Event_History); Event_History visits up to the end of the
+    As_Of month and claimed in the month of Event_Date + the longest TAT (`event_tat`, LLP parts
+    via `LLP_Link_To_Event`), back after redelivery → redelivery month (`_reserve_visits` replaces
+    `_pool_visits`, `history_visits`, `history_cost`, `llp_replacements`); visit cost (Event_History
+    → lease `event_cost` → Event_Costs) and LLP part prices taken at the visit start, not the claim
+    month (`_ec_lookup`, `_lease_event_cost`); a claim is computed in its return month even
+    without utilisation; every MR_Opening_Balances row resets the running balance at the close of
+    its date, also after As_Of_Date (flag `balance_entered`, note "entered X on D; computed Y;
+    difference Z"; mid-month: full accrual cash, only the share after the date builds the
+    balance); MR_Ledger replaces only its own month and reserve, in any month (no "ledger gap"
+    warning; ledger accruals keep our quantity / rate and `estimate_amount`); a ledger claim for a
+    visit wins over the computed one; flags `claimed_at_redelivery`, `cap_binding`,
+    `above_cap_forfeited`, `cost_currency_differs`; `flag_difference` (0.5 % / 1.00 threshold);
+    `run_full(..., opts)` with `strict_history` (`no_utilisation`), `gap` (`_gap_info`, GAP line),
+    `projected_visits`, `require_status`, `invoices` (`_approved_invoice_ledger`), `detail`
+    (`DETAIL_COLUMNS`); Historic_Utilization TSN / CSN read for the Gap; new type order GAP 1.5,
+    EVENT_COST 2.5; `LINE_TYPE` GAP → MR, EVENT_COST → "Event cost"; the result carries `.ctx`.
+  - `src/fleet_erp/consistency.py`: `event_history()` rows carry `currency`.
+  - `docs/finance/specs/cashflow_by_asset_IMPLEMENTED.md` (new): what was built, before / now table.
+  - Tests: `tests/finance/test_cashflow_by_asset.py` (new, 19 tests), `tests/finance/test_event_costs.py`
+    (E1, E2, claim priced in the visit year), `tests/finance/test_platform_engine.py` (opening
+    balance examples 1 and 3 now assert the new entered-balance rules),
+    `tests/store/test_db_routes.py::test_cashflow_by_asset_in_database_mode`. 56 tests of the three
+    finance files pass.
+- **Not built** (§B12, in progress): the frontend Cash Flows page rebuild and Invoice Controlling.
+  The frontend is unchanged (0faff31).
+- **This document:** version v1.10; §B2 tests; §B3.4 MR_Opening_Balances / MR_Ledger meaning;
+  §B3.5 Invoice_Lines `Approved`; §B4.9 finance effects; §B5.1 line columns, order, `run_full`
+  options; §B5.4 shop visits, claim timing, visit cost, ledger and entered balances rewritten
+  (the old "only the latest balance ≤ As_Of", "after As_Of ignored", "ledger replaces history",
+  "Event_History keeps its own date" rules removed); §B5.5 LLP replacement cost; §B5.10
+  difference flag; §B5.14 cost year and spec differences; new §B5.15; §B6.2 routes; §B7.2, §B7.4,
+  §B7.5 notes; §B12 now lists only the frontend rebuild and Invoice Controlling as in progress.
+- **Differences noted** (code described): the Reserve balance panel (frontend) still says the
+  reserve "builds up from the latest one" and labels older entries "history", while the engine
+  now uses every entry from its date (§B7.5); the My Database note "Used in Cash Flows" is true for
+  the backend route, not yet for the page (§B7.4); kept as the code had it against the spec:
+  blank Event_Costs Currency / Active_From_Year and a cost in another currency still used for a
+  lesser-of claim (§B5.14, §B12).
 
 ### 2026-12-17 — v1.9 (Event_Costs, Events sub-tabs, Cash Flows / Invoice Controlling plan)
 - **New sheet Event_Costs** (§B3.2, §B5.14). Why: the user approved a price list of shop visits
@@ -2721,65 +3135,48 @@ built:
 | F7 | LLP reimbursement prorated by life used during the lease (`llp_reimb`, cycles at delivery) not built. |
 | F10 | Done (a45e236 / 2d76e4d, §B5.12, §B7.5) except: the claim Status column (Draft / Submitted / Approved / Paid / Rejected, Not reimbursed = invoice − approved) and C9 (choose the LLP S/N for a per-LLP reserve). |
 
-## B12. Planned / in progress (NOT BUILT YET)
+## B12. Planned / in progress
 
 Approved plan `docs/finance/CASHFLOW_INVOICE_PLAN.md` (user, 2026-12-17) and implementation spec
-`docs/finance/specs/cashflow_by_asset.md` (committed with backend d33fa97). Only §1 of the plan
-(Event_Costs, §B5.14 / §B7.4) is built. Everything below describes what is coming; none of the
-routes, screens, line types or flags exists in the code yet.
+`docs/finance/specs/cashflow_by_asset.md` (committed with backend d33fa97). **Built:** plan §1
+Event_Costs (backend d33fa97, frontend 0faff31; §B5.14, §B7.4) and the **backend** of the cash
+flow by asset (backend e82fdb1): modes, visits, EVENT_COST / GAP lines, sources, flags, entered
+balances from their date, ledger per month, claim timing with TAT for projected and recorded
+visits, approved invoice amounts replacing the estimate, asset picker, xlsx / csv export and the
+§10 consistency test — described in §B5.1, §B5.4, §B5.15 and §B6.2. **Still in progress (not
+built):** the frontend Cash Flows page rebuild and Invoice Controlling.
 
-**1. Cash Flows page rebuilt in place** (`/cashflows`, not in Lease Manager).
-- Filters: asset kind (Aircraft / Engine / APU) → asset; From / To with quick picks (last 12
-  months, this year, next 5 years, full lease); mode Performed | Projection | Combined; show /
-  hide each rate. Everything recomputes with every filter; from/to and rate filters never change
-  amounts or balances.
+**1. Cash Flows page rebuilt in place** (`/cashflows`, not in Lease Manager) — frontend, not built.
+The page today still shows the classic `/finance/cashflows` lines (§B7.2).
+- Filters: asset kind (Aircraft / Engine / APU) → asset (from `GET /finance/cashflows/assets`);
+  From / To with quick picks (last 12 months, this year, next 5 years, full lease); mode
+  Performed | Projection | Combined; show / hide each rate (`rates`). Everything recomputes with
+  every filter; from/to and rate filters never change amounts or balances (the backend already
+  guarantees this).
 - Charts: monthly stacked bars (rent, each reserve accrual, claims back, event cost out); reserve
   balance lines per rate; FH / FC per month with shop months shaded. Hover = month figures; click
   = scroll the table to that month.
 - Monthly table per rate: utilisation, rate in force, amount, balance, source marker (Invoiced /
-  Estimate); rent, event costs, claims, own share (cost − claim), monthly total. Export Excel (as
-  shown + one long sheet) and CSV.
-- An aircraft shows its own rates plus the engines / APU installed on it (Fleet LHENG_ESN,
-  RHENG_ESN, APU_SN); an engine or APU shows its own.
-- Planned route `GET /finance/cashflows/asset?kind&asset&mode&from&to&rates` → `{asset, kind,
-  mode, status_month, last_utilisation_month, lines, visits, totals, missing_status, skipped,
-  issues}`; new line types EVENT_COST and GAP; sources `invoiced` / `estimate` / `projected` /
-  `actual_visit`; sign + = cash out for the lessee, − = cash in; never mix currencies in a total.
-- Month sources: past with an approved invoice → invoiced amount (MR posted to the reserve); past
-  without → estimate (utilisation × rate in force; rent from the schedule); future → projection.
-- Modes: Performed (past utilisation and rates, Event_History visits; no status needed),
-  Projection (from Unit_Status; status month S = month of Config As_Of_Date), Combined (Performed
-  to S, then Projection; balances carry across, plus a Gap line).
-- Inclusion: a unit with no status and no rate / cost is skipped quietly; an event with a rate or
-  a cost but no status is named on the page ("ESN <sn>: no current status for <events> — shop
-  visits not projected."), other events still run.
-- Projected visits come only from the technical projection (same dates as Events / Dashboard; a
-  test must fail if they differ): event cost out in the visit month (Event_Costs escalated to that
-  year); no flying for the TAT days (airframe events ground the whole aircraft, rent continues);
-  one downtime per visit (longest TAT); claim in the return month under the existing lease rules;
-  back after redelivery → claimed at redelivery; own share = cost − |claim| − |lessor
-  contribution|.
-- Gap (Combined, month S, FH / FC / APUH reserves): `gap = status TSN − (TSN at the last
-  reading + flying since)`; `gap ≥ 1.0` → one GAP line at the rate in force; `gap ≤ −1.0` → flag
-  only, no credit.
-- Every MR_Opening_Balances row resets the running balance from its date, also when dated after
-  Config As_Of_Date (today such rows are ignored with a WARNING, §B5.4 — to change).
-- Approved invoice amounts replace the estimate for that month and reserve only; quantity and rate
-  stay ours; utilisation never changes.
+  Estimate); rent, event costs, claims, own share (cost − claim), monthly total. Export Excel and
+  CSV through `GET /finance/cashflows/asset/export`.
+- Missing-status texts and skipped units shown from the route's `missing_status` / `skipped`.
 
 **2. Invoice Controlling** (new Lease Manager tab after "Reserves & claims"; sub-tabs **Rent** and
-**Maintenance**).
+**Maintenance**) — backend routes and frontend, not built.
 - Rent grid: one row per month — Estimate, Invoiced, Difference, Status. Maintenance grid: one
   row per month, one column group per component + rate (e.g. PRSV ESN 123, LLP ESN 123, 6Y, APU) —
   Estimate, Invoiced, Difference, Status; totals.
 - Flow: upload the invoice in the sub-tab + month → Claude reads it (existing extraction) and
   fills Invoiced per recognised line, matching differing names to the lease's rates (e.g. "Eng #2
   Perf. Restoration" → PRSV of the RH engine's serial); unmatched lines left for the user →
-  each difference flagged when `|Invoiced − Estimate| > max(0.5 % × |Estimate|, 1.00)` with a
-  short likely cause (Utilisation differs / Escalation not applied / Wrong rate / Unknown) →
-  Approve or Reject per line or per invoice → approved amounts saved (Invoice_Lines Approved; MR
-  posted to MR_Ledger as now) and used as Cash Flows history; rejected / pending keep the estimate.
-- Planned route `GET /invoice-control/{lease_id}?tab=rent|maintenance&from&to`.
+  each difference flagged when `|Invoiced − Estimate| > max(0.5 % × |Estimate|, 1.00)` (the
+  helper `engine.flag_difference` exists, §B5.10) with a short likely cause (Utilisation differs
+  / Escalation not applied / Wrong rate / Unknown) → Approve or Reject per line or per invoice →
+  approved amounts saved (Invoice_Lines Approved; MR posted to MR_Ledger as now) and used as Cash
+  Flows history (the per-asset cash flow already reads approved Invoice_Lines, §B5.15); rejected
+  / pending keep the estimate.
+- Planned route `GET /invoice-control/{lease_id}?tab=rent|maintenance&from&to`; planned tests
+  `tests/finance/test_invoice_control.py` (I1).
 
 **Decisions** (plan §4 and spec §13a, 2026-12-17): negative gap flagged only; positive gap one
 line in the status month; claim in the return month; difference flag > max(0.5 %, 1 currency
@@ -2791,11 +3188,8 @@ balance = full cash, partial balance; rent invoices compared net of rent reducti
 on a leased asset only inside the lease; Gap included in the status-month estimate; cost in
 another currency → full balance claimed, flag) **except #3**: an Event_History visit is claimed
 in its return month (Event_Date + the visit's longest TAT), the same as a projected visit; claims
-already in MR_Ledger for that visit win (no double claim). Today's code still claims an
-Event_History visit in its own date's month (§B5.4).
-
-Planned acceptance tests (spec §14): `tests/finance/test_cashflow_by_asset.py`,
-`tests/finance/test_invoice_control.py` and further cases in `tests/finance/test_event_costs.py`
-(E1 a–e, E2, T1 a–d, G1, G2, B1, B1-mid, B2, I1, the §9.3 boundary, and
-`test_visit_dates_equal_the_technical_projection`). The spec's worked examples hold the exact
-numbers; they are not tests yet.
+already in MR_Ledger for that visit win (no double claim). All of these are built in the backend
+(e82fdb1) except one kept as the code had it: a cost in another currency is still used for the
+lesser-of claim with a WARNING and flag `cost_currency_differs` (no full-balance switch; also
+blank Event_Costs Currency = the reserve's, blank Active_From_Year = from the start) [code ≠ doc,
+§B5.14].
