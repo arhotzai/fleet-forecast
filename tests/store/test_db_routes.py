@@ -1362,3 +1362,32 @@ def test_rent_steps_keep_history_and_shift_periods(api):
     assert [(p["Period_No"], str(p["Period_End"])[:10], p["Monthly_Rent"]) for p in per] == [(1, "2028-12-31", 200000), (2, "2030-12-31", 210000)]
     assert c.post("/db/leases/L1/rent-steps", json={"date": "2035-01-01", "rent": 1}, headers=as_("A")).status_code == 400
     assert c.delete("/db/leases/L1/rent-steps/1", headers=as_("A")).status_code == 400
+
+
+
+def test_rent_step_keeps_the_fleet_rent_when_the_lease_has_none(api):
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    assert c.post("/db/table/Fleet/row", json={"row": {"Tail": "SX-ZZZ", "Monthly_Rent_USD": 200000}}, headers=as_("A")).status_code == 200
+    assert c.post("/db/table/Leases/row", json={"row": {"Lease_ID": "L9", "Asset_Kind": "AIRCRAFT", "Asset_ID": "SX-ZZZ",
+                  "Leased_Owned": "Leased", "Delivery_Date": "2008-12-04", "Redelivery_Date": "2031-02-28"}}, headers=as_("A")).status_code == 200
+    assert c.post("/db/leases/L9/rent-steps", json={"date": "2027-01-01", "rent": 210000}, headers=as_("A")).status_code == 200
+    per = sorted([p for p in c.get("/db/table/Lease_Periods", headers=as_("A")).json()["rows"] if p["Lease_ID"] == "L9"], key=lambda x: x["Period_No"])
+    assert [(p["Monthly_Rent"], p["Currency"]) for p in per] == [(200000, "USD"), (210000, "USD")]
+
+
+def test_period_rates_follow_rent_steps(api):
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    assert c.post("/db/table/Leases/row", json={"row": {"Lease_ID": "L1", "Asset_Kind": "AIRCRAFT", "Asset_ID": "SX-DVS",
+                  "Leased_Owned": "Leased", "Delivery_Date": "2020-01-01", "Redelivery_Date": "2030-12-31", "Currency": "USD",
+                  "Monthly_Rent": 200000}}, headers=as_("A")).status_code == 200
+    assert c.post("/db/leases/L1/rent-steps", json={"date": "2025-01-01", "rent": 180000}, headers=as_("A")).status_code == 200
+    assert c.post("/db/table/Lease_Events/row", json={"row": {"Lease_ID": "L1", "Event_ID": "6Y", "Payment_Type": "MR", "Method": "FLAT",
+                  "Basis": "MONTH", "Rate": 1000, "Period_No": 2}}, headers=as_("A")).status_code == 200
+    assert c.post("/db/leases/L1/rent-steps", json={"date": "2028-01-01", "rent": 190000}, headers=as_("A")).status_code == 200
+    pn = sorted(int(r["Period_No"]) for r in c.get("/db/table/Lease_Events", headers=as_("A")).json()["rows"] if r["Event_ID"] == "6Y")
+    assert pn == [2, 3]                       # the split period's rate also applies to its new part
+    assert c.delete("/db/leases/L1/rent-steps/3", headers=as_("A")).status_code == 200
+    pn = sorted(int(r["Period_No"]) for r in c.get("/db/table/Lease_Events", headers=as_("A")).json()["rows"] if r["Event_ID"] == "6Y")
+    assert pn == [2]                          # joined back: period 2's own rate applies

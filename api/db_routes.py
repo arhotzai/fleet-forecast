@@ -1153,12 +1153,44 @@ def _lease_periods(ctx, st, lease_id: str):
     if not per:       # the lease header is one implicit period: write it out as Period 1
         if not _iso(lease.get("Delivery_Date")) or not _iso(lease.get("Redelivery_Date")):
             raise HTTPException(400, "Set the lease's delivery and redelivery dates first.")
+        rent, ccy = lease.get("Monthly_Rent"), lease.get("Currency")
+        if not _num_ok(rent) or rent in (None, ""):      # no rent on the lease: the aircraft's fleet record
+            f = next((r for r in _run(st.table_get, ctx, "Fleet")["rows"] if str(r.get("Tail") or "") == str(lease.get("Asset_ID") or "")), {})
+            for col, c in (("Monthly_Rent_USD", "USD"), ("Monthly_Rent_EUR", "EUR")):
+                if f.get(col) not in (None, "") and _num_ok(f.get(col)):
+                    rent, ccy = f.get(col), ccy or c
+                    break
         per = [{"Lease_ID": lease_id, "Period_No": 1, "Period_Start": _iso(lease.get("Delivery_Date")),
-                "Period_End": _iso(lease.get("Redelivery_Date")), "Monthly_Rent": lease.get("Monthly_Rent"),
-                "Currency": lease.get("Currency"), "Rent_Escalation_Pct": lease.get("Rent_Escalation_Pct"),
+                "Period_End": _iso(lease.get("Redelivery_Date")), "Monthly_Rent": rent,
+                "Currency": ccy, "Rent_Escalation_Pct": lease.get("Rent_Escalation_Pct"),
                 "Rent_Escalation_Date": _iso(lease.get("Rent_Escalation_Date")),
                 "Escalation_Frequency": lease.get("Escalation_Frequency"), "Reason": "Original"}]
     return lease, per
+
+
+def _pno(r) -> int | None:
+    v = r.get("Period_No")
+    return int(float(v)) if v not in (None, "") and _num_ok(v) else None
+
+
+def _period_rates(ctx, st, lease_id: str, *, split: int | None = None, removed: int | None = None) -> None:
+    """Rate rows (Lease_Events) set for one period follow the rent steps: a split period's rows are
+    copied to the new part; a removed period's rows go to the period it joins (unless that period
+    already has its own row for the event, which then applies)."""
+    rows = [dict(r) for r in _run(st.table_get, ctx, "Lease_Events")["rows"] if str(r.get("Lease_ID") or "") == lease_id]
+    if split is not None:
+        add = [{**r, "Period_No": split + 1} for r in rows if _pno(r) == split]
+        if add:
+            _run(st.upsert_records, ctx, {"Lease_Events": add}, "rent-schedule")
+    if removed is not None:
+        mine = [r for r in rows if _pno(r) == removed]
+        if mine:
+            k = lambda r: (str(r.get("Event_ID")), str(r.get("Unit_ID") or ""))
+            prev = {k(r) for r in rows if _pno(r) == removed - 1}
+            _run(st.table_delete_where, ctx, "Lease_Events", lambda r: str(r.get("Lease_ID") or "") == lease_id and _pno(r) == removed)
+            move = [{**r, "Period_No": removed - 1} for r in mine if k(r) not in prev]
+            if move:
+                _run(st.upsert_records, ctx, {"Lease_Events": move}, "rent-schedule")
 
 
 def _write_periods(ctx, st, lease_id: str, per: list, shift_from: int | None, by: int, reload: bool):
@@ -1210,7 +1242,9 @@ def db_rent_step(lease_id: str, body: RentStep, reload: bool = True):
     new.update(Period_Start=d, Period_End=_iso(cur.get("Period_End")))
     cur["Period_End"] = (pd.Timestamp(d) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     per.insert(idx + 1, new)
-    return _write_periods(ctx, st, lease_id, per, idx + 1, 1, reload)
+    out = _write_periods(ctx, st, lease_id, per, idx + 1, 1, False)
+    _period_rates(ctx, st, lease_id, split=idx + 1)
+    return _after_edit(ctx, out, reload)
 
 
 @router.delete("/db/leases/{lease_id}/rent-steps/{period_no}")
@@ -1223,6 +1257,7 @@ def db_rent_step_delete(lease_id: str, period_no: int, reload: bool = True):
         raise HTTPException(400, "Only a later step can be removed (the first period has no step before it).")
     per[period_no - 2]["Period_End"] = per[period_no - 1].get("Period_End")
     per.pop(period_no - 1)
+    _period_rates(ctx, st, lease_id, removed=period_no)
     return _write_periods(ctx, st, lease_id, per, period_no, -1, reload)
 
 

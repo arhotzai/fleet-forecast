@@ -1,12 +1,18 @@
 # FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
 
-Version: v1.2 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
-downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 adds the TAT
+Version: v1.4 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 added the TAT
 round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
 overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
-Reserves & claims, and the open findings of the product review (§B11). It covers both
-repositories up to backend `07e7b1a` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and frontend
-`7c31951` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
+Reserves & claims, and the open findings of the product review (§B11); v1.3 added the claim checks
+(F10: Max claimable, warnings C1–C8, §B5.12, `GET /db/claims/check`, the Add a claim check box),
+combined-rate visits back after redelivery claimed at redelivery, and the "Provision" hover fix;
+v1.4 adds the rent schedule (rent steps from a date, `POST/DELETE /db/leases/{id}/rent-steps`,
+§B5.8.1, Lease overview "Edit" and "Rent schedule"), rate-card years shown from their escalation
+date (§B5.13), the "Amend" action on rates, engine / APU serials on the maintenance chips, the
+claim-form Currency field and the in-month balance fix of the claim check.
+It covers both repositories up to backend `6358bfd` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and
+frontend `cb0d8f9` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
 
 How this document is built:
 - **Part A** is the approved data-platform schema v0.2 of 2026-12-07, kept word for word. It holds
@@ -371,8 +377,9 @@ fleet-forecast-ui (React SPA, Vercel)  ──HTTPS + user's Supabase JWT──�
   - `loader.py`: contract sheets → model
   - `engine.py`: the cash-flow engine
   - `provisions.py`
-  - `rates_view.py`: rate cards by year
+  - `rates_view.py`: rate cards by year (each year's rate from its escalation date, §B5.13)
   - `reconcile.py`: invoice reconciliation
+  - `claim_check.py`: claim checks (Max claimable, warnings C1–C8; reads only, §B5.12)
   - `methods/`: the self-registering method registry ("puzzle pieces")
 - `src/fleet_erp/consistency.py`: checks C01–C12, X01, X02 and derived counters
   (`apply_derived`).
@@ -396,7 +403,8 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 - `src/routes/_authenticated/*.tsx`: one file per page.
 - `src/components/`: shared components, including `SheetEditor`, the Lease Manager parts, the
   `RateTableWizard` ("Add a rate"), `ExportMenu` (CSV / Excel / PNG on every table), the assistant
-  panel and `DatabaseSettings`.
+  panel and `DatabaseSettings`. `src/components/db/LeaseDetails.tsx` holds the Lease overview's
+  `EditDetails`, `RentSchedule`, `useRentPeriods` and `rentOn` (§B7.5).
 
 **Run locally.**
 - Backend:
@@ -417,15 +425,24 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 - Backend: `cd ~/fleet-erp && python -m pytest`. Suites:
   - `tests/finance/test_engine.py`: worked examples (MR, EOL, true-up, combined / currency /
     per-engine / LLP rates, turnaround: claim month and no flight-based MR in the shop, LLP
-    catalogue escalation once a year)
+    catalogue escalation once a year, rent from Lease_Periods `test_rent_steps_from_lease_periods`,
+    rate-card years `test_rate_card_year_shows_the_rate_from_its_escalation_date`)
   - `tests/finance/test_platform_engine.py`: lease periods, rate history, opening balances,
     reimbursement, lessor contribution
   - `tests/finance/test_provisions.py`
+  - `tests/finance/test_claim_check.py`: the claim checks (review worked example, C4–C8)
   - `tests/store/test_db_routes.py`: about 55 route tests, including the uploads, the LLP
-    catalogue / registry / thrust / proration and deleting a rate
+    catalogue / registry / thrust / proration, deleting a rate, the claim check route
+    (`test_claim_check_route`) and the rent steps (`test_rent_steps_keep_history_and_shift_periods`)
   - technical tests: APU hours (`tests/technical/test_apu_hours.py`, also the TAT downtime and
     `downtime_fraction` tests), interpolation, consistency, and others
-- Frontend: `npm run test` (vitest), `npm run lint`, `npm run build`.
+- Frontend: `npm run test` (vitest), `npm run lint`, `npm run build`. Among the suites:
+  `src/components/db/ReservesClaims.test.tsx` (claim check box),
+  `src/components/db/LlpRegistry.test.ts` (hover lookup) and
+  `src/components/db/LeaseDetails.test.tsx` (rent schedule: lists $200,000 and $180,000; "Rent
+  changes from a date" → Rent from 2029-01-01, New monthly rent "210,000" → Save calls
+  `api.rentStep("3714", {date: "2029-01-01", rent: 210000, reason: "Amendment", …})`; `rentOn`
+  finds period 2 on 2027-05-01 and none on 2031-01-01).
 
 ## B3. Data model
 
@@ -479,12 +496,12 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 | Sheet (table) | Key | Columns | Meaning / allowed values |
 |---|---|---|---|
 | Leases (wb_leases) | Lease_ID | Lease_ID, Asset_Kind, Asset_ID, Asset_Type, Lessor, Leased_Owned, Delivery_Date, Redelivery_Date, Currency, Monthly_Rent, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Notes | One lease per asset. `Asset_Kind` AIRCRAFT / ENGINE / APU. `Asset_ID` = tail for aircraft, serial for engine / APU. New aircraft leases get `Lease_ID` = the tail code after the dash (SX-DVS → DVS), and engines / APUs get the serial. Owned leases produce no lines. |
-| Lease_Periods (wb_leaseperiods) | Lease_ID, Period_No | Lease_ID, Period_No, Period_Start, Period_End, Monthly_Rent, Currency, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Reason, Notes | `Reason` Original / Extension / Amendment. With no rows, one implicit period runs from Delivery_Date to Redelivery_Date with the lease's rent. |
-| Lease_Events (wb_leaseevents) | Lease_ID, Event_ID, Unit_ID, Period_No | Lease_ID, Event_ID, Unit_ID, Payment_Type, Method, Basis, Rate, Rate_Table_ID, Rate_Start_Date, Escalation_Pct, Escalation_Date, Escalation_Frequency, Reimbursable, Reimbursement_Cap, Delivery_Condition, EOL_Direction, Adjustment_Method, Adjustment_Date, Params, Period_No, Currency | One rate. `Payment_Type` MR / EOL. `Method`: §B5.2. `Basis` FH / FC / MONTH / APU_HR. Blank `Unit_ID` means every unit carrying the event on the asset. `Currency` is the rate's own currency (blank = the lease currency). `Reimbursable` Yes (blank = Yes) / No. `EOL_Direction` MIRROR / ONE_WAY. `Adjustment_Method` ANNUAL_TRUE_UP or blank. `Params`: JSON, §B3.7. |
+| Lease_Periods (wb_leaseperiods) | Lease_ID, Period_No | Lease_ID, Period_No, Period_Start, Period_End, Monthly_Rent, Currency, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Reason, Notes | `Reason` Original / Extension / Amendment. With no rows, one implicit period runs from Delivery_Date to Redelivery_Date with the lease's rent. The rows drive the RENT lines (§B5.8). The Lease overview's Rent schedule writes them through the rent-step routes (§B5.8.1): the first step writes the implicit period out as Period 1 (Reason "Original"), each step splits the period containing its date, and periods are renumbered 1…n in date order. `Rent_Escalation_Pct` blank = no escalation in that period. |
+| Lease_Events (wb_leaseevents) | Lease_ID, Event_ID, Unit_ID, Period_No | Lease_ID, Event_ID, Unit_ID, Payment_Type, Method, Basis, Rate, Rate_Table_ID, Rate_Start_Date, Escalation_Pct, Escalation_Date, Escalation_Frequency, Reimbursable, Reimbursement_Cap, Delivery_Condition, EOL_Direction, Adjustment_Method, Adjustment_Date, Params, Period_No, Currency | One rate. `Payment_Type` MR / EOL. `Method`: §B5.2. `Basis` FH / FC / MONTH / APU_HR. Blank `Unit_ID` means every unit carrying the event on the asset. `Currency` is the rate's own currency (blank = the lease currency). `Reimbursable` Yes (blank = Yes) / No. `EOL_Direction` MIRROR / ONE_WAY. `Adjustment_Method` ANNUAL_TRUE_UP or blank. `Params`: JSON, §B3.7. `Period_No` blank = the row governs every lease period; a number = only that period (its own row first, else the blank row; a period with neither gets no MR / EOL). Rent steps shift these numbers (§B5.8.1). |
 | Rate_History (wb_ratehistory) | Lease_ID, Event_ID, Unit_ID, Effective_From | Lease_ID, Event_ID, Unit_ID, Effective_From, Period_No, Rate, Rate_Table_ID, Basis, Currency, Escalation_Frequency, Reason, Source, Notes | Dated rates and tables. `Reason` Contract / Escalation / True-up / Amendment. `Source` Invoice / Letter / Calculated. Notes "Applied rate" marks the applied (billed) rate of a reconciliation year. |
 | Rate_Tables (wb_ratetables) | Rate_Table_ID, Ratio, Derate | Rate_Table_ID, Ratio, Derate, Derate_To, Rate | Rate matrices. `Ratio` = FH/FC. `Derate` % (and `Derate_To` for bands). Table IDs written by the app: `<Lease_ID>-<Event_ID>[-<Unit_ID>]-<year>`. |
 | MR_Opening_Balances (wb_mropeningbalances) | Lease_ID, Event_ID, Unit_ID, As_Of_Date | Lease_ID, Event_ID, Unit_ID, As_Of_Date, Balance, Currency, Notes | Reserve balance on a date. The reserve continues from the next day. Rows entered with a rate carry Notes "Entered with the rate". |
-| MR_Ledger (wb_mrledger) | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference, Amount, Currency, Notes | `Type` Accrual / Payment / Claim / Reimbursement / Adjustment. Claims entered on Reserves & claims are `Claim` rows. |
+| MR_Ledger (wb_mrledger) | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference, Amount, Currency, Notes | `Type` Accrual / Payment / Claim / Reimbursement / Adjustment. Claims entered on Reserves & claims are `Claim` rows with a positive `Amount`, `Reference` (typed, else `CLAIM-<date>`) and `Currency` = the form's Currency field upper-cased (blank = null = the lease currency; frontend 1051b48). |
 | Lease_Provisions (wb_leaseprovisions) — migration 20261213000100 | Lease_ID, Provision_ID | Lease_ID, Provision_ID, Type, Start_Date, End_Date, Params, Notes | `Type` RENT_REDUCTION ("Rent reduction — spare engine / APU installed") / OTHER ("Other provision"). `Provision_ID` = `RR-` or `SP-` + a base-36 time stamp. `Params`: §B3.7. |
 
 ### B3.5 Documents, invoices, notifications, workspace
@@ -849,9 +866,9 @@ its other findings are listed in §B11.
       (Event_ID `LLP` matches every `LLP_*` event of the unit);
     - LLP replacements: `llp_replacements(uid, m, hist, rd)` also returns such an LLP event when
       `m` = the redelivery month;
-    - combined rates (pooled `covers`) are not changed by this rule [code note: a combined-rate
-      visit returning after redelivery is still claimed only in its return month, which is
-      outside the lease].
+    - combined rates (pooled `covers`, backend 019d941): in `_pool_visits` a projected visit of a
+      covered event with `month(Date) ≤ redelivery month < _done(e)` is placed in the redelivery
+      month (no dedicated test for the combined case).
     - The claim is a normal MR_CLAIM line in the redelivery month; there is no separate
       "post-lease claim" line, and redelivery-condition visits are not moved earlier to finish by
       redelivery.
@@ -940,6 +957,19 @@ its other findings are listed in §B11.
 ### B5.8 Rent and provisions
 - **Rent** per period: `Monthly_Rent × escalation`, prorated by days in the boundary months
   (§B5.3).
+  - Periods = the lease's Lease_Periods rows; with none, one implicit period from Delivery_Date to
+    Redelivery_Date with the Leases header's Monthly_Rent, Currency, Rent_Escalation_Pct /
+    Date / Escalation_Frequency.
+  - For each period with a non-zero rent and each month it touches (`_span_months(Period_Start,
+    Period_End)`, fraction = period days in the month ÷ days in the month):
+    `rate = escalate(Monthly_Rent, base, Rent_Escalation_Date, Rent_Escalation_Pct, month,
+    Escalation_Frequency)` with `base` = Delivery_Date for the implicit period, else
+    Period_Start; one RENT line `amount = round2(rate × fraction)`, `units` = fraction, currency =
+    the period's Currency, else the lease's; `period_no`; note "prorated part month" when the
+    fraction < 1. A month split between two periods gets one RENT line per period.
+  - Test `test_rent_steps_from_lease_periods`: lease 1 Jan – 31 Dec 2025, header rent 200,000;
+    Period 1 1 Jan – 31 May 2025 200,000 USD, Period 2 1 Jun – 31 Dec 2025 180,000 USD → May RENT
+    200,000, June RENT 180,000, exactly 12 RENT lines.
 - **RENT_REDUCTION** (`provisions.py`):
   - **Segments.** For each Unit_Movements row on the leased tail, in a covered position, of a
     counting spare, the segment runs from `max(install + days if days_after, provision start,
@@ -953,6 +983,66 @@ its other findings are listed in §B11.
     month (`end_of_lease`).
   - **Notification:** an open installation gives the warning `rent_reduction` ("applies since
     <date>").
+
+#### B5.8.1 Rent steps (rent changes from a date; `api/db_routes.py`, backend 6358bfd)
+An amendment, a step-up / step-down or the end of a reduced-rent period is entered as "the rent
+changes from date D". The period containing D is split at D; the earlier rent stays as it was
+(history and past invoices), and the later part gets the new rent.
+
+**Reading the periods** (`_lease_periods`): the Leases row (404 `Lease <id> not found.` if none)
+and its Lease_Periods rows sorted by Period_No. With no rows the lease header is written out as
+one period: `{Period_No 1, Period_Start = Delivery_Date, Period_End = Redelivery_Date,
+Monthly_Rent, Currency, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency` (from
+the Leases row)`, Reason "Original"}`; both dates are required, else 400 `Set the lease's delivery
+and redelivery dates first.` The Leases header itself is never changed.
+
+**Adding a step** (`POST /db/leases/{lease_id}/rent-steps`, body `RentStep`):
+
+| Field | Type / default | Use |
+|---|---|---|
+| date | text, required | D, read as a date and written `YYYY-MM-DD`; unreadable → 400 `date must be a date (YYYY-MM-DD).` |
+| rent | number, required | the new Monthly_Rent; < 0 → 400 `The rent cannot be negative.` |
+| currency | text / null | Currency; blank → the split period's Currency, else the lease's |
+| esc_pct | number / null | Rent_Escalation_Pct of the new part (null = no escalation; not inherited) |
+| esc_date | date / null | Rent_Escalation_Date of the new part (null = blank → first step one frequency after the period start, §B5.3) |
+| esc_freq | text / null | Escalation_Frequency; blank → the split period's |
+| reason | text, default "Amendment" | Reason (blank → "Amendment") |
+| notes | text / null | Notes |
+
+1. Find the period with `Period_Start ≤ D ≤ Period_End` (ISO compare). None (before delivery,
+   after redelivery, or in a gap) → 400 `<D> is outside the lease (<first Period_Start> to <last
+   Period_End>).`
+2. **D is that period's first day:** the period keeps its dates and Period_No; every other field
+   is replaced by the new values (Monthly_Rent, Currency, escalation, Reason, Notes). No renumbering.
+3. **Otherwise:** the period ends on D − 1 day; a new period `[D, old Period_End]` with the new
+   values is inserted after it.
+4. **Write** (`_write_periods`): periods are renumbered 1…n in order; every Lease_Periods row of
+   the lease is deleted and the new list upserted (audit action "rent-schedule"). On a split, the
+   Lease_Events and Rate_History rows of the lease with a numeric `Period_No` greater than the split
+   period's number are moved up by 1 (deleted and re-upserted with Period_No + 1), so later
+   periods keep their own rates. Rows with blank Period_No are untouched.
+5. The response is the store result with, when `reload` (query, default true), `session` (the
+   database reloaded into the session so the forecast uses the new rent) or `session_error`.
+
+**Removing a step** (`DELETE /db/leases/{lease_id}/rent-steps/{period_no}`): the period joins the
+one before it (that rent carries on): `period_no` must be 2…n, else 400 `Only a later step can be
+removed (the first period has no step before it).` Period `period_no − 1` takes the removed
+period's Period_End, the period is dropped, the rest renumbered, and Lease_Events / Rate_History
+rows with Period_No greater than `period_no` move down by 1. Same response and `reload` as above.
+
+Test `test_rent_steps_keep_history_and_shift_periods` (lease L1, aircraft SX-DVS, 1 Jan 2020 – 31
+Dec 2030, USD, header rent 200,000, no periods):
+- step 1 Mar 2027 at 180,000, then step 1 Jan 2029 at 210,000 (Reason "Amendment") →
+  `(1, 2020-01-01, 2027-02-28, 200,000)`, `(2, 2027-03-01, 2028-12-31, 180,000)`,
+  `(3, 2029-01-01, 2030-12-31, 210,000)`;
+- step 1 Mar 2027 at 185,000 (a first day) → still 3 periods, period 2 = 185,000;
+- delete step 2 → `(1, …, 2028-12-31, 200,000)`, `(2, …, 2030-12-31, 210,000)`;
+- step on 1 Jan 2035 → 400; delete step 1 → 400.
+
+[code note: a Lease_Events row with an explicit Period_No equal to the split period stays on the
+earlier part only; the new part then has an MR / EOL rate only through a blank-Period_No row
+(§B3.4). On removal, rate rows numbered with the removed period are left as they are and so carry
+the number of the period that followed it.]
 
 ### B5.9 Reminders and notifications
 - `reminders(model, from, days)` returns the kinds RENT_ESCALATION, RATE_ESCALATION, ADJUSTMENT,
@@ -989,6 +1079,9 @@ its other findings are listed in §B11.
 | Lease periods 2 | MR 18.00 → 20.00 from 2027-03-15; opening balance 52,400 | March accruals 1,323.79 + 1,700.00 (70 + 85 FC). Rate 18.91125. Balance 55,423.79. |
 | Lease periods 3 (implicit period) | 285,000, +2 % from 2024-11-01 | Nov 2026 302,444.28; Oct 2030 258,835.72 (prorated) |
 | Lease periods 4 (extension) | 18,000 +3 % → period 2 16,500 +2 % | Dec 2028 19,669.09; Jan 2029 16,500.00; Jan 2030 16,830.00 |
+| Rent steps from Lease_Periods (`test_rent_steps_from_lease_periods`) | Lease 2025; P1 1 Jan – 31 May 200,000, P2 1 Jun – 31 Dec 180,000 | May 200,000; Jun 180,000; 12 RENT lines |
+| Rent-step routes (`test_rent_steps_keep_history_and_shift_periods`) | 2020–2030, 200,000; steps 1 Mar 2027 180,000 and 1 Jan 2029 210,000 | Periods to 28 Feb 2027 / to 31 Dec 2028 / to 31 Dec 2030; same-day step → 185,000 in place; removing step 2 → 200,000 to 31 Dec 2028 (§B5.8.1) |
+| Rate card year from its escalation date (`test_rate_card_year_shows_the_rate_from_its_escalation_date`) | LG FLAT FH 6,000 from 1 Jul 2026, +3.5 % Annual, no Escalation_Date | 2026 6,000 (from 1 Jan 2026); 2027 6,210 (from 1 Jul 2027); 2028 6,427.35 (§B5.13) |
 | Rate history 1 | FLAT history then escalation | 38.00 → 39.20 → 40.00 → 41.20 (Feb 2027 accrual 6,180.00) → 42.436 → 43.70908 (Feb 2029, 5,245.09, period 2) |
 | Rate history 3 | Billed provisional 275.00 + true-up | 2025 accruals 82,500.00 × 12 = 990,000.00; ADJ_CREDIT −46,800.00 |
 | Combined rate | LANDING GEAR covers NOSE_LG, MLG_LH, MLG_RH, MONTH 10,000 | Claims −60,000 (Jun) and −40,000 (Oct). A visit on another tail and a PRSV are ignored. |
@@ -1010,6 +1103,89 @@ its other findings are listed in §B11.
 | Rent reduction | 31,000/month, spare on wing 16 Mar – 10 May 2026 | Mar −16,000.00 (16/31), Apr −31,000, May −10,000.00 (10/31); rent itself unchanged |
 | Rent reduction, amendment | 31,000 to 31 Mar 2026, then 40,000 | Mar −16,000, Apr −40,000, May −12,903.23 |
 | Rent reduction, end of lease | Same movement | Nothing monthly; one total (−57,000.00) in Feb 2031 |
+| Claim check (`test_review_example_lesser_of_binds`) | Claim on 10 May 2027; reserve 2,850,000; cap 2,500,000; invoice 2,900,000; lessor contribution 600,000; visit 1 Apr – 15 Jun 2027; lease 2025–2030 | Claim 3,100,000 → Max claimable 2,300,000 (binding "invoice less lessor contribution"), warnings C1, C2, C3, balance after −250,000. Claim 2,300,000 → no warnings, balance after 550,000. |
+
+### B5.12 Claim checks (`financial/claim_check.py`, backend a45e236)
+
+Why: product review F10 (`docs/qa/PRODUCT_REVIEW_20261217_0119.md` §6). The checks only read;
+they never change data and never change the engine's claims. Warnings do not block saving,
+except C7.
+
+**`check_claim(*, lease, rate, date, amount, currency=None, invoice=None, contribution=None,
+reference="", balance=None, claims=(), visits=())`**
+- `lease`: the Leases row (`Currency`, default "USD", upper-cased; `Delivery_Date`,
+  `Redelivery_Date`).
+- `rate`: the Lease_Events row (`Reimbursable`, `Reimbursement_Cap`, `Params`); may be none.
+- `balance`: the reserve at the claim date (None = unknown).
+- `claims`: the other claims of the same lease / event / unit `[{date, amount, reference}]`.
+- `visits`: shop visits of the unit / event `[{start, back}]` (`back` blank → `start`).
+- Numbers accept "1,234" text; blank / invalid = none.
+
+**Max claimable** = the smallest of the limits that apply:
+
+| Limit name (returned as `binding`) | Value | Applies when |
+|---|---|---|
+| `reserve balance` | `balance` | balance known |
+| `cap left for this shop visit` | `max(Reimbursement_Cap − Σ|amount| of claims dated within ±180 days of the claim date, 0)` | cap set |
+| `invoice less lessor contribution` (or `invoice` when there is no contribution) | `max(invoice − contribution, 0)`; contribution = the `contribution` argument, else `Params.lessor_contribution` (not escalated) | invoice given |
+
+- No limit → `max_claimable` and `binding` are null.
+- Output: `{max_claimable, binding, limits: [{name, value}], balance_before, balance_after =
+  balance − amount, currency (the lease currency), warnings: [{id, text}], blocking}`; values
+  rounded to 2 decimals.
+- When the amount or date is missing, only the limits and balances are returned (no warnings).
+
+**Warnings** (`<n>` formatted with thousands separators, no decimals when whole; `<on>` =
+`DD Mon YYYY`):
+
+| id | Rule | Text |
+|---|---|---|
+| C1 | balance known and amount > balance + 0.005 | `Claim <amount> is above the reserve <balance> on <on>.` |
+| C2 | amount > cap left + 0.005 | `Above the <cap> cap for this shop visit (<left> left).` |
+| C3 | amount > invoice limit + 0.005 | `Above the invoice less lessor contribution (<value>).` / `Above the invoice (<value>).` |
+| C4 | `Reimbursable` in no / n / false / 0 | `This reserve is not reimbursable under the lease.` |
+| C5 | no visit with `start − 30 days ≤ claim date ≤ back + 180 days` | `No shop visit of this event near this date.` |
+| C6 | matching visits exist, the lease has both dates, and none started within [Delivery_Date, Redelivery_Date] | `The shop visit started outside the lease.` |
+| C7 | `currency` given and ≠ lease currency → `blocking = true` | `Currency differs from the lease (<CCY>).` |
+| C8 | another claim with the same reference (case-insensitive), or the same absolute amount ± 1 within 30 days (first match only) | `Looks like a duplicate of <reference>.` (no reference: `a claim on <date>`) |
+
+- [code ≠ doc: the review spec's C5 window is start ≤ date (code: start − 30 days); "already
+  claimed for this SV" is approximated by claims within ±180 days; the per-LLP limit B_i, the F7
+  limit E_i, C9 (choose the LLP S/N) and the claim Status column are not built; the checks show
+  on the Add a claim form only, not on each ledger row.]
+- C7 fires from the Add a claim form when its Currency field differs from the lease currency
+  (compared upper-cased; frontend 1051b48).
+- Test `test_other_checks`: Reimbursable No, claim 100 EUR on 10 Jan 2028, reference "REF-1",
+  earlier claim "ref-1" on 1 Dec 2027 → C4, C5, C7, C8, blocking. Lease delivered 1 May 2027,
+  visit from 1 Apr 2027, claim 10 May 2027 → only C6.
+
+### B5.13 Rate cards by year (`financial/rates_view.py`, `GET /db/rates/{lease}`)
+One card per Lease_Events row of the lease. Per card:
+- `start` = Rate_Start_Date, else the lease's Delivery_Date. `esc` (first escalation) =
+  Escalation_Date, else `start + 1 year`. `pct` = Escalation_Pct (blank = 0), `freq` =
+  Escalation_Frequency (blank = Annual), `sched` = `Params.escalation_schedule`.
+- **Years** = `first_year … min(last_year, first_year + 30)`, where `first_year` = start's year
+  (else this year) and `last_year` = the largest of `until` (the `until_year` argument, else
+  max(this year + 1, the Redelivery_Date year)), the years of dated table revisions in
+  Rate_History, and the years named in the escalation schedule.
+- **Date a year's rate is read at** (`at_of(y)`, backend 6358bfd): when there is an escalation
+  (`pct` ≠ 0 or a schedule) and `y ≥ esc.year`, the escalation anniversary in that year
+  (`esc` month and day in year `y`; 29 Feb → 28 Feb); otherwise 1 January of `y` (the start year
+  before its first step, or no escalation). Before 6358bfd every year was read at 1 January.
+- `rate_from` = `{ "<year>": at_of(year) as YYYY-MM-DD }`, returned on the card.
+- **Table rates:** for each year, the latest Rate_History row with a Rate_Table_ID and
+  `Effective_From ≤ at_of(y)` gives the table and base date, else the rate's own Rate_Table_ID
+  and `start`; each cell (Ratio, Derate, Derate_To) = `escalate(Rate, base date, esc, pct,
+  at_of(y), freq, sched)`, rounded to 2 dp.
+- **Single rate** (no table cells, `Rate` set): base = the latest rate-only Rate_History row with
+  `Effective_From ≤ at_of(y)` (ignored when Adjustment_Method = ANNUAL_TRUE_UP), else `Rate` from
+  `start`; the year's rate = `escalate(...)` at `at_of(y)`, rounded to 2 dp.
+- `escalation_by_year[y]` = the schedule's % for y, else `pct`, when `y ≥ esc.year`; else null.
+- Test `test_rate_card_year_shows_the_rate_from_its_escalation_date`: delivery 1 Jul 2026, LG
+  FLAT FH 6,000 from 1 Jul 2026, 3.5 % Annual, no Escalation_Date (→ first step 1 Jul 2027),
+  `until_year` 2028 → rates 2026 = 6,000, 2027 = 6,210, 2028 = 6,427.35; `rate_from` 2026 =
+  "2026-01-01", 2027 = "2027-07-01".
+- The card's "Current" year on screen is the last year whose `rate_from` ≤ today (§B7.5).
 
 ## B6. API
 
@@ -1060,14 +1236,17 @@ has an in-memory session bucket.
 | GET | /db/table/{sheet} | Rows of one sheet |
 | POST/PUT/DELETE | /db/table/{sheet}/row | Add / edit (a key change renames) / delete one row |
 | DELETE | /db/table/{sheet}/rows | Erase this tab (every row of one sheet) |
-| GET | /db/rates/{lease} | Rate cards per event and unit (matrix by year, applied, revisions, covers, LLP fields, running and history from the forecast) |
+| GET | /db/rates/{lease} | Rate cards per event and unit (matrix by year, `rate_from` per year, applied, revisions, covers, LLP fields, running and history from the forecast; §B5.13) |
 | POST | /db/rates/{lease}/event | Edit a rate in place: editable columns + Params keys reimbursement, event_cost, event_cost_escalation_pct, event_cost_date, lessor_contribution, lessor_contribution_escalated, ratio_lookup, initial_ratio, running_rate, running_rate_date, llp_source, llp_reserve, stub_pct, llp_escalation |
 | POST | /db/rates/{lease}/setting {mode monthly \| annual_reconciliation} | Rate adjustment |
 | POST | /db/rates/{lease}/escalation {year, pct, onward} | One year's or "from year on" escalation; pct null removes it |
 | DELETE | /db/rates/{lease}/event?event_id&unit_id | Delete a rate: its Lease_Events rows (all periods) and Rate_History rows; 404 if none |
 | POST | /db/rate-table | Save a whole rate table + the Lease_Events / Rate_History row that uses it, in one change |
 | POST | /db/leases/{lease}/rename {new_id} | Rename a Lease_ID everywhere (sheets, table IDs `<id>-…`, documents) |
+| POST | /db/leases/{lease}/rent-steps?reload=true, body `{date, rent, currency?, esc_pct?, esc_date?, esc_freq?, reason = "Amendment", notes?}` | The rent changes from a date: split the Lease_Periods period containing it (first day = update that period), renumber, shift later Period_No of Lease_Events / Rate_History (§B5.8.1). 404 unknown lease; 400 bad date, negative rent, no delivery / redelivery dates, date outside the lease |
+| DELETE | /db/leases/{lease}/rent-steps/{period_no}?reload=true | Remove a rent step: the period joins the one before it (§B5.8.1). 400 for period 1 or a number beyond the last period |
 | GET | /db/reserves/{lease}?as_of&last_invoice | Reserve per event: entered balance, claims, balance at today / last invoice / a date, next projected claim |
+| GET | /db/claims/check?lease_id&event_id&date&amount&unit_id&currency&invoice&contribution&reference&old_reference | Claim check before saving (reads only, §B5.12); 404 "Lease <id> not found." See below |
 | GET | /db/provisions/{lease} | Provisions, reductions to date, replaced engines, installations |
 | POST | /db/movements/read, /db/movements/save | Installations file for provisions |
 | POST | /contracts/read (file, amendment, lease_id), /contracts/apply | Claude reads a contract → proposal → apply; the file is kept |
@@ -1080,6 +1259,25 @@ has an in-memory session bucket.
 | GET/POST | /db/llp-catalog/template, /read (engine_type), /save | LLP catalogue (merges price years into Price_History) |
 | GET/POST | /db/thrust-map/template, /read, /save | Thrust map |
 | GET/POST | /db/llp-registry/template, /read (unit_id), /save {rows, replace = true} → {saved, removed} | LLP registry |
+
+**`GET /db/claims/check`** (backend a45e236) gathers the inputs of `check_claim` (§B5.12):
+- **Rate:** the Lease_Events rows of the lease and event whose `Unit_ID` is `unit_id` or blank;
+  the exact unit row wins, else the first.
+- **Other claims:** MR_Ledger rows of the same lease / event / unit (or blank unit) with
+  `Type` = Claim, except the row whose `Reference` = `old_reference` (the claim being edited).
+- **Balance at the claim date** (from the session's finance result; unknown if there is none):
+  the last `MR_BALANCE` line before the claim month (0 if none) + the claim month's
+  `MR_ACCRUAL` × day of the claim date / days in the month − Σ |`Amount`| of the other claims
+  (above) dated in the same month and before the claim date (`Date < date[:10]`), each with a
+  readable number (claims are stored as positive amounts, so they lower the balance before;
+  backend bd38a52 — before it they were added as stored, and any unreadable amount dropped the
+  whole term).
+- **Visits:** projected events from the projection (`Event_ID` = event, or every `LLP_*` when the
+  event is `LLP`; `Unit_ID` = unit_id, else `Tail` = the lease's `Asset_ID`; start = `Date`,
+  back = `Return_Date`), plus Event_History rows with the same Event_ID and `Unit_ID` = unit_id
+  (else the tail); back = `Return_Date`, else `Date`.
+- Errors in reading the finance result or the projection are ignored (balance / projected
+  visits stay unknown).
 
 ## B7. Screens (`fleet-forecast-ui`)
 
@@ -1218,21 +1416,83 @@ has an in-memory session bucket.
   reconciliation).
 - **Footer:** a link to My Database.
 
-**Overview.**
+**Overview** (panel "Lease overview"; order: Edit details form when open, header, Engines & APU
+table, Rent schedule, Maintenance compensation).
+- **"Edit" button** (panel action, outline, pencil icon; shown when the form is closed and the
+  asset has a Leases or Fleet row) opens **Edit details** (`EditDetails`, frontend cb0d8f9) at the
+  top of the panel:
+  - Title "Edit details", the line "The rent is changed in Rent schedule below, so the older rent
+    is kept.", and a close ✕ (aria-label "Close").
+  - Section "Lease" (when there is a lease): one field per Leases column (as the SheetEditor
+    reads them) except `Lease_ID`, `Monthly_Rent`, `Currency` and columns starting "_". Section
+    "Asset" (when there is a Fleet row): one field per Fleet column except `Tail` and "_"
+    columns. Grid of 4 columns on wide screens.
+  - Field label = the column name with "_" → space, "Pct" → "%", "ESN" / "SN" → "serial" (e.g.
+    "Rent Escalation %", "LHENG serial", "APU serial"). Columns ending in "Date" are date inputs
+    (value = first 10 characters), the rest text; "NaN" shows blank.
+  - "Save changes" (spinner while saving) / "Cancel". Only changed fields are sent: blank → null;
+    columns ending `_Pct`, `_Rent`, `_Cap` and `MSN` become numbers when they parse (spaces
+    removed, "," before 3 digits dropped, a remaining "," = decimal point); other values are
+    trimmed text. Leases → `dbUpdateRow({sheet: "Leases", key: {Lease_ID}, row: {Lease_ID,
+    …changed}})` (only with a Lease_ID); Fleet → `dbUpdateRow({sheet: "Fleet", key: {Tail:
+    asset}, row: {Tail, …changed}})`. The store merges into the existing row.
+  - Toast "<n> field saved" / "<n> fields saved", or "Nothing changed"; the form closes.
+  - [code note: Fleet `Monthly_Rent_USD` / `Monthly_Rent_EUR` do not end in `_Rent`, so they are
+    saved as text.]
 - Header fields:
   - Tail.
   - Lease ID, editable with the pencil. It suggests the tail code and renames the lease
     everywhere.
   - MSN / ESN / APU serial.
   - Manufactured (editable date) and Age (years).
-  - Asset kind, Category, Monthly rent with currency.
+  - Asset kind, Category.
+  - **Monthly rent** = the rent in force today: the rent-schedule period with Period_Start ≤
+    today ≤ Period_End (`rentOn`), in that period's currency; else the Leases Monthly_Rent; else
+    Fleet Monthly_Rent_USD, else Monthly_Rent_EUR; else "—". Format `en-US` currency, no
+    decimals.
 - "Engines & APU on this asset" table: Position, Kind, Serial, Type, TSN, CSN, and the as-of date.
-- "Maintenance compensation" chips.
+- **Rent schedule** (`RentSchedule`, frontend cb0d8f9; hidden when the asset has no lease):
+  - Heading "Rent schedule" with ⓘ: "Each line is the rent from one date to another. A change
+    from a date (amendment, step-up, reduced rent until a date) adds a line and keeps the older
+    rent for history and past invoices. Example: 200,000 until 28 Feb 2027, then 180,000."
+  - Rows (`useRentPeriods`): the lease's Lease_Periods sorted by Period_No; with none, one row
+    from the Leases header (Delivery_Date → Redelivery_Date, Monthly_Rent, Currency (blank =
+    USD), Reason "Lease").
+  - Columns: From, Until (`en-GB` "01 Mar 2027", "—" when blank), Monthly rent (right-aligned,
+    `en-US` currency, no decimals; currency = the row's, else the lease's, else USD), Escalation
+    ("<pct>% <frequency in lower case>", frequency blank = annual; "None" when the % is 0 / blank),
+    Reason ("—" when blank), Notes (truncated, full text on hover; "—" when blank).
+  - The row in force today is highlighted and its Reason cell gets a small "now" badge; rows that
+    ended before today are greyed.
+  - Every row except the first has a bin icon (title "Remove this step (the rent before it carries
+    on)", aria-label "Remove step") → inline "Remove this step?" with "Remove" (red) / "Cancel" →
+    `api.rentStepDelete(leaseId, Period_No)`; toast "Rent step removed".
+  - Button "+ Rent changes from a date" opens a form: "From *" (date, aria "Rent from"), "New
+    monthly rent *" (aria "New monthly rent"), "Escalation %" (placeholder "none"), "Frequency"
+    (Annual / Semi-annual / Quarterly / Monthly; default Annual), "First escalation" (date),
+    "Reason" (Amendment / Extension / Original; default Amendment), "Notes" (placeholder "e.g.
+    Amendment 2, reduced rent"), "Save" (disabled until From and a valid rent are given) /
+    "Cancel". Save → `api.rentStep(leaseId, {date, rent, esc_pct (null when blank), esc_date
+    (null when blank), esc_freq, reason, notes (null when blank)})` (no currency: it inherits);
+    toast "Rent change saved — the forecast uses it from that date"; errors show the API message
+    (§B5.8.1).
+- **"Maintenance compensation" chips**, one per Event_ID among the lease's Lease_Events:
+  "**<Event_ID>** · <Payment_Type(s), blank = MR, joined "/"> per <Basis of the first row, else
+  "?"> · <units>". Units (frontend cb0d8f9; before it a blank Unit_ID showed "all"):
+  - the kind = Events.`Unit_Kind` of the first Events row with that Event_ID (case-insensitive),
+    else ENGINE when one of the rate's own units is an engine;
+  - the list = the rate rows' own Unit_IDs plus, when a row has a blank Unit_ID ("all"), every
+    unit of that kind in the Engines & APU table (ENGINE → kind Engine, APU → kind APU) that has
+    no own rate; de-duplicated and ordered as in that table;
+  - no units (e.g. an airframe event) → the " · <units>" part is left out.
 
 **Rates** (panel "Rates by asset").
 - **Buttons:** "Rates applied per year" / "Back to rates"; "Add an event rate" / "Add a rate".
 - **Columns:**
-  - Event, with edit / copy / delete icons beside it.
+  - Event, with edit / amend / copy / delete icons beside it. Titles: "Edit this rate" (pencil);
+    "Amend: new rates from a date (the older rate is kept for history)" (lucide `CalendarClock`,
+    aria-label "Amend", frontend cb0d8f9); "Copy this rate to another engine or event". Each
+    opens the card and toggles its wizard panel (Edit / Amend / Copy) inside it.
   - Type, Paid per.
   - Source: "FH/FC matrix [× derate]", "LLP catalogue · stub x%" or "Single rate".
   - Escalation.
@@ -1248,13 +1508,30 @@ has an in-memory session bucket.
     editable per year ("Y only" / "from Y on").
   - A single rate shows Current rate and Next year, and "Show all years (a–b)". The years run from
     the start to max(today + 1, lease end).
+  - **Current year** (frontend cb0d8f9) = the last year of the card whose `rate_from` (§B5.13;
+    missing = 1 January) is ≤ today, else this calendar year. It drives "Current rate", the
+    highlighted row with "Current", "Next year (<current + 1>)", the two-year default view and
+    the "Current" mark in "Rates applied by year". Example: a rate escalating each 1 July shows
+    the previous year as Current until 30 June.
+  - In the single-rate year table a year whose `rate_from` is not 1 January shows "from <d Mon>"
+    beside it (`en-GB`, e.g. "2027 from 1 Jul").
   - Range note: "A range is the lowest – highest monthly rate…".
   - Applied rates: "Rate charged now", "New rate charged".
 
-**Add a rate** (dialog title "Add a rate" / "Edit rate · X" / "Copy rate · X"). Field labels with a
-`RATE_HINTS` entry carry an ⓘ InfoTip (§B7.6).
-- **Mode pills:** "New rate" / "Rates change from a date (keeps history)". A change writes a
-  Rate_History row with Reason Amendment and Source Letter.
+**Add a rate** (dialog title "Add a rate" / "Edit rate · X" / "Copy rate · X" / "Amend rate · X —
+new rates from a date (the older rate is kept)"). Field labels with a `RATE_HINTS` entry carry an
+ⓘ InfoTip (§B7.6).
+- **Mode pills** (only without a rate being edited): "New rate" / "Rates change from a date (keeps
+  history)". A change writes a Rate_History row (Lease_ID, Event_ID, Unit_ID, Effective_From = the
+  "New rates apply from *" date, Rate or a new Rate_Table_ID `<lease>-<event>[-<unit>]-<YYYY-MM>`
+  with its table, Reason Amendment, Source Letter) through `POST /db/rate-table`, plus the
+  Lease_Events Method / Params when Params are set. It needs an existing rate for the event
+  ("Needed: an existing rate for this event (use New rate first)").
+- **Amend** (`RateTableWizard` with `edit` = the card and `amend = true`, frontend cb0d8f9): mode
+  starts as "change" (no pills shown), the card's values are filled in except the start date,
+  which is cleared so the user enters "New rates apply from *" ("Needed: change date" until
+  then). Saving takes the change path above; toast "Amendment saved — older rate kept in
+  history".
 - **Asset.** Lease ID = the existing lease, or a new one (tail code for aircraft, else the serial).
 - **Event**, grouped by unit kind. Extra choices:
   - "+ Combined rate (name it, choose its events)…": a name (for example LANDING GEAR) and
@@ -1306,6 +1583,30 @@ has an in-memory session bucket.
   chosen date), Next projected claim.
 - **"Enter balance" / "Update balance".** Toast: "Balance saved — reserve recalculated".
 - **"Add a claim":** upload a claim invoice that Claude reads (`/claims/read`), or type it.
+  - Fields: Event (`<event> · <unit>`), Claim date, Amount, **Currency** (3 letters, shown upper
+    case, placeholder "lease", aria-label "Claim currency", frontend 1051b48), "Invoice total" (ⓘ,
+    placeholder "optional", frontend 2d76e4d), Reference, Notes, button "Save claim".
+  - Reading an invoice fills Claim date, Amount, Reference, Currency (when the read gives one)
+    and the Event (matched case-insensitively, with the unit when given), then shows "Claude read
+    the invoice[ (n lines)]. Check the date, amount and event, then save."
+  - **Claim check box** (`aria-label` "Claim check"): runs `api.claimCheck` live once an event
+    is chosen and the date is a full `YYYY-MM-DD`; it re-runs on any change of event, unit,
+    date, amount, invoice total, reference or currency (sends `currency` when filled, and
+    `old_reference` when editing). It shows
+    "Balance before <n>", "Claim <n>", "Balance after <n>" (red when below 0) and
+    "Max claimable" (ⓘ) "<n> · <binding limit> <CCY>"; numbers `en-US`, up to 2 decimals, "—"
+    when unknown.
+  - **"Use max"** (shown when Max claimable is known and differs from the amount) puts Max
+    claimable into Amount.
+  - **Warnings** list below, each "⚠ <text>"; C7 in red, the others amber.
+  - **"Save claim"** is disabled while the check says blocking (C7), as well as without an
+    event, date or valid amount.
+  - A Currency different from the lease currency gives C7 and blocks "Save claim".
+  - The form sends no `contribution`, so the invoice limit uses the rate's
+    `Params.lessor_contribution`.
+  - Saving writes the MR_Ledger row `{Lease_ID, Event_ID, Unit_ID, Date, Type "Claim", Reference
+    (typed, else "CLAIM-<date>"), Amount, Currency (upper-cased, blank = null), Notes (blank =
+    null)}`; editing a claim deletes the old row first.
   - The claims table shows Date, Event, Amount, Reference, Notes.
   - Toast: "Claim saved — reserve balance recalculated".
 - **Empty state:** "No maintenance-reserve rates on this asset yet. Add a rate first (Rates tab)."
@@ -1396,17 +1697,17 @@ USD" → "Maximum…", "Nothing" → none):
   (optional)", "Rate running now · <ccy>", "Took effect on *" / "As of".
 
 **`PROVISION_HINTS`** (`src/lib/hints.ts`; Special provisions `Field` labels look up the label text
-exactly; Reserves & claims "Balance as of"):
+exactly; Reserves & claims "Balance as of", "Invoice total", "Max claimable"):
 
 | Label | Where | Hover text |
 |---|---|---|
-| Type | (no matching field label) | Rent reduction = lower rent while your own spare engine or APU is fitted to the leased aircraft. |
+| Provision | Special provisions, provision type field (key fixed from "Type", frontend e43ae4c) | Rent reduction = lower rent while your own spare engine or APU is fitted to the leased aircraft. |
 | Starts | Special provisions, rent reduction | From the installation date, or a set number of days after it. Example: 30 days after installation. |
 | Settled | Special provisions, rent reduction | Monthly = deducted on each rent invoice; End of lease = built up and paid at redelivery. |
 | Replacement engine by lessor | Special provisions | The lessor provides an engine instead of a shop visit; no claim is made in that window. |
+| Max claimable | Reserves & claims, Add a claim check box | The most you can claim now: the smallest of the reserve on the claim date, the cap left and the invoice less the lessor contribution. The limit that binds is named. |
+| Invoice total | Reserves & claims, Add a claim | Optional. The shop-visit invoice; the claim cannot be more than this less any lessor contribution. Example: 2,900,000 − 600,000 = 2,300,000. |
 | Balance as of | Reserves & claims | Show balances today, at the last invoice entered, or on any date you choose. |
-
-[code note: the provision type field is labelled "Provision", so the "Type" text is never shown.]
 
 **Upload tabs** (My Database; ⓘ beside the upload / sample buttons, frontend 9df1371):
 
@@ -1420,7 +1721,11 @@ exactly; Reserves & claims "Balance as of"):
 | LLP catalogue, switch "Prorate LLP life by thrust" | Counts each cycle against the limit of the thrust the engine flew at (from Engines location and the Thrust map). Example: cycles flown on an A321neo use the 33K limit. |
 | Thrust map | Which thrust an engine type runs at on each aircraft type; it picks the LLP limit. Example: PW1100G-JM on A321neo = 33K. |
 
-- **Other hover titles:** event tables "Back in service" header (§B7.2).
+- **Other hover texts:** event tables "Back in service" header (§B7.2); Lease overview "Rent
+  schedule" ⓘ (text inline in `LeaseDetails.tsx`, §B7.5); button titles on the rate cards
+  ("Edit this rate", "Amend: new rates from a date (the older rate is kept for history)", "Copy
+  this rate to another engine or event") and on rent steps ("Remove this step (the rent before it
+  carries on)").
 
 ## B8. Upload formats
 
@@ -1460,8 +1765,81 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   LH / RH / APU.
 - **Releases.** The user decides pushes and live migrations (Part A header).
 - **Documentation.** Every change is recorded in this document (change log below).
+- **Recorder after every change** (user rule, 2026-12-17). The recorder runs after every change
+  to either repository: it reads the new commits, updates every affected section of this
+  document (not only the change log), bumps the version and copies it to the Desktop as
+  `FLEET_FORECAST_MASTER_SCHEMA.md`. The document must stay rebuild-grade: a coding agent given
+  it should recreate the app exactly (exact labels, fields, formulas, routes, edge cases, tests).
+- **Rent and rate history** (app rule, backend 6358bfd / frontend cb0d8f9). A rent change is
+  entered as a change from a date (Rent schedule), so the older rent is kept; Edit details does
+  not offer the rent. Rate amendments likewise keep the older rate (Amend).
 
 ## B10. Change log (newest first)
+
+### 2026-12-17 — v1.4 (rent schedule, rate years from their escalation date, Amend, claim currency)
+- **Claim check fixes** (§B3.4, §B5.12, §B6.3, §B7.5). Why: the in-month balance and the
+  currency check did not work from the form.
+  - Backend bd38a52 (`api/db_routes.py`, `db_claim_check`): claims entered earlier in the claim
+    month now lower "balance before" (Σ |Amount|, stored positive; each unreadable amount is
+    skipped instead of dropping the term).
+  - Frontend 1051b48 (`src/components/db/ReservesClaims.tsx`, `src/lib/api.ts`): Add a claim has a
+    Currency field (filled from the invoice read, or typed), sent to the check (`currency`, so C7
+    can block) and saved as `MR_Ledger.Currency`.
+  - The two v1.3 code notes (positive claims raising the balance; no currency sent) are removed.
+- **Rent schedule** (§B3.4, §B5.8, §B5.8.1, §B5.11, §B6.3, §B7.5). Why: rent changes
+  (amendments, step-ups, reduced rent until a date) must keep the older rent.
+  - Backend 6358bfd (`api/db_routes.py`): `RentStep` body; `POST /db/leases/{id}/rent-steps`
+    (write the implicit period out from the Leases header, split at the date, same-first-day
+    update, renumber and shift Period_No of Lease_Events / Rate_History) and `DELETE
+    /db/leases/{id}/rent-steps/{period_no}` (join with the previous period); 400 / 404 messages.
+    Tests `test_rent_steps_from_lease_periods` (`tests/finance/test_engine.py`: Lease_Periods
+    drive RENT, 200,000 → 180,000 from June) and `test_rent_steps_keep_history_and_shift_periods`
+    (`tests/store/test_db_routes.py`).
+  - Frontend cb0d8f9: new `src/components/db/LeaseDetails.tsx` (`EditDetails`, `RentSchedule`,
+    `useRentPeriods`, `rentOn`) and `LeaseDetails.test.tsx`; `api.rentStep` / `api.rentStepDelete`
+    in `src/lib/api.ts`; Lease overview "Edit" button, Rent schedule, header Monthly rent = rent in
+    force today (`src/routes/_authenticated/data-editor.tsx`).
+- **Maintenance compensation chips** (§B7.5). Frontend cb0d8f9: chips list engine / APU serials
+  (own rates + for an "all" row the units of the event's Unit_Kind without their own rate)
+  instead of "all".
+- **Amend action on rates** (§B7.5, §B7.6). Frontend cb0d8f9 (`RatesByAsset.tsx`,
+  `RateTableWizard.tsx`): CalendarClock button opens the wizard with `amend = true` (mode
+  "Rates change from a date", start cleared, title "Amend rate · X — …", toast "Amendment saved —
+  older rate kept in history").
+- **Rate-card years from their escalation date** (§B5.13, §B7.5). Backend 6358bfd
+  (`src/fleet_erp/financial/rates_view.py`): `at_of(y)` reads each year's rate at that year's
+  escalation anniversary (1 January when the year has no step); new `rate_from` per year. Test
+  `test_rate_card_year_shows_the_rate_from_its_escalation_date` (6,000 → 6,210 → 6,427.35).
+  Frontend cb0d8f9: Current = the last year whose `rate_from` ≤ today; "from 1 Jul" beside the
+  year.
+- **Conventions** (§B9): the user rule that the recorder runs after every change.
+- Document: new code notes on rate rows with an explicit Period_No when a period is split or a
+  step removed (§B5.8.1), and on Fleet rent columns saved as text by Edit details (§B7.5).
+
+### 2026-12-17 — v1.3 (claim checks F10, combined-rate visits at redelivery, Provision hover)
+- **Claim checks (F10)** (§B2, §B5.11, §B5.12, §B6.3, §B7.5, §B7.6, §B11). Why: product review
+  F10, the claims desk needs the most that can be claimed and warnings before saving.
+  - Backend a45e236: new `src/fleet_erp/financial/claim_check.py` (`check_claim`: Max claimable =
+    min of the reserve at the claim date, the cap left for claims within ±180 days, the invoice
+    less lessor contribution; warnings C1–C8, C7 currency blocks); route `GET /db/claims/check`
+    in `api/db_routes.py` (balance at the claim date from the finance lines, visits from the
+    projection + Event_History). Tests `tests/finance/test_claim_check.py` (review example:
+    claim 3,100,000 → Max claimable 2,300,000, balance after 550,000 at 2,300,000) and
+    `test_claim_check_route` in `tests/store/test_db_routes.py`.
+  - Frontend 2d76e4d: Add a claim gets "Invoice total", the check box (Balance before / Claim /
+    Balance after / Max claimable with the binding limit), "Use max", warnings, and "Save claim"
+    disabled when blocking; `api.claimCheck` and type `ClaimCheck` in `src/lib/api.ts`; hover
+    texts "Max claimable" and "Invoice total" in `src/lib/hints.ts`; test in
+    `src/components/db/ReservesClaims.test.tsx`.
+  - Not built: claim Status column, C9 (per-LLP S/N).
+- **Combined rates, visit back after redelivery** (§B5.4). Backend 019d941
+  (`src/fleet_erp/financial/engine.py`, `_pool_visits`): a covered visit that starts in the lease
+  and returns after redelivery is claimed in the redelivery month. The v1.2 code note is removed.
+- **Provision hover** (§B7.6). Frontend e43ae4c: the `PROVISION_HINTS` key "Type" became
+  "Provision", so the provision type field now shows its text. The v1.2 code note is removed.
+- Document: new code notes on the claim check (positive stored claims in the in-month balance;
+  the form sends no currency / contribution; differences from the review spec). v1.4 resolved
+  the in-month balance and the currency; the form still sends no contribution.
 
 ### 2026-12-17 — v1.2 (TAT round 2, hover help on uploads and provisions, open findings)
 - **TAT round 2** (backend 07e7b1a) (§B4.9, §B5.4, §B5.11). Why: product review round 2
@@ -1632,7 +2010,8 @@ aliases. Each tab offers a sample file with 2–3 example rows.
 ## B11. Open findings (product review round 2, 2026-12-17 01:19)
 
 Source: `docs/qa/PRODUCT_REVIEW_20261217_0119.md`. T1, T2, T3, T4 and T6 are done (07e7b1a,
-§B4.9, §B5.4). Still open, not built:
+§B4.9, §B5.4); F10 is done apart from the items listed below (a45e236, §B5.12). Still open, not
+built:
 
 | id | Open item |
 |---|---|
@@ -1644,4 +2023,4 @@ Source: `docs/qa/PRODUCT_REVIEW_20261217_0119.md`. T1, T2, T3, T4 and T6 are don
 | S1 | Spare engine cover is not modelled (spare assumed); proposed Config `Engine_Removal_Cover` with spare pool or aircraft grounded and AOG days. |
 | F5 | Per-LLP sub-ledger (each part's own accrual at its own price, balance and claims) not built. |
 | F7 | LLP reimbursement prorated by life used during the lease (`llp_reimb`, cycles at delivery) not built. |
-| F10 | Claim checks in Reserves & claims (Max claimable, warnings C1–C9, claim Status) not built. |
+| F10 | Done (a45e236 / 2d76e4d, §B5.12, §B7.5) except: the claim Status column (Draft / Submitted / Approved / Paid / Rejected, Not reimbursed = invoice − approved) and C9 (choose the LLP S/N for a per-LLP reserve). |
