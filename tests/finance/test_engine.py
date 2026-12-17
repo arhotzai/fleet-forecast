@@ -506,3 +506,14 @@ def test_all_engines_rate_without_projection_uses_installed_engines_minus_own_ra
     acc = _lines(df, "MR_ACCRUAL")
     assert set(acc["unit_id"].astype(str)) == {"E1", "E2"}           # never the airframe
     assert set(acc[acc["unit_id"] == "E2"]["rate"]) == {100} and set(acc[acc["unit_id"] == "E1"]["rate"]) == {120}
+
+
+def test_amended_rate_escalates_with_the_contract_from_its_date():
+    ds = _ds(Config=_cfg("2026-06-30"),
+             Leases=[{**LEASE, "Delivery_Date": "2026-07-01", "Redelivery_Date": "2029-12-31"}],
+             Lease_Events=[{"Lease_ID": "L1", "Event_ID": "12Y", "Payment_Type": "MR", "Method": "FLAT", "Basis": "MONTH", "Rate": 6000,
+                            "Rate_Start_Date": "2026-07-01", "Escalation_Pct": 3.5, "Escalation_Frequency": "Annual"}],
+             Rate_History=[{"Lease_ID": "L1", "Event_ID": "12Y", "Effective_From": "2027-03-01", "Rate": 6500, "Reason": "Amendment"}])
+    acc = _lines(fe.run(ds, None), "MR_ACCRUAL").set_index("month")["amount"]
+    assert acc[pd.Timestamp("2027-02-01")] == 6000 and acc[pd.Timestamp("2027-03-01")] == 6500
+    assert acc[pd.Timestamp("2027-07-01")] == 6727.5 and acc[pd.Timestamp("2028-07-01")] == 6962.96
