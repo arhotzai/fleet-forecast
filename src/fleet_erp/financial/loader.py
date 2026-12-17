@@ -191,6 +191,13 @@ def _load(ds, fm: FinanceModel) -> None:
 
     # ── Leases ──
     seen = set()
+    fleet_rent: dict[str, tuple[float, str]] = {}
+    for fr in _records(ds, "Fleet"):
+        for col, c in (("Monthly_Rent_USD", "USD"), ("Monthly_Rent_EUR", "EUR")):
+            v = _n(fr.get(col))
+            if v is not None and _s(fr.get("Tail")):
+                fleet_rent[_s(fr.get("Tail"))] = (v, c)
+                break
     for i, r in enumerate(_records(ds, "Leases"), start=2):
         lid = _s(r.get("Lease_ID"))
         if not lid and all(_blank(v) for v in r.values()):
@@ -228,14 +235,20 @@ def _load(ds, fm: FinanceModel) -> None:
             issues.append(("WARNING", f"Lease {lid}: Redelivery_Date before Delivery_Date — skipped."))
             continue
         seen.add(lid)
+        rent_raw, ccy_raw = _n(r.get("Monthly_Rent")), _s(r.get("Currency"))
+        if rent_raw is None:          # no rent on the lease: the asset's Fleet record (USD, else EUR)
+            fr = fleet_rent.get(asset)
+            if fr is not None:
+                rent_raw, ccy_raw = fr[0], ccy_raw or fr[1]
+                issues.append(("INFO", f"Lease {lid}: no Monthly_Rent — the Fleet record's {fr[0]:,.0f} {fr[1]} is used."))
         fm.leases.append({
             "lease_id": lid, "asset_kind": kind, "asset_id": asset,
             "asset_type": _s(r.get("Asset_Type")),      # optional column (iteration 2)
             "lessor": _s(r.get("Lessor")),
             "owned": _s(r.get("Leased_Owned"), "Leased").lower().startswith("own"),
             "delivery": dlv, "redelivery": rdl,
-            "currency": _s(r.get("Currency"), "USD") or "USD",
-            "monthly_rent": _n(r.get("Monthly_Rent"), 0.0),
+            "currency": ccy_raw or "USD",
+            "monthly_rent": rent_raw if rent_raw is not None else 0.0,
             "rent_esc_pct": _n(r.get("Rent_Escalation_Pct"), 0.0),
             "rent_esc_date": _d(r.get("Rent_Escalation_Date")),
             "rent_esc_freq": _freq(r.get("Escalation_Frequency"), issues, f"Lease {lid}"),

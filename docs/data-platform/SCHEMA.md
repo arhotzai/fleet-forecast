@@ -1,6 +1,6 @@
 # FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
 
-Version: v1.4 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+Version: v1.5 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
 downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 added the TAT
 round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
 overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
@@ -10,9 +10,13 @@ combined-rate visits back after redelivery claimed at redelivery, and the "Provi
 v1.4 adds the rent schedule (rent steps from a date, `POST/DELETE /db/leases/{id}/rent-steps`,
 §B5.8.1, Lease overview "Edit" and "Rent schedule"), rate-card years shown from their escalation
 date (§B5.13), the "Amend" action on rates, engine / APU serials on the maintenance chips, the
-claim-form Currency field and the in-month balance fix of the claim check.
-It covers both repositories up to backend `6358bfd` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and
-frontend `cb0d8f9` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
+claim-form Currency field and the in-month balance fix of the claim check; v1.5 adds the rent
+fallback to the Fleet record when the lease has no rent (Rent schedule, Overview header, Period 1
+written by the first rent step), period-specific rates following rent steps, Fleet rent saved as
+a number by Edit details, the Overview Status worked out from today, and the Lease Manager visual
+polish (scoped `.lm` CSS).
+It covers both repositories up to backend `259bb3e` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and
+frontend `524012e` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
 
 How this document is built:
 - **Part A** is the approved data-platform schema v0.2 of 2026-12-07, kept word for word. It holds
@@ -431,9 +435,11 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
     reimbursement, lessor contribution
   - `tests/finance/test_provisions.py`
   - `tests/finance/test_claim_check.py`: the claim checks (review worked example, C4–C8)
-  - `tests/store/test_db_routes.py`: about 55 route tests, including the uploads, the LLP
+  - `tests/store/test_db_routes.py`: 59 route tests, including the uploads, the LLP
     catalogue / registry / thrust / proration, deleting a rate, the claim check route
-    (`test_claim_check_route`) and the rent steps (`test_rent_steps_keep_history_and_shift_periods`)
+    (`test_claim_check_route`) and the rent steps (`test_rent_steps_keep_history_and_shift_periods`,
+    `test_rent_step_keeps_the_fleet_rent_when_the_lease_has_none`,
+    `test_period_rates_follow_rent_steps`)
   - technical tests: APU hours (`tests/technical/test_apu_hours.py`, also the TAT downtime and
     `downtime_fraction` tests), interpolation, consistency, and others
 - Frontend: `npm run test` (vitest), `npm run lint`, `npm run build`. Among the suites:
@@ -441,8 +447,10 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   `src/components/db/LlpRegistry.test.ts` (hover lookup) and
   `src/components/db/LeaseDetails.test.tsx` (rent schedule: lists $200,000 and $180,000; "Rent
   changes from a date" → Rent from 2029-01-01, New monthly rent "210,000" → Save calls
-  `api.rentStep("3714", {date: "2029-01-01", rent: 210000, reason: "Amendment", …})`; `rentOn`
-  finds period 2 on 2027-05-01 and none on 2031-01-01).
+  `api.rentStep("3714", {date: "2029-01-01", rent: 210000, reason: "Amendment", …})`; with no
+  Lease_Periods rows, a lease with `Monthly_Rent` null and a Fleet row with `Monthly_Rent_USD`
+  200000 shows "$200,000" and the reason "Fleet record"; `rentOn` finds period 2 on 2027-05-01 and
+  none on 2031-01-01).
 
 ## B3. Data model
 
@@ -473,7 +481,7 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 | Unit_Types (wb_unittypes) | Unit_Kind, Unit_Type | Unit_Kind, Unit_Type, LLP_Driver, LLP_Link_To_Event, LLP_Soft_Threshold_Years, Notes | `LLP_Driver` FC / FH / NONE. `LLP_Link_To_Event` is chosen from that unit type's events, and together with `LLP_Soft_Threshold_Years` it soft-bundles LLPs with that event. |
 | Events (wb_events) | Unit_Kind, Unit_Type, Event_ID | Unit_Kind, Unit_Type, Event_ID, Event_Name, Driver, Hard_Limit, Soft_Threshold_Years, Workscope_Class, TAT_Days (+ read: Redelivery_Min_Remaining, legacy Redelivery_Min_Life_Years) | `Driver` FH / FC / CALENDAR_MONTHS / APU hours (`APUH`, `APU_HR`, `APU_HOURS`, `APU_HRS`), always a pick-list. `_Lists.Driver` replaces the built-in list. `Hard_Limit` is in the driver's unit. `TAT_Days`: turnaround time in days, from the start of the shop visit until the unit is back in service; blank (or negative) = none; rounded to whole days (§B4.9). No migration needed: the column lives in `data jsonb`. |
 | Event_Links (wb_eventlinks) | Unit_Type, Source_Event, Target_Event | Unit_Type, Source_Event, Target_Event, Link_Type | `Link_Type` HARD (default) / SOFT. |
-| Fleet (wb_fleet) | Tail | Tail, Aircraft_Family, MSN, Manufacture_Date, Operator, Owner, Leased_Owned, Status, Delivery_Date, Redelivery_Date, Extension_Date, LHENG_ESN, RHENG_ESN, APU_SN, Rent_Type, Monthly_Rent_USD, Monthly_Rent_EUR, Lease_Category, Asset_Kind | One row per asset. `Asset_Kind` is Aircraft / Spare Engine / APU; any spelling is accepted (AIRCRAFT, ENGINE…). A spare engine / APU row uses `Tail` = its serial. `Status` ACTIVE / SPARE, for spares only. `Leased_Owned` Leased / Owned. `Rent_Type` is FIXED / POWER BY FH / POWER BY DAY / POWER BY FC; owned assets have none. `Lease_Category` is never an entity name. |
+| Fleet (wb_fleet) | Tail | Tail, Aircraft_Family, MSN, Manufacture_Date, Operator, Owner, Leased_Owned, Status, Delivery_Date, Redelivery_Date, Extension_Date, LHENG_ESN, RHENG_ESN, APU_SN, Rent_Type, Monthly_Rent_USD, Monthly_Rent_EUR, Lease_Category, Asset_Kind | One row per asset. `Asset_Kind` is Aircraft / Spare Engine / APU; any spelling is accepted (AIRCRAFT, ENGINE…). A spare engine / APU row uses `Tail` = its serial. `Status` ACTIVE / SPARE, for spares only. `Leased_Owned` Leased / Owned. `Rent_Type` is FIXED / POWER BY FH / POWER BY DAY / POWER BY FC; owned assets have none. `Lease_Category` is never an entity name. `Monthly_Rent_USD`, else `Monthly_Rent_EUR`, is the lease rent when the lease's `Monthly_Rent` is blank (Rent schedule and Overview header §B7.5; Period 1 written by the first rent step §B5.8.1). |
 | Components (wb_components) | Component_ID | Component_ID, Unit_Kind, Unit_Type, Installed_On_Tail, Position | Propellers, landing gear and spare units. `Position` SPARE means a spare. |
 | Utilization (wb_utilization) | Unit_ID | Unit_ID, Unit_Kind, Annual_FH, Annual_FC, FH_FC_Ratio, Annual_Evolution_Pct, Min_Annual_FH, Max_Annual_FH, AOG_Lead_In_Months, Annual_APU_Hours, APU_Hours_Per_FH, Jan…Dec | Forward utilisation assumptions. The month columns hold the seasonal split. |
 | LLP_Registry (wb_llpregistry) | Unit_ID, LLP_PN, LLP_SN | Unit_ID, Unit_Kind, LLP_PN, LLP_SN, Description, Counter, Limit_Cycles, ToGo, SLSV, Expected_Date | Installed LLPs per engine / APU. `SLSV` = cycles used (CSN). `Limit_Cycles` blank means the limit comes from the LLP catalogue. |
@@ -496,8 +504,8 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 | Sheet (table) | Key | Columns | Meaning / allowed values |
 |---|---|---|---|
 | Leases (wb_leases) | Lease_ID | Lease_ID, Asset_Kind, Asset_ID, Asset_Type, Lessor, Leased_Owned, Delivery_Date, Redelivery_Date, Currency, Monthly_Rent, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Notes | One lease per asset. `Asset_Kind` AIRCRAFT / ENGINE / APU. `Asset_ID` = tail for aircraft, serial for engine / APU. New aircraft leases get `Lease_ID` = the tail code after the dash (SX-DVS → DVS), and engines / APUs get the serial. Owned leases produce no lines. |
-| Lease_Periods (wb_leaseperiods) | Lease_ID, Period_No | Lease_ID, Period_No, Period_Start, Period_End, Monthly_Rent, Currency, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Reason, Notes | `Reason` Original / Extension / Amendment. With no rows, one implicit period runs from Delivery_Date to Redelivery_Date with the lease's rent. The rows drive the RENT lines (§B5.8). The Lease overview's Rent schedule writes them through the rent-step routes (§B5.8.1): the first step writes the implicit period out as Period 1 (Reason "Original"), each step splits the period containing its date, and periods are renumbered 1…n in date order. `Rent_Escalation_Pct` blank = no escalation in that period. |
-| Lease_Events (wb_leaseevents) | Lease_ID, Event_ID, Unit_ID, Period_No | Lease_ID, Event_ID, Unit_ID, Payment_Type, Method, Basis, Rate, Rate_Table_ID, Rate_Start_Date, Escalation_Pct, Escalation_Date, Escalation_Frequency, Reimbursable, Reimbursement_Cap, Delivery_Condition, EOL_Direction, Adjustment_Method, Adjustment_Date, Params, Period_No, Currency | One rate. `Payment_Type` MR / EOL. `Method`: §B5.2. `Basis` FH / FC / MONTH / APU_HR. Blank `Unit_ID` means every unit carrying the event on the asset. `Currency` is the rate's own currency (blank = the lease currency). `Reimbursable` Yes (blank = Yes) / No. `EOL_Direction` MIRROR / ONE_WAY. `Adjustment_Method` ANNUAL_TRUE_UP or blank. `Params`: JSON, §B3.7. `Period_No` blank = the row governs every lease period; a number = only that period (its own row first, else the blank row; a period with neither gets no MR / EOL). Rent steps shift these numbers (§B5.8.1). |
+| Lease_Periods (wb_leaseperiods) | Lease_ID, Period_No | Lease_ID, Period_No, Period_Start, Period_End, Monthly_Rent, Currency, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Reason, Notes | `Reason` Original / Extension / Amendment. With no rows, one implicit period runs from Delivery_Date to Redelivery_Date with the lease's rent (blank lease rent: the Fleet record's Monthly_Rent_USD, else Monthly_Rent_EUR, in the Rent schedule and when a rent step writes Period 1; the forecast's implicit period still reads only the lease's rent, §B5.8). A blank Monthly_Rent is "no rent" (null), never 0. The rows drive the RENT lines (§B5.8). The Lease overview's Rent schedule writes them through the rent-step routes (§B5.8.1): the first step writes the implicit period out as Period 1 (Reason "Original"), each step splits the period containing its date, and periods are renumbered 1…n in date order. `Rent_Escalation_Pct` blank = no escalation in that period. |
+| Lease_Events (wb_leaseevents) | Lease_ID, Event_ID, Unit_ID, Period_No | Lease_ID, Event_ID, Unit_ID, Payment_Type, Method, Basis, Rate, Rate_Table_ID, Rate_Start_Date, Escalation_Pct, Escalation_Date, Escalation_Frequency, Reimbursable, Reimbursement_Cap, Delivery_Condition, EOL_Direction, Adjustment_Method, Adjustment_Date, Params, Period_No, Currency | One rate. `Payment_Type` MR / EOL. `Method`: §B5.2. `Basis` FH / FC / MONTH / APU_HR. Blank `Unit_ID` means every unit carrying the event on the asset. `Currency` is the rate's own currency (blank = the lease currency). `Reimbursable` Yes (blank = Yes) / No. `EOL_Direction` MIRROR / ONE_WAY. `Adjustment_Method` ANNUAL_TRUE_UP or blank. `Params`: JSON, §B3.7. `Period_No` blank = the row governs every lease period; a number = only that period (its own row first, else the blank row; a period with neither gets no MR / EOL). Rent steps shift these numbers, copy a split period's rows to its new part and move a removed period's rows to the period it joins (§B5.8.1). |
 | Rate_History (wb_ratehistory) | Lease_ID, Event_ID, Unit_ID, Effective_From | Lease_ID, Event_ID, Unit_ID, Effective_From, Period_No, Rate, Rate_Table_ID, Basis, Currency, Escalation_Frequency, Reason, Source, Notes | Dated rates and tables. `Reason` Contract / Escalation / True-up / Amendment. `Source` Invoice / Letter / Calculated. Notes "Applied rate" marks the applied (billed) rate of a reconciliation year. |
 | Rate_Tables (wb_ratetables) | Rate_Table_ID, Ratio, Derate | Rate_Table_ID, Ratio, Derate, Derate_To, Rate | Rate matrices. `Ratio` = FH/FC. `Derate` % (and `Derate_To` for bands). Table IDs written by the app: `<Lease_ID>-<Event_ID>[-<Unit_ID>]-<year>`. |
 | MR_Opening_Balances (wb_mropeningbalances) | Lease_ID, Event_ID, Unit_ID, As_Of_Date | Lease_ID, Event_ID, Unit_ID, As_Of_Date, Balance, Currency, Notes | Reserve balance on a date. The reserve continues from the next day. Rows entered with a rate carry Notes "Entered with the rate". |
@@ -960,6 +968,10 @@ its other findings are listed in §B11.
   - Periods = the lease's Lease_Periods rows; with none, one implicit period from Delivery_Date to
     Redelivery_Date with the Leases header's Monthly_Rent, Currency, Rent_Escalation_Pct /
     Date / Escalation_Frequency.
+  - [code note: the loader reads the implicit period's rent as `Leases.Monthly_Rent`, blank = 0
+    (`loader.py`), so a lease with a blank rent gets no RENT lines in the forecast even though
+    the Rent schedule and Overview show the Fleet record's rent (§B7.5). The Fleet rent reaches
+    the forecast once a rent step writes it into Period 1 (§B5.8.1).]
   - For each period with a non-zero rent and each month it touches (`_span_months(Period_Start,
     Period_End)`, fraction = period days in the month ÷ days in the month):
     `rate = escalate(Monthly_Rent, base, Rent_Escalation_Date, Rent_Escalation_Pct, month,
@@ -984,7 +996,7 @@ its other findings are listed in §B11.
   - **Notification:** an open installation gives the warning `rent_reduction` ("applies since
     <date>").
 
-#### B5.8.1 Rent steps (rent changes from a date; `api/db_routes.py`, backend 6358bfd)
+#### B5.8.1 Rent steps (rent changes from a date; `api/db_routes.py`, backend 6358bfd, 259bb3e)
 An amendment, a step-up / step-down or the end of a reduced-rent period is entered as "the rent
 changes from date D". The period containing D is split at D; the earlier rent stays as it was
 (history and past invoices), and the later part gets the new rent.
@@ -995,6 +1007,13 @@ one period: `{Period_No 1, Period_Start = Delivery_Date, Period_End = Redelivery
 Monthly_Rent, Currency, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency` (from
 the Leases row)`, Reason "Original"}`; both dates are required, else 400 `Set the lease's delivery
 and redelivery dates first.` The Leases header itself is never changed.
+
+**Rent when the lease has none** (backend 259bb3e): if the Leases `Monthly_Rent` is blank (None /
+"") or not a number, Period 1 takes the rent of the Fleet row whose `Tail` = the lease's
+`Asset_ID`: `Monthly_Rent_USD` when it is filled and a number, else `Monthly_Rent_EUR`. The
+Currency is the lease's Currency, else that column's currency (USD / EUR). With neither, the rent
+stays blank (null, never 0). Only the written-out Period 1 changes; the Leases row keeps its blank
+rent.
 
 **Adding a step** (`POST /db/leases/{lease_id}/rent-steps`, body `RentStep`):
 
@@ -1021,14 +1040,29 @@ and redelivery dates first.` The Leases header itself is never changed.
    Lease_Events and Rate_History rows of the lease with a numeric `Period_No` greater than the split
    period's number are moved up by 1 (deleted and re-upserted with Period_No + 1), so later
    periods keep their own rates. Rows with blank Period_No are untouched.
-5. The response is the store result with, when `reload` (query, default true), `session` (the
+5. **Period-specific rates follow the split** (`_period_rates(split=k)`, backend 259bb3e; k = the
+   split period's number): after the write, every Lease_Events row of the lease with `Period_No`
+   = k is copied (all columns) with `Period_No` = k + 1 and upserted (audit "rent-schedule"), so
+   the new part keeps the same rate. Rate_History rows are only shifted (step 4), not copied. A
+   step on a period's first day does not split, so nothing is copied.
+6. The response is the store result with, when `reload` (query, default true), `session` (the
    database reloaded into the session so the forecast uses the new rent) or `session_error`.
 
 **Removing a step** (`DELETE /db/leases/{lease_id}/rent-steps/{period_no}`): the period joins the
 one before it (that rent carries on): `period_no` must be 2…n, else 400 `Only a later step can be
 removed (the first period has no step before it).` Period `period_no − 1` takes the removed
-period's Period_End, the period is dropped, the rest renumbered, and Lease_Events / Rate_History
-rows with Period_No greater than `period_no` move down by 1. Same response and `reload` as above.
+period's Period_End and the period is dropped. Then, in this order:
+1. **Period-specific rates move to the period it joins** (`_period_rates(removed=p)`, backend
+   259bb3e; p = `period_no`): the lease's Lease_Events rows with `Period_No` = p are deleted; each
+   is re-upserted with `Period_No` = p − 1 unless period p − 1 already has a row with the same
+   (Event_ID, Unit_ID) — then period p − 1's own row applies and the removed period's row is
+   dropped.
+2. The periods are renumbered and written (as step 4 above), and Lease_Events / Rate_History rows
+   with Period_No greater than p move down by 1. Rate_History rows numbered p are not moved and
+   so carry the number of the period that followed the removed one.
+
+Same response and `reload` as above. Period numbers are read with `_pno` (blank or not a number =
+no period).
 
 Test `test_rent_steps_keep_history_and_shift_periods` (lease L1, aircraft SX-DVS, 1 Jan 2020 – 31
 Dec 2030, USD, header rent 200,000, no periods):
@@ -1039,10 +1073,14 @@ Dec 2030, USD, header rent 200,000, no periods):
 - delete step 2 → `(1, …, 2028-12-31, 200,000)`, `(2, …, 2030-12-31, 210,000)`;
 - step on 1 Jan 2035 → 400; delete step 1 → 400.
 
-[code note: a Lease_Events row with an explicit Period_No equal to the split period stays on the
-earlier part only; the new part then has an MR / EOL rate only through a blank-Period_No row
-(§B3.4). On removal, rate rows numbered with the removed period are left as they are and so carry
-the number of the period that followed it.]
+Test `test_rent_step_keeps_the_fleet_rent_when_the_lease_has_none` (Fleet row SX-ZZZ with
+`Monthly_Rent_USD` 200,000; lease L9, AIRCRAFT, SX-ZZZ, Leased, 4 Dec 2008 – 28 Feb 2031, no rent,
+no currency): step 1 Jan 2027 at 210,000 → periods `(200,000, USD)`, `(210,000, USD)`.
+
+Test `test_period_rates_follow_rent_steps` (lease L1, SX-DVS, 1 Jan 2020 – 31 Dec 2030, USD,
+200,000): step 1 Jan 2025 at 180,000; a Lease_Events row 6Y, MR, FLAT, MONTH, Rate 1,000,
+Period_No 2; step 1 Jan 2028 at 190,000 splits period 2 → the 6Y rows are on periods [2, 3];
+delete step 3 → [2] (joined back: period 2's own row applies).
 
 ### B5.9 Reminders and notifications
 - `reminders(model, from, days)` returns the kinds RENT_ESCALATION, RATE_ESCALATION, ADJUSTMENT,
@@ -1243,8 +1281,8 @@ has an in-memory session bucket.
 | DELETE | /db/rates/{lease}/event?event_id&unit_id | Delete a rate: its Lease_Events rows (all periods) and Rate_History rows; 404 if none |
 | POST | /db/rate-table | Save a whole rate table + the Lease_Events / Rate_History row that uses it, in one change |
 | POST | /db/leases/{lease}/rename {new_id} | Rename a Lease_ID everywhere (sheets, table IDs `<id>-…`, documents) |
-| POST | /db/leases/{lease}/rent-steps?reload=true, body `{date, rent, currency?, esc_pct?, esc_date?, esc_freq?, reason = "Amendment", notes?}` | The rent changes from a date: split the Lease_Periods period containing it (first day = update that period), renumber, shift later Period_No of Lease_Events / Rate_History (§B5.8.1). 404 unknown lease; 400 bad date, negative rent, no delivery / redelivery dates, date outside the lease |
-| DELETE | /db/leases/{lease}/rent-steps/{period_no}?reload=true | Remove a rent step: the period joins the one before it (§B5.8.1). 400 for period 1 or a number beyond the last period |
+| POST | /db/leases/{lease}/rent-steps?reload=true, body `{date, rent, currency?, esc_pct?, esc_date?, esc_freq?, reason = "Amendment", notes?}` | The rent changes from a date: split the Lease_Periods period containing it (first day = update that period), renumber, shift later Period_No of Lease_Events / Rate_History, copy the split period's Lease_Events rows to the new part; a lease with no rent writes the Fleet record's rent into Period 1 (§B5.8.1). 404 unknown lease; 400 bad date, negative rent, no delivery / redelivery dates, date outside the lease |
+| DELETE | /db/leases/{lease}/rent-steps/{period_no}?reload=true | Remove a rent step: the period joins the one before it; its Lease_Events rows move to that period unless it has its own row for the event / unit (§B5.8.1). 400 for period 1 or a number beyond the last period |
 | GET | /db/reserves/{lease}?as_of&last_invoice | Reserve per event: entered balance, claims, balance at today / last invoice / a date, next projected claim |
 | GET | /db/claims/check?lease_id&event_id&date&amount&unit_id&currency&invoice&contribution&reference&old_reference | Claim check before saving (reads only, §B5.12); 404 "Lease <id> not found." See below |
 | GET | /db/provisions/{lease} | Provisions, reductions to date, replaced engines, installations |
@@ -1403,7 +1441,10 @@ has an in-memory session bucket.
   API error), the page shows only the title "Lease Manager" and the message "Cannot reach the
   server — check your connection and reload. Your database is not affected." (8ed2787).
 - **No database yet:** the start screen offers "Save to my database" / "Start my database".
-- **Filter bar:**
+- **Root:** `<div className="lm space-y-6">` (the `lm` class scopes the Lease Manager CSS, see
+  "Visual polish" at the end of this section), then `PageHeader` "Lease Manager".
+- **Filter bar** (`<div className="lm-bar flex flex-wrap items-end gap-3 rounded-xl border
+  border-border bg-card px-4 py-3">`):
   - "Aircraft / engine / APU" select, grouped Aircraft / Spare engines / APUs / Leases without a
     fleet item.
   - A Lease select, when there is more than one lease.
@@ -1431,14 +1472,14 @@ table, Rent schedule, Maintenance compensation).
     "Rent Escalation %", "LHENG serial", "APU serial"). Columns ending in "Date" are date inputs
     (value = first 10 characters), the rest text; "NaN" shows blank.
   - "Save changes" (spinner while saving) / "Cancel". Only changed fields are sent: blank → null;
-    columns ending `_Pct`, `_Rent`, `_Cap` and `MSN` become numbers when they parse (spaces
+    columns matching `/(_Pct|_Rent|Monthly_Rent_(USD|EUR)|_Cap|^MSN)$/` (ending `_Pct`, `_Rent`,
+    `_Cap`, the Fleet `Monthly_Rent_USD` / `Monthly_Rent_EUR` (frontend 58952e1), and `MSN`)
+    become numbers when they parse (spaces
     removed, "," before 3 digits dropped, a remaining "," = decimal point); other values are
     trimmed text. Leases → `dbUpdateRow({sheet: "Leases", key: {Lease_ID}, row: {Lease_ID,
     …changed}})` (only with a Lease_ID); Fleet → `dbUpdateRow({sheet: "Fleet", key: {Tail:
     asset}, row: {Tail, …changed}})`. The store merges into the existing row.
   - Toast "<n> field saved" / "<n> fields saved", or "Nothing changed"; the form closes.
-  - [code note: Fleet `Monthly_Rent_USD` / `Monthly_Rent_EUR` do not end in `_Rent`, so they are
-    saved as text.]
 - Header fields:
   - Tail.
   - Lease ID, editable with the pencil. It suggests the tail code and renames the lease
@@ -1447,17 +1488,59 @@ table, Rent schedule, Maintenance compensation).
   - Manufactured (editable date) and Age (years).
   - Asset kind, Category.
   - **Monthly rent** = the rent in force today: the rent-schedule period with Period_Start ≤
-    today ≤ Period_End (`rentOn`), in that period's currency; else the Leases Monthly_Rent; else
-    Fleet Monthly_Rent_USD, else Monthly_Rent_EUR; else "—". Format `en-US` currency, no
-    decimals.
+    today ≤ Period_End (`rentOn` over `useRentPeriods(lease, fleetRow)`, so with no Lease_Periods
+    rows the implicit period's rent is the Leases Monthly_Rent, else the Fleet record's, frontend
+    58952e1), in that period's currency; when no period is in force or its rent is blank: the
+    Leases Monthly_Rent (currency = the lease's Currency, else EUR when the Fleet row has only
+    Monthly_Rent_EUR, else USD); else Fleet Monthly_Rent_USD; else Monthly_Rent_EUR; else "—".
+    Format `en-US` currency, no decimals. A blank rent is never shown as $0.
+  - **Status** (frontend dd62b7c; shown when the asset has a Leases or Fleet row; placed after
+    Monthly rent), worked out from today (`new Date().toISOString().slice(0, 10)`, ISO strings
+    compared):
+    - delivery `dlv` = Leases Delivery_Date, else (when the lease value is null / missing) Fleet
+      Delivery_Date, first 10 characters;
+    - redelivery `rdl` = the latest of Leases Redelivery_Date (else Fleet Redelivery_Date) and
+      every rent-schedule period's end (blanks dropped, sorted, last);
+    - **Active** when `dlv` is set and `dlv ≤ today` and (`rdl` blank or `today ≤ rdl`); else
+      **Inactive**.
+    - Active: label "Active" (text-lg, semibold) after a pulsing green dot: `<span
+      className="relative flex size-2.5" aria-hidden><span className="absolute inline-flex
+      size-full animate-ping rounded-full bg-emerald-400 opacity-75" /><span className="relative
+      inline-flex size-2.5 rounded-full bg-emerald-500" /></span>` (Tailwind `animate-ping`).
+      Inactive: label "Inactive" in `text-muted-foreground`, no dot.
+    - Hover (`title` on the whole Status block): "No delivery date" (no `dlv`); "Not delivered yet
+      (delivery <dlv>)" (today before delivery); "Redelivered on <rdl>" (today after redelivery);
+      else "Between delivery <dlv> and redelivery <rdl, or —>". Dates ISO `YYYY-MM-DD`.
+    - A stored `Status` column (on the Leases row or the Fleet row) is no longer shown.
+- **Other details** (a `dl` grid, 2 columns from `sm`, 4 from `lg`, between the header and the
+  Engines & APU table; shown when not empty): every column of the Leases row, then of the Fleet
+  row, except columns starting "_", blank values (null, "", "NaN") and those in the header or the
+  components table: `Status`, `Lease_ID`, `Tail`, `Asset_ID`, `MSN`, `Manufacture_Date`,
+  `Asset_Kind`, `Leased_Owned`, `Monthly_Rent`, `Monthly_Rent_USD`, `Monthly_Rent_EUR`,
+  `Currency`, `LHENG_ESN`, `RHENG_ESN`, `APU_SN`.
+  - Labels: `Aircraft_Family` / `Asset_Type` → "Aircraft family" (aircraft) or "Type" (engine /
+    APU); `Rent_Escalation_Pct` → "Rent escalation %"; `Owner` → "Owner"; `Lease_Category` →
+    "Lease category"; others = the column name with "_" → space and "Pct" → "%".
+  - Values: columns ending "Date" → first 10 characters; ending "Pct" → "<v>%"; numbers `en-US`;
+    else the text.
+  - The same label with the same value from both rows is shown once; the same label with a
+    different Fleet value is added as "<label> (fleet)".
 - "Engines & APU on this asset" table: Position, Kind, Serial, Type, TSN, CSN, and the as-of date.
 - **Rent schedule** (`RentSchedule`, frontend cb0d8f9; hidden when the asset has no lease):
   - Heading "Rent schedule" with ⓘ: "Each line is the rent from one date to another. A change
     from a date (amendment, step-up, reduced rent until a date) adds a line and keeps the older
     rent for history and past invoices. Example: 200,000 until 28 Feb 2027, then 180,000."
-  - Rows (`useRentPeriods`): the lease's Lease_Periods sorted by Period_No; with none, one row
-    from the Leases header (Delivery_Date → Redelivery_Date, Monthly_Rent, Currency (blank =
-    USD), Reason "Lease").
+  - Rows (`useRentPeriods(lease, fleetRow)`): the lease's Lease_Periods sorted by Period_No; with
+    none, one row from the Leases header (Delivery_Date → Redelivery_Date, Monthly_Rent, Currency,
+    Reason "Lease").
+  - **Rent when the lease has none** (frontend 58952e1): in that single header row, a blank or
+    non-numeric Leases Monthly_Rent is replaced by the Fleet row's `Monthly_Rent_USD`, else
+    `Monthly_Rent_EUR`; the currency is the lease's Currency, else "EUR" when only
+    Monthly_Rent_EUR gave the rent, else "USD"; the Reason is "Fleet record" (when the Fleet rent
+    is used) instead of "Lease". The same rule writes Period 1 when the first step is saved
+    (§B5.8.1).
+  - A blank or non-numeric rent (header or Lease_Periods row) is null and shows "—", never $0
+    (`amt`).
   - Columns: From, Until (`en-GB` "01 Mar 2027", "—" when blank), Monthly rent (right-aligned,
     `en-US` currency, no decimals; currency = the row's, else the lease's, else USD), Escalation
     ("<pct>% <frequency in lower case>", frequency blank = annual; "None" when the % is 0 / blank),
@@ -1476,7 +1559,9 @@ table, Rent schedule, Maintenance compensation).
     (null when blank), esc_freq, reason, notes (null when blank)})` (no currency: it inherits);
     toast "Rent change saved — the forecast uses it from that date"; errors show the API message
     (§B5.8.1).
-- **"Maintenance compensation" chips**, one per Event_ID among the lease's Lease_Events:
+- **"Maintenance compensation" chips** (`<span className="lm-chip px-3 py-1 text-xs">`, rounded
+  pill from the scoped CSS below; frontend 524012e, before it `rounded-md border border-border
+  px-2.5 py-1`), one per Event_ID among the lease's Lease_Events:
   "**<Event_ID>** · <Payment_Type(s), blank = MR, joined "/"> per <Basis of the first row, else
   "?"> · <units>". Units (frontend cb0d8f9; before it a blank Unit_ID showed "all"):
   - the kind = Events.`Unit_Kind` of the first Events row with that Event_ID (case-insensitive),
@@ -1633,6 +1718,51 @@ new rates from a date (the older rate is kept)"). Field labels with a `RATE_HINT
 - Files by kind.
 - Invoice reconciliation, with the approval workflow of Part A §7.1.
 
+**Visual polish** (frontend 524012e; same layout, quieter and more even colours). The page root
+has class `lm`, the filter bar `lm-bar`, the maintenance chips `lm-chip`. Panels are the shared
+`Panel` (`<section className="min-w-0 rounded-xl border border-border bg-card p-4 shadow-soft
+sm:p-5">`, `src/components/ff/ui.tsx`). The CSS appended at the end of `src/styles.css`, scoped to
+`.lm` so other pages are unchanged:
+
+```css
+/* Lease Manager polish — same layout, quieter and more even colours (scoped to .lm) */
+.lm section.rounded-xl,
+.lm .lm-bar {
+  background: linear-gradient(180deg, color-mix(in oklch, var(--card) 96%, white 4%) 0%, var(--card) 140px);
+  border-color: color-mix(in oklch, var(--border) 70%, transparent);
+  box-shadow: 0 1px 0 0 oklch(1 0 0 / 0.04) inset, 0 12px 32px -18px oklch(0 0 0 / 0.6);
+}
+.lm .border-border,
+.lm .border-border\/60 { border-color: color-mix(in oklch, var(--border) 60%, transparent); }
+.lm table tbody tr { transition: background-color 150ms ease; }
+.lm table tbody tr:hover { background-color: color-mix(in oklch, var(--accent) 40%, transparent); }
+.lm [role="tablist"] {
+  background: color-mix(in oklch, var(--card) 85%, transparent);
+  border: 1px solid color-mix(in oklch, var(--border) 60%, transparent);
+}
+.lm [role="tab"] { transition: color 150ms ease, background-color 150ms ease; }
+.lm [role="tab"][data-state="active"] { box-shadow: 0 1px 2px oklch(0 0 0 / 0.35); }
+.lm button, .lm a { transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, opacity 150ms ease; }
+.lm input, .lm select { transition: border-color 150ms ease, box-shadow 150ms ease; }
+.lm input:focus-visible, .lm select:focus-visible {
+  outline: none; border-color: color-mix(in oklch, var(--primary) 60%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--primary) 18%, transparent);
+}
+.lm .num, .lm .text-lg { font-variant-numeric: tabular-nums; }
+.lm .lm-chip {
+  border-radius: 9999px; border: 1px solid color-mix(in oklch, var(--primary) 28%, var(--border));
+  background: color-mix(in oklch, var(--primary) 8%, transparent);
+}
+```
+
+What it does: panels and the filter bar get a soft top-to-bottom gradient (card colour lightened
+4% at the top, plain card from 140px), lighter borders (70% of the border colour) and a deep soft
+shadow; all `border-border` lines are 60% strength; table rows highlight on hover (accent 40%,
+150 ms); the tab list sits on a light card background with a thin border and the active tab has a
+small shadow; buttons, links, inputs and selects fade their colours over 150 ms; inputs and
+selects show a primary-coloured focus ring (3px, 18%); numbers (`.num`, `.text-lg`) use tabular
+figures; chips are pills with a primary-tinted border (28%) and background (8%).
+
 ### B7.6 Hover help (ⓘ InfoTip)
 - **Component** `src/components/ff/InfoTip.tsx`: a small ⓘ (lucide `Info`) after a label, as a
   focusable `span` (`role="img"`, `tabIndex 0`, aria-label "Help: <text>"); a click does nothing
@@ -1772,9 +1902,51 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   it should recreate the app exactly (exact labels, fields, formulas, routes, edge cases, tests).
 - **Rent and rate history** (app rule, backend 6358bfd / frontend cb0d8f9). A rent change is
   entered as a change from a date (Rent schedule), so the older rent is kept; Edit details does
-  not offer the rent. Rate amendments likewise keep the older rate (Amend).
+  not offer the rent. Rate amendments likewise keep the older rate (Amend). A blank rent is "no
+  rent entered" (null, shown "—"), never 0; when the lease has no rent the Fleet record's rent
+  is used and labelled "Fleet record" (backend / frontend v1.5). Rates set for one period follow
+  the rent steps (§B5.8.1).
 
 ## B10. Change log (newest first)
+
+### 2026-12-17 — v1.5 (rent from the Fleet record, period rates follow rent steps, Status from today, Lease Manager polish)
+- **Rent when the lease has none** (§B3.2, §B3.4, §B5.8, §B5.8.1, §B6.3, §B7.5, §B9). Why: a
+  lease with a blank Monthly_Rent showed $0 although the aircraft's Fleet record has the rent.
+  - Backend 259bb3e (`api/db_routes.py`, `_lease_periods`): when the first rent step writes the
+    implicit period out, a blank / non-numeric Leases Monthly_Rent becomes the Fleet row's
+    (`Tail` = Asset_ID) `Monthly_Rent_USD`, else `Monthly_Rent_EUR`; Currency = the lease's, else
+    that column's. Test `test_rent_step_keeps_the_fleet_rent_when_the_lease_has_none`
+    (`tests/store/test_db_routes.py`).
+  - Frontend 58952e1 (`src/components/db/LeaseDetails.tsx`, `src/routes/_authenticated/data-editor.tsx`,
+    `LeaseDetails.test.tsx`): `useRentPeriods(lease, fleetRow)` and `RentSchedule({lease,
+    fleetRow})` use the Fleet rent in the single header row, Reason "Fleet record"; the Overview
+    header Monthly rent follows; blank rents are null (`amt`), shown "—", never $0. Test "uses the
+    fleet record's rent when the lease has none".
+  - Document: new code note in §B5.8 — the forecast's implicit period still reads only the
+    lease's rent (blank = 0, no RENT lines) until a step writes Period 1.
+- **Period-specific rates follow rent steps** (§B3.4, §B5.8.1, §B6.3). Why: a rate set for one
+  period was lost on the new part of a split period and was left on the wrong period when a step
+  was removed. Backend 259bb3e (`api/db_routes.py`, new `_pno`, `_period_rates`): a split
+  period's Lease_Events rows are copied to the new part; a removed period's rows move to the
+  period it joins unless that period has its own row for the event / unit. Test
+  `test_period_rates_follow_rent_steps` ([2, 3] after the split, [2] after the removal). The two
+  v1.4 code notes on this (split and removal) are removed; Rate_History rows are still only
+  shifted, now described in the main text.
+- **Edit details saves the Fleet rent as a number** (§B7.5). Frontend 58952e1 (`LeaseDetails.tsx`):
+  the number pattern is `/(_Pct|_Rent|Monthly_Rent_(USD|EUR)|_Cap|^MSN)$/`. The v1.4 code note
+  (saved as text) is removed.
+- **Overview Status from today** (§B7.5). Why: the stored status did not say whether the asset is
+  on lease today. Frontend dd62b7c (`data-editor.tsx`): Active when Delivery_Date ≤ today ≤
+  redelivery (the later of Redelivery_Date and the last rent period's end), with a pulsing
+  emerald dot (`animate-ping`); else Inactive (muted); hover texts "No delivery date" / "Not
+  delivered yet (delivery …)" / "Redelivered on …" / "Between delivery … and redelivery …". The
+  stored `Status` column is no longer listed in the Overview details.
+- **Lease Manager visual polish** (§B7.5). Frontend 524012e (`data-editor.tsx`, `src/styles.css`):
+  root class `lm`, filter bar `lm-bar`, maintenance chips `lm-chip`; scoped CSS appended to
+  `src/styles.css` (gradient panels, lighter borders, row hover, tab list, focus rings, tabular
+  numbers, pill chips). Same layout.
+- Document: §B7.5 now also describes the Overview "Other details" grid; §B2 test list updated
+  (59 route tests). The v1.4 schema itself was committed with backend 259bb3e.
 
 ### 2026-12-17 — v1.4 (rent schedule, rate years from their escalation date, Amend, claim currency)
 - **Claim check fixes** (§B3.4, §B5.12, §B6.3, §B7.5). Why: the in-month balance and the

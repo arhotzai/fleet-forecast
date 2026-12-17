@@ -483,3 +483,11 @@ def test_rate_card_year_shows_the_rate_from_its_escalation_date():
     rates = c["rows"][0]["rates"]
     assert rates["2026"] == 6000 and rates["2027"] == 6210 and rates["2028"] == 6427.35
     assert c["rate_from"]["2027"] == "2027-07-01" and c["rate_from"]["2026"] == "2026-01-01"
+
+
+def test_blank_lease_rent_uses_the_fleet_record():
+    ds = _ds(Config=_cfg("2024-12-31"), Fleet=[{"Tail": "SX-T1", "Monthly_Rent_USD": 200000}],
+             Leases=[{**LEASE, "Asset_Kind": "AIRCRAFT", "Asset_ID": "SX-T1", "Delivery_Date": "2025-01-01", "Redelivery_Date": "2025-12-31",
+                      "Monthly_Rent": None, "Currency": None}])
+    rent = _lines(fe.run(ds, None), "RENT")
+    assert len(rent) == 12 and set(rent["amount"]) == {200000} and set(rent["currency"]) == {"USD"}

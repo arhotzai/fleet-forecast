@@ -1191,6 +1191,11 @@ def _period_rates(ctx, st, lease_id: str, *, split: int | None = None, removed: 
             move = [{**r, "Period_No": removed - 1} for r in mine if k(r) not in prev]
             if move:
                 _run(st.upsert_records, ctx, {"Lease_Events": move}, "rent-schedule")
+        # rate changes recorded for the removed period now belong to the period it joins
+        rh = [dict(r) for r in _run(st.table_get, ctx, "Rate_History")["rows"]
+              if str(r.get("Lease_ID") or "") == lease_id and _pno(r) == removed]
+        if rh:
+            _run(st.upsert_records, ctx, {"Rate_History": [{**r, "Period_No": removed - 1} for r in rh]}, "rent-schedule")
 
 
 def _write_periods(ctx, st, lease_id: str, per: list, shift_from: int | None, by: int, reload: bool):
