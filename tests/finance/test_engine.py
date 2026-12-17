@@ -491,3 +491,18 @@ def test_blank_lease_rent_uses_the_fleet_record():
                       "Monthly_Rent": None, "Currency": None}])
     rent = _lines(fe.run(ds, None), "RENT")
     assert len(rent) == 12 and set(rent["amount"]) == {200000} and set(rent["currency"]) == {"USD"}
+
+
+def test_all_engines_rate_without_projection_uses_installed_engines_minus_own_rate():
+    ds = _ds(Config=_cfg("2024-12-31", without_util="No"),
+             Fleet=[{"Tail": "SX-T1", "Aircraft_Family": "A320ceo", "LHENG_ESN": "E1", "RHENG_ESN": "E2"}],
+             Events=[{"Unit_Kind": "ENGINE", "Unit_Type": "V2500", "Event_ID": "PRSV"}],
+             Utilization=[{"Unit_ID": "E1", "Annual_FH": 1200, "Annual_FC": 600}, {"Unit_ID": "E2", "Annual_FH": 1200, "Annual_FC": 600}],
+             Leases=[{**LEASE, "Asset_Kind": "AIRCRAFT", "Asset_ID": "SX-T1", "Delivery_Date": "2025-01-01", "Redelivery_Date": "2025-12-31"}],
+             Lease_Events=[{"Lease_ID": "L1", "Event_ID": "PRSV", "Payment_Type": "MR", "Method": "FLAT", "Basis": "FH", "Rate": 100},
+                           {"Lease_ID": "L1", "Event_ID": "PRSV", "Unit_ID": "E1", "Payment_Type": "MR", "Method": "FLAT", "Basis": "FH", "Rate": 120}])
+    dates = list(pd.date_range("2024-12-31", periods=14, freq="ME"))
+    df = fe.run(ds, SimpleNamespace(events=pd.DataFrame(), unit_series=[], dates=dates))
+    acc = _lines(df, "MR_ACCRUAL")
+    assert set(acc["unit_id"].astype(str)) == {"E1", "E2"}           # never the airframe
+    assert set(acc[acc["unit_id"] == "E2"]["rate"]) == {100} and set(acc[acc["unit_id"] == "E1"]["rate"]) == {120}

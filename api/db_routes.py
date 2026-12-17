@@ -1104,6 +1104,9 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
                 sub = ll[ll["event_id"].astype(str) == it["event_id"]]
                 if it["unit_id"]:
                     sub = sub[sub["unit_id"].astype(str) == it["unit_id"]]
+                else:      # the all-units rate: not the units shown on their own rate's line
+                    own = {x["unit_id"] for x in items.values() if x["event_id"] == it["event_id"] and x["unit_id"]}
+                    sub = sub[~sub["unit_id"].astype(str).isin(own)]
                 for uid, g in sub.groupby(sub["unit_id"].astype(str)):
                     b = g[(g["type"] == "MR_BALANCE") & (pd.to_datetime(g["month"]) <= (at if at is not None else today))]
                     if last_invoice:

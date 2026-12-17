@@ -430,7 +430,20 @@ def _pool_visits(ctx, lease, uid, ids) -> dict:
     return out
 
 
-def _units_for(lev, lease, proj, issues) -> list[str]:
+def _event_kind(ctx, eid: str) -> str:
+    """Unit_Kind of an event (Events sheet), '' when unknown."""
+    if ctx is None:
+        return ""
+    if not hasattr(ctx, "_ev_kind"):
+        ctx._ev_kind = {}
+        ev = ctx.ds.get("Events") if getattr(ctx, "ds", None) is not None else None
+        if ev is not None and not ev.empty and "Event_ID" in ev.columns and "Unit_Kind" in ev.columns:
+            for _, r in ev.iterrows():
+                ctx._ev_kind.setdefault(str(r["Event_ID"]).strip().upper(), str(r["Unit_Kind"] or "").strip().upper())
+    return ctx._ev_kind.get(eid.upper(), "")
+
+
+def _units_for(lev, lease, proj, issues, ctx=None) -> list[str]:
     if lev["unit_id"]:
         return [lev["unit_id"]]
     if lease["asset_kind"] != "AIRCRAFT":
@@ -446,6 +459,18 @@ def _units_for(lev, lease, proj, issues) -> list[str]:
         if sid == eid or (eid.upper() == "LLP" and sid.startswith("LLP_")):
             if s["unit_id"] not in found:
                 found.append(s["unit_id"])
+    if not found and ctx is not None:
+        # nothing projected for this event: the units of the event's kind installed on the aircraft
+        k = _event_kind(ctx, eid)
+        if k == "ENGINE":
+            found = list(ctx.engines_on.get(tail, []))
+        elif k == "APU":
+            fl = ctx.ds.get("Fleet")
+            if fl is not None and not fl.empty and "APU_SN" in fl.columns and "Tail" in fl.columns:
+                found = [str(v).strip() for v in fl.loc[fl["Tail"].astype(str).str.strip() == tail, "APU_SN"] if pd.notna(v) and str(v).strip()][:1]
+        if found:
+            issues.append(("INFO", f"Lease {lease['lease_id']} event {eid}: not projected on {tail} — "
+                                   f"charged on the installed {k.lower()} unit(s) {', '.join(found)}."))
     if not found:
         found = [tail]
         if proj is not None:
@@ -1267,7 +1292,7 @@ def run_full(ds, proj, use_ledger: bool = True) -> FinanceResult:
                                                "projection for a contract-only asset."))
                     continue
                 try:
-                    units = _units_for(lev, lease, proj, issues)
+                    units = _units_for(lev, lease, proj, issues, ctx)
                     if not lev["unit_id"]:
                         # an engine with its own rate for this event (Unit_ID set) uses that rate only
                         own = {k[1] for k, _g in groups if k[0] == lev["event_id"] and k[2] == lev["payment_type"] and k[1]}
