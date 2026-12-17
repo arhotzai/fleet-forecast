@@ -1,6 +1,6 @@
 # FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
 
-Version: v1.8 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+Version: v1.9 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
 downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 added the TAT
 round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
 overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
@@ -22,9 +22,14 @@ the installed engines / APU of the event's kind, §B5.4), the Reserves all-units
 units with their own item (§B6.3), the all-units row naming its serials (§B7.5) and the test of
 the amended-rate escalation (§B5.3); v1.8 adds the reserve-balance form that edits the latest
 entered balance, lists every entry ("used" / "history") with remove, and offers "Add as a newer
-statement" (§B7.5).
-It covers both repositories up to backend `c925f24` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and
-frontend `e906052` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
+statement" (§B7.5); v1.9 adds the Event_Costs sheet (shop-visit cost per unit kind / type /
+event with a yearly escalation, §B3.2, §B5.14, migration `20261217000100_event_costs.sql` not yet
+run on the live database), its use in MR claims after Event_History and the lease's own cost
+(§B5.4), the My Database Events tab with the sub-tabs "Events" / "Event costs" (§B7.4, §B7.6), the
+Postgres table names written as the code builds them (§B3.1), and the planned Cash Flows rebuild
+and Invoice Controlling tab (§B12, not built yet).
+It covers both repositories up to backend `d33fa97` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and
+frontend `0faff31` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
 
 How this document is built:
 - **Part A** is the approved data-platform schema v0.2 of 2026-12-07, kept word for word. It holds
@@ -364,10 +369,12 @@ work is pushed and when migrations run on the live database. The live database h
 workbook, documents, erase and storage migrations. These later migrations must be run by the user:
 - `20261213000100_provisions.sql`: Unit_Movements, Lease_Provisions
 - `20261215000100_llp_catalog.sql`: LLP_Catalog, Thrust_Map
-- `20261217000100_event_costs.sql`: Event_Costs
+- `20261217000100_event_costs.sql`: Event_Costs (added 2026-12-17, backend d33fa97; not run on
+  the live database yet — awaiting the user's approval)
 
 Until a migration has run, those tables read as empty, and saving to them returns a message that
-names the migration file.
+names the migration file: "<Sheet> needs a one-time database update: run
+supabase/migrations/<file> in the Supabase SQL editor." (`supabase_store.py`, `schema.LATER_TABLES`).
 
 ## B2. Architecture, repositories, running locally, tests
 
@@ -391,6 +398,8 @@ fleet-forecast-ui (React SPA, Vercel)  ──HTTPS + user's Supabase JWT──�
   - `engine.py`: the cash-flow engine
   - `provisions.py`
   - `rates_view.py`: rate cards by year (each year's rate from its escalation date, §B5.13)
+  - `event_costs.py`: the Event_Costs lookup (row active in the visit year, escalation to the
+    cent; §B5.14)
   - `reconcile.py`: invoice reconciliation
   - `claim_check.py`: claim checks (Max claimable, warnings C1–C8; reads only, §B5.12)
   - `methods/`: the self-registering method registry ("puzzle pieces")
@@ -407,8 +416,13 @@ fleet-forecast-ui (React SPA, Vercel)  ──HTTPS + user's Supabase JWT──�
 - `scripts/build_test_database.py` and `scripts/build_release_files.py`: these write
   `assets/FLEET_FORECAST_TEST_DATABASE.xlsx`, `assets/FLEET_FORECAST_TEMPLATE.xlsx` and
   `assets/FLEET_FORECAST_OVERVIEW.pptx` (the deck comes from `docs/guide/build_deck.js`).
-  `assets/SAMPLE_fleet_database.xlsx` is a pytest fixture only.
+  `assets/SAMPLE_fleet_database.xlsx` is a pytest fixture only. Since d33fa97 both scripts know
+  the Event_Costs sheet (template tab "1 · Set-up" after Events; test-database rows §B5.14), but
+  the committed `.xlsx` files (last built 2026-12-08) do not have it yet: they get it when the
+  scripts are run again.
 - `docs/finance/*.md`: the analyst specs. Each one's worked example is a test.
+  `docs/finance/CASHFLOW_INVOICE_PLAN.md` and `docs/finance/specs/cashflow_by_asset.md` are the
+  approved plan and spec for work not built yet (§B12).
 
 **Frontend `~/fleet-forecast-ui`** (TypeScript, React 19, TanStack Start / Router, TanStack Query,
 Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
@@ -418,6 +432,8 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   `RateTableWizard` ("Add a rate"), `ExportMenu` (CSV / Excel / PNG on every table), the assistant
   panel and `DatabaseSettings`. `src/components/db/LeaseDetails.tsx` holds the Lease overview's
   `EditDetails`, `RentSchedule`, `useRentPeriods` and `rentOn` (§B7.5).
+  `src/components/db/SheetParts.tsx` holds `SheetParts` (sub-tabs over SheetEditors) and
+  `PART_NOTE` (§B7.4).
 
 **Run locally.**
 - Backend:
@@ -447,6 +463,10 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
     reimbursement, lessor contribution
   - `tests/finance/test_provisions.py`
   - `tests/finance/test_claim_check.py`: the claim checks (review worked example, C4–C8)
+  - `tests/finance/test_event_costs.py`: the Event_Costs lookup and the claim-cost order
+    (examples in §B5.14)
+  - `tests/store/test_event_costs_store.py`: Event_Costs as a stored table (Excel round trip on
+    SQLite and Supabase, registry, pick-list, numbers typed as text, missing-table rule)
   - `tests/store/test_db_routes.py`: 59 route tests, including the uploads, the LLP
     catalogue / registry / thrust / proration, deleting a rate, the claim check route
     (`test_claim_check_route`) and the rent steps (`test_rent_steps_keep_history_and_shift_periods`,
@@ -460,7 +480,11 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   Balance to "410,000" the list still shows "used", and "Add as a newer statement" calls
   `dbAddRow` with `{sheet: "MR_Opening_Balances", row: {Event_ID: "PRSV", As_Of_Date:
   "2026-12-01", Balance: 410000}}`),
-  `src/components/db/LlpRegistry.test.ts` (hover lookup) and
+  `src/components/db/LlpRegistry.test.ts` (hover lookup),
+  `src/components/db/SheetParts.test.tsx` (Events sub-tabs: opens on "Events", "Event costs"
+  shows its note and rows, a load error shows the backend's message as an alert, Event_Costs is
+  never its own chip; every Event_Costs hint has "Example:", is under 160 characters and avoids
+  the banned word of §B9; the hints show in the table header) and
   `src/components/db/LeaseDetails.test.tsx` (rent schedule: lists $200,000 and $180,000; "Rent
   changes from a date" → Rent from 2029-01-01, New monthly rent "210,000" → Save calls
   `api.rentStep("3714", {date: "2029-01-01", rent: 210000, reason: "Amendment", …})`; with no
@@ -472,7 +496,10 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 
 ### B3.1 Storage rules
 - One spec per sheet in `store/schema.py`. A sheet's Postgres table is `wb_` + its name in lower
-  case with the underscores removed. For example, `Lease_Events` → `wb_leaseevents`.
+  case with leading / trailing underscores stripped (`"wb_" + name.strip("_").lower()`); inner
+  underscores stay. For example, `Lease_Events` → `wb_lease_events`, `_Lists` → `wb_lists`,
+  `Event_Costs` → `wb_event_costs`. (Before v1.9 this document wrote the names without the inner
+  underscores, e.g. `wb_leaseevents`; the code and the migrations have always kept them.)
 - Each `wb_*` row has `tenant_id`, then one text column `k_<col>` per key column (the primary key is
   `tenant_id` + the keys), then `row_no` (keeps the Excel order), `data jsonb` (every column,
   including user-added ones) and `updated_at`.
@@ -485,6 +512,12 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   layout.
 - `tenants.last_updated_at` is "the date of the latest update" shown in the app.
 - Positional sheets (`Settings`, `_Lists`) are keyed by `_Row`.
+- **Numeric columns** (`schema.NUMERIC_COLUMNS`, backend d33fa97; today only Event_Costs: Cost,
+  Cost_Year, Escalation_Pct, Active_From_Year). A value typed as text in the Data editor (add /
+  edit row) is stored as a number: commas removed, `float(...)`, kept as an integer when whole
+  (`"2027"` → 2027, `"1,250,000.50"` → 1250000.5); text that is not a number stays text. Other
+  sheets take the type from their existing cells. `GET /db/table/{sheet}` returns
+  `numeric: [sorted column names]` for such sheets.
 - Ignored on upload: `Instructions`, `Financial_Scenarios`, `Financial_Rules`, `MR_Rates`,
   `SV_Cost_Matrix`, `EOL_Terms`, `Financial_Params`. The `Documents` sheet is listing-only (the
   files live in storage).
@@ -494,40 +527,55 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 | Sheet (table) | Key | Columns | Meaning / allowed values |
 |---|---|---|---|
 | Config (wb_config) | Setting | Setting, Value, Notes | One setting per row. `As_Of_Date`: the snapshot date. Blank means today; the engine uses its month end. `LLP_Prorate_By_Aircraft`: Yes/No, default off (§B4.6). `MR_Without_Utilisation`: Yes keeps MONTH-basis MR accruing in months without utilisation; default off. |
-| Unit_Types (wb_unittypes) | Unit_Kind, Unit_Type | Unit_Kind, Unit_Type, LLP_Driver, LLP_Link_To_Event, LLP_Soft_Threshold_Years, Notes | `LLP_Driver` FC / FH / NONE. `LLP_Link_To_Event` is chosen from that unit type's events, and together with `LLP_Soft_Threshold_Years` it soft-bundles LLPs with that event. |
+| Unit_Types (wb_unit_types) | Unit_Kind, Unit_Type | Unit_Kind, Unit_Type, LLP_Driver, LLP_Link_To_Event, LLP_Soft_Threshold_Years, Notes | `LLP_Driver` FC / FH / NONE. `LLP_Link_To_Event` is chosen from that unit type's events, and together with `LLP_Soft_Threshold_Years` it soft-bundles LLPs with that event. |
 | Events (wb_events) | Unit_Kind, Unit_Type, Event_ID | Unit_Kind, Unit_Type, Event_ID, Event_Name, Driver, Hard_Limit, Soft_Threshold_Years, Workscope_Class, TAT_Days (+ read: Redelivery_Min_Remaining, legacy Redelivery_Min_Life_Years) | `Driver` FH / FC / CALENDAR_MONTHS / APU hours (`APUH`, `APU_HR`, `APU_HOURS`, `APU_HRS`), always a pick-list. `_Lists.Driver` replaces the built-in list. `Hard_Limit` is in the driver's unit. `TAT_Days`: turnaround time in days, from the start of the shop visit until the unit is back in service; blank (or negative) = none; rounded to whole days (§B4.9). No migration needed: the column lives in `data jsonb`. |
-| Event_Costs (wb_event_costs) — migration 20261217000100 | Unit_Kind, Unit_Type, Event_ID, Active_From_Year | Unit_Kind, Unit_Type, Event_ID, Cost, Currency, Cost_Year, Escalation_Pct, Active_From_Year, Notes | Cost of a shop visit. For a visit in year Y the row with the largest `Active_From_Year` ≤ Y applies (older rows are the history; none active = no cost). Cost in Y = `Cost` × (1 + `Escalation_Pct`/100)^(Y − `Cost_Year`), exact, rounded half-up to the cent; `Cost_Year` blank = `Active_From_Year`. Blank `Unit_Type` = every type of that kind; a row for the exact type wins. MR claims take the visit cost from Event_History, else the lease's Params `event_cost`, else this table (`financial/event_costs.py`). Numbers typed in the Data editor are stored as numbers; `Event_ID` pick-list = the Events sheet. |
-| Event_Links (wb_eventlinks) | Unit_Type, Source_Event, Target_Event | Unit_Type, Source_Event, Target_Event, Link_Type | `Link_Type` HARD (default) / SOFT. |
+| Event_Costs (wb_event_costs) — migration 20261217000100 (not run on the live database yet) | Unit_Kind, Unit_Type, Event_ID, Active_From_Year | Unit_Kind, Unit_Type, Event_ID, Cost, Currency, Cost_Year, Escalation_Pct, Active_From_Year, Notes | Cost of one shop visit per unit kind / type / event, with a yearly escalation. Group "status". For a visit in year Y the row with the largest `Active_From_Year` ≤ Y applies (older rows are the history; none active = no cost). Cost in Y = `Cost` × (1 + `Escalation_Pct`/100)^(Y − `Cost_Year`), exact, rounded half-up to the cent; `Cost_Year` blank = `Active_From_Year`. Blank `Unit_Type` = every type of that kind; an active row for the exact type wins. MR claims take the visit cost from Event_History, else the lease's Params `event_cost`, else this table (§B5.4, §B5.14). Numeric columns (§B3.1): Cost, Cost_Year, Escalation_Pct, Active_From_Year. Field details below the table. |
+| Event_Links (wb_event_links) | Unit_Type, Source_Event, Target_Event | Unit_Type, Source_Event, Target_Event, Link_Type | `Link_Type` HARD (default) / SOFT. |
 | Fleet (wb_fleet) | Tail | Tail, Aircraft_Family, MSN, Manufacture_Date, Operator, Owner, Leased_Owned, Status, Delivery_Date, Redelivery_Date, Extension_Date, LHENG_ESN, RHENG_ESN, APU_SN, Rent_Type, Monthly_Rent_USD, Monthly_Rent_EUR, Lease_Category, Asset_Kind | One row per asset. `Asset_Kind` is Aircraft / Spare Engine / APU; any spelling is accepted (AIRCRAFT, ENGINE…). A spare engine / APU row uses `Tail` = its serial. `Status` ACTIVE / SPARE, for spares only. `Leased_Owned` Leased / Owned. `Rent_Type` is FIXED / POWER BY FH / POWER BY DAY / POWER BY FC; owned assets have none. `Lease_Category` is never an entity name. `Monthly_Rent_USD`, else `Monthly_Rent_EUR`, is the lease rent when the lease's `Monthly_Rent` is blank (forecast RENT lines §B5.8; Rent schedule and Overview header §B7.5; Period 1 written by the first rent step §B5.8.1). |
 | Components (wb_components) | Component_ID | Component_ID, Unit_Kind, Unit_Type, Installed_On_Tail, Position | Propellers, landing gear and spare units. `Position` SPARE means a spare. |
 | Utilization (wb_utilization) | Unit_ID | Unit_ID, Unit_Kind, Annual_FH, Annual_FC, FH_FC_Ratio, Annual_Evolution_Pct, Min_Annual_FH, Max_Annual_FH, AOG_Lead_In_Months, Annual_APU_Hours, APU_Hours_Per_FH, Jan…Dec | Forward utilisation assumptions. The month columns hold the seasonal split. |
-| LLP_Registry (wb_llpregistry) | Unit_ID, LLP_PN, LLP_SN | Unit_ID, Unit_Kind, LLP_PN, LLP_SN, Description, Counter, Limit_Cycles, ToGo, SLSV, Expected_Date | Installed LLPs per engine / APU. `SLSV` = cycles used (CSN). `Limit_Cycles` blank means the limit comes from the LLP catalogue. |
-| LLP_Catalog (wb_llpcatalog) — migration 20261215000100 | Engine_Type, LLP_PN, Thrust | Engine_Type, LLP_PN, Thrust, Description, Life_Limit_Cycles, Catalog_Price, Currency, Price_Year, Price_History, Manufacturer, Notes | Manufacturer limits and prices. `Thrust` is normalised (27K, 33K, 24.5K); blank means any thrust. `Price_History` is JSON `{"2025": 500000, "2026": 520000}`. `Price_Year` / `Catalog_Price` hold the latest year. |
-| Thrust_Map (wb_thrustmap) — migration 20261215000100 | Aircraft_Type, Engine_Type | Aircraft_Type, Engine_Type, Thrust, Notes | Aircraft type → thrust its engines run at. Blank `Engine_Type` means any engine. |
-| Unit_Status (wb_unitstatus) | Unit_ID, Event_ID | Unit_ID, Event_ID, Driver, SLSV_FH, SLSV_FC, SLSV_Months, SLSV_APUH, TSN, CSN, TSN_CSN_As_Of, Last_SV_Date, TSN_At_LSV, CSN_At_LSV, WS_Type, Redelivery_Min_Remaining, Redelivery_Min_Life_Years | Since-last-shop-visit counters per unit and event. A per-unit `Driver` overrides the Events driver. Can be derived from Event_History (§B4.8). |
+| LLP_Registry (wb_llp_registry) | Unit_ID, LLP_PN, LLP_SN | Unit_ID, Unit_Kind, LLP_PN, LLP_SN, Description, Counter, Limit_Cycles, ToGo, SLSV, Expected_Date | Installed LLPs per engine / APU. `SLSV` = cycles used (CSN). `Limit_Cycles` blank means the limit comes from the LLP catalogue. |
+| LLP_Catalog (wb_llp_catalog) — migration 20261215000100 | Engine_Type, LLP_PN, Thrust | Engine_Type, LLP_PN, Thrust, Description, Life_Limit_Cycles, Catalog_Price, Currency, Price_Year, Price_History, Manufacturer, Notes | Manufacturer limits and prices. `Thrust` is normalised (27K, 33K, 24.5K); blank means any thrust. `Price_History` is JSON `{"2025": 500000, "2026": 520000}`. `Price_Year` / `Catalog_Price` hold the latest year. |
+| Thrust_Map (wb_thrust_map) — migration 20261215000100 | Aircraft_Type, Engine_Type | Aircraft_Type, Engine_Type, Thrust, Notes | Aircraft type → thrust its engines run at. Blank `Engine_Type` means any engine. |
+| Unit_Status (wb_unit_status) | Unit_ID, Event_ID | Unit_ID, Event_ID, Driver, SLSV_FH, SLSV_FC, SLSV_Months, SLSV_APUH, TSN, CSN, TSN_CSN_As_Of, Last_SV_Date, TSN_At_LSV, CSN_At_LSV, WS_Type, Redelivery_Min_Remaining, Redelivery_Min_Life_Years | Since-last-shop-visit counters per unit and event. A per-unit `Driver` overrides the Events driver. Can be derived from Event_History (§B4.8). |
 | Settings, _Lists | _Row (positional) | free | `_Lists` columns feed the dropdowns: UnitKind, Driver, LinkType, WorkscopeClass, AircraftStatus, LeasedOwned, Position, RentType. Dropdowns always take the user's own values first; the built-in lists are fallbacks only. |
+
+**Event_Costs fields** (as the code reads them, `financial/event_costs.py`; the planned spec
+`cashflow_by_asset.md` §1.1 differs in places, noted in §B5.14):
+
+| Column | Type / unit | Blank means | Rule |
+|---|---|---|---|
+| Unit_Kind | text, pick-list `_Lists.UnitKind` when set | row never matches | Compared trimmed, upper case, spaces → `_`; `AIRCRAFT` is read as `AIRFRAME`. Key. |
+| Unit_Type | text | every type of that kind | Compared trimmed, upper case. Key (stored as `''` when blank). |
+| Event_ID | text, pick-list = the tenant's Events `Event_ID` values (unique, in sheet order) | row never matches | Compared trimmed, upper case. Key. |
+| Cost | number, money in `Currency`, in `Cost_Year` money | row skipped | Text with thousands commas is read (`"5,000,000"`). |
+| Currency | text (ISO) | no currency (`''`): taken as the reserve's own, no warning | Upper-cased. |
+| Cost_Year | integer year | = `Active_From_Year`; both blank = no escalation | Float values are truncated to int. |
+| Escalation_Pct | % per year, compounding by whole calendar years | 0 | −100 % with a negative exponent gives no cost. |
+| Active_From_Year | integer year | applies from the start (oldest possible row) | Key (stored as `''` when blank). |
+| Notes | free text | — | e.g. the quote it comes from. |
 
 ### B3.3 History sheets
 
 | Sheet (table) | Key | Columns | Meaning |
 |---|---|---|---|
-| Historic_Utilization (wb_historicutilization) | Tail, Year, Month | Tail, Month, Year, FHs, FCs, Unit_Kind, Period_From, Period_To, TSN, CSN | Actual FH/FC per month. `Tail` = aircraft tail or unit serial. TSN/CSN are at the end of the reported period. |
-| Event_History (wb_eventhistory) | Unit_ID, Event_ID, Event_Date | Unit_ID, Event_ID, Event_Date, TSN_At_Event, CSN_At_Event, Workscope, Shop, Cost, Currency, Notes | Past shop visits. `Cost` is the actual cost, used for lesser-of-cost and LLP claims. |
+| Historic_Utilization (wb_historic_utilization) | Tail, Year, Month | Tail, Month, Year, FHs, FCs, Unit_Kind, Period_From, Period_To, TSN, CSN | Actual FH/FC per month. `Tail` = aircraft tail or unit serial. TSN/CSN are at the end of the reported period. |
+| Event_History (wb_event_history) | Unit_ID, Event_ID, Event_Date | Unit_ID, Event_ID, Event_Date, TSN_At_Event, CSN_At_Event, Workscope, Shop, Cost, Currency, Notes | Past shop visits. `Cost` is the actual cost, used for lesser-of-cost and LLP claims. |
 | Derate (wb_derate) | Unit_ID, Year, Month | Unit_ID, Year, Month, Derate_Pct, Assumed_Derate_Pct | Engine derate % per month (actual, or assumed). |
-| Unit_Movements (wb_unitmovements) — migration 20261213000100 | Unit_ID, Installed_Date | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes, Part_No, Installed_TSN, Installed_CSN, Removed_TSN, Removed_CSN | On-wing periods of engines / APUs. `Position` is LH / RH / APU (1/L/Left → LH, 2/R/Right → RH). A blank `Removed_Date` means still on wing. |
+| Unit_Movements (wb_unit_movements) — migration 20261213000100 | Unit_ID, Installed_Date | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes, Part_No, Installed_TSN, Installed_CSN, Removed_TSN, Removed_CSN | On-wing periods of engines / APUs. `Position` is LH / RH / APU (1/L/Left → LH, 2/R/Right → RH). A blank `Removed_Date` means still on wing. |
 
 ### B3.4 Contract sheets
 
 | Sheet (table) | Key | Columns | Meaning / allowed values |
 |---|---|---|---|
 | Leases (wb_leases) | Lease_ID | Lease_ID, Asset_Kind, Asset_ID, Asset_Type, Lessor, Leased_Owned, Delivery_Date, Redelivery_Date, Currency, Monthly_Rent, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Notes | One lease per asset. `Asset_Kind` AIRCRAFT / ENGINE / APU. `Asset_ID` = tail for aircraft, serial for engine / APU. New aircraft leases get `Lease_ID` = the tail code after the dash (SX-DVS → DVS), and engines / APUs get the serial. Owned leases produce no lines. `Monthly_Rent` blank (or not a number) = no rent entered: the forecast, the Rent schedule and the Overview use the Fleet record's rent (`Tail` = Asset_ID; Monthly_Rent_USD, else Monthly_Rent_EUR), else none (§B5.8). `Currency` blank = that Fleet column's currency, else USD. |
-| Lease_Periods (wb_leaseperiods) | Lease_ID, Period_No | Lease_ID, Period_No, Period_Start, Period_End, Monthly_Rent, Currency, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Reason, Notes | `Reason` Original / Extension / Amendment. With no rows, one implicit period runs from Delivery_Date to Redelivery_Date with the lease's rent (blank lease rent: the Fleet record's Monthly_Rent_USD, else Monthly_Rent_EUR — in the forecast §B5.8, the Rent schedule and when a rent step writes Period 1). A blank Monthly_Rent is "no rent" (null), never 0; in the forecast a period row with a blank rent takes the lease's rent (after the Fleet fallback). The rows drive the RENT lines (§B5.8). The Lease overview's Rent schedule writes them through the rent-step routes (§B5.8.1): the first step writes the implicit period out as Period 1 (Reason "Original"), each step splits the period containing its date, and periods are renumbered 1…n in date order. `Rent_Escalation_Pct` blank = no escalation in that period. |
-| Lease_Events (wb_leaseevents) | Lease_ID, Event_ID, Unit_ID, Period_No | Lease_ID, Event_ID, Unit_ID, Payment_Type, Method, Basis, Rate, Rate_Table_ID, Rate_Start_Date, Escalation_Pct, Escalation_Date, Escalation_Frequency, Reimbursable, Reimbursement_Cap, Delivery_Condition, EOL_Direction, Adjustment_Method, Adjustment_Date, Params, Period_No, Currency | One rate. `Payment_Type` MR / EOL. `Method`: §B5.2. `Basis` FH / FC / MONTH / APU_HR. Blank `Unit_ID` means every unit carrying the event on the asset. `Currency` is the rate's own currency (blank = the lease currency). `Reimbursable` Yes (blank = Yes) / No. `EOL_Direction` MIRROR / ONE_WAY. `Adjustment_Method` ANNUAL_TRUE_UP or blank. `Params`: JSON, §B3.7. `Period_No` blank = the row governs every lease period; a number = only that period (its own row first, else the blank row; a period with neither gets no MR / EOL). Rent steps shift these numbers, copy a split period's rows to its new part and move a removed period's rows to the period it joins (§B5.8.1). |
-| Rate_History (wb_ratehistory) | Lease_ID, Event_ID, Unit_ID, Effective_From | Lease_ID, Event_ID, Unit_ID, Effective_From, Period_No, Rate, Rate_Table_ID, Basis, Currency, Escalation_Frequency, Reason, Source, Notes | Dated rates and tables. `Reason` Contract / Escalation / True-up / Amendment. `Source` Invoice / Letter / Calculated. Notes "Applied rate" marks the applied (billed) rate of a reconciliation year. `Period_No` blank = every period; a row numbered for a period follows the rent steps (§B5.8.1). `Escalation_Frequency` blank = the Lease_Events row's. An Amend row (§B7.5) has blank Period_No and Escalation_Frequency, so it escalates with the Lease_Events row's %, frequency and anniversary dates (§B5.3). |
-| Rate_Tables (wb_ratetables) | Rate_Table_ID, Ratio, Derate | Rate_Table_ID, Ratio, Derate, Derate_To, Rate | Rate matrices. `Ratio` = FH/FC. `Derate` % (and `Derate_To` for bands). Table IDs written by the app: `<Lease_ID>-<Event_ID>[-<Unit_ID>]-<year>`. |
-| MR_Opening_Balances (wb_mropeningbalances) | Lease_ID, Event_ID, Unit_ID, As_Of_Date | Lease_ID, Event_ID, Unit_ID, As_Of_Date, Balance, Currency, Notes | Reserve balance on a date. The reserve continues from the next day. Rows entered with a rate carry Notes "Entered with the rate". |
-| MR_Ledger (wb_mrledger) | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference, Amount, Currency, Notes | `Type` Accrual / Payment / Claim / Reimbursement / Adjustment. Claims entered on Reserves & claims are `Claim` rows with a positive `Amount`, `Reference` (typed, else `CLAIM-<date>`) and `Currency` = the form's Currency field upper-cased (blank = null = the lease currency; frontend 1051b48). |
-| Lease_Provisions (wb_leaseprovisions) — migration 20261213000100 | Lease_ID, Provision_ID | Lease_ID, Provision_ID, Type, Start_Date, End_Date, Params, Notes | `Type` RENT_REDUCTION ("Rent reduction — spare engine / APU installed") / OTHER ("Other provision"). `Provision_ID` = `RR-` or `SP-` + a base-36 time stamp. `Params`: §B3.7. |
+| Lease_Periods (wb_lease_periods) | Lease_ID, Period_No | Lease_ID, Period_No, Period_Start, Period_End, Monthly_Rent, Currency, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Reason, Notes | `Reason` Original / Extension / Amendment. With no rows, one implicit period runs from Delivery_Date to Redelivery_Date with the lease's rent (blank lease rent: the Fleet record's Monthly_Rent_USD, else Monthly_Rent_EUR — in the forecast §B5.8, the Rent schedule and when a rent step writes Period 1). A blank Monthly_Rent is "no rent" (null), never 0; in the forecast a period row with a blank rent takes the lease's rent (after the Fleet fallback). The rows drive the RENT lines (§B5.8). The Lease overview's Rent schedule writes them through the rent-step routes (§B5.8.1): the first step writes the implicit period out as Period 1 (Reason "Original"), each step splits the period containing its date, and periods are renumbered 1…n in date order. `Rent_Escalation_Pct` blank = no escalation in that period. |
+| Lease_Events (wb_lease_events) | Lease_ID, Event_ID, Unit_ID, Period_No | Lease_ID, Event_ID, Unit_ID, Payment_Type, Method, Basis, Rate, Rate_Table_ID, Rate_Start_Date, Escalation_Pct, Escalation_Date, Escalation_Frequency, Reimbursable, Reimbursement_Cap, Delivery_Condition, EOL_Direction, Adjustment_Method, Adjustment_Date, Params, Period_No, Currency | One rate. `Payment_Type` MR / EOL. `Method`: §B5.2. `Basis` FH / FC / MONTH / APU_HR. Blank `Unit_ID` means every unit carrying the event on the asset. `Currency` is the rate's own currency (blank = the lease currency). `Reimbursable` Yes (blank = Yes) / No. `EOL_Direction` MIRROR / ONE_WAY. `Adjustment_Method` ANNUAL_TRUE_UP or blank. `Params`: JSON, §B3.7. `Period_No` blank = the row governs every lease period; a number = only that period (its own row first, else the blank row; a period with neither gets no MR / EOL). Rent steps shift these numbers, copy a split period's rows to its new part and move a removed period's rows to the period it joins (§B5.8.1). |
+| Rate_History (wb_rate_history) | Lease_ID, Event_ID, Unit_ID, Effective_From | Lease_ID, Event_ID, Unit_ID, Effective_From, Period_No, Rate, Rate_Table_ID, Basis, Currency, Escalation_Frequency, Reason, Source, Notes | Dated rates and tables. `Reason` Contract / Escalation / True-up / Amendment. `Source` Invoice / Letter / Calculated. Notes "Applied rate" marks the applied (billed) rate of a reconciliation year. `Period_No` blank = every period; a row numbered for a period follows the rent steps (§B5.8.1). `Escalation_Frequency` blank = the Lease_Events row's. An Amend row (§B7.5) has blank Period_No and Escalation_Frequency, so it escalates with the Lease_Events row's %, frequency and anniversary dates (§B5.3). |
+| Rate_Tables (wb_rate_tables) | Rate_Table_ID, Ratio, Derate | Rate_Table_ID, Ratio, Derate, Derate_To, Rate | Rate matrices. `Ratio` = FH/FC. `Derate` % (and `Derate_To` for bands). Table IDs written by the app: `<Lease_ID>-<Event_ID>[-<Unit_ID>]-<year>`. |
+| MR_Opening_Balances (wb_mr_opening_balances) | Lease_ID, Event_ID, Unit_ID, As_Of_Date | Lease_ID, Event_ID, Unit_ID, As_Of_Date, Balance, Currency, Notes | Reserve balance on a date. The reserve continues from the next day. Rows entered with a rate carry Notes "Entered with the rate". |
+| MR_Ledger (wb_mr_ledger) | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference, Amount, Currency, Notes | `Type` Accrual / Payment / Claim / Reimbursement / Adjustment. Claims entered on Reserves & claims are `Claim` rows with a positive `Amount`, `Reference` (typed, else `CLAIM-<date>`) and `Currency` = the form's Currency field upper-cased (blank = null = the lease currency; frontend 1051b48). |
+| Lease_Provisions (wb_lease_provisions) — migration 20261213000100 | Lease_ID, Provision_ID | Lease_ID, Provision_ID, Type, Start_Date, End_Date, Params, Notes | `Type` RENT_REDUCTION ("Rent reduction — spare engine / APU installed") / OTHER ("Other provision"). `Provision_ID` = `RR-` or `SP-` + a base-36 time stamp. `Params`: §B3.7. |
 
 ### B3.5 Documents, invoices, notifications, workspace
 - **Invoice_Lines (table `invoice_lines`):**
@@ -558,8 +606,39 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 | 20261207000300_documents.sql | documents, invoice_lines, notifications |
 | 20261207000400_erase.sql | `erase_tenant()`: deletes every row of the tenant |
 | 20261207000500_storage.sql | private bucket `fleet-docs` and its per-tenant policies |
-| 20261213000100_provisions.sql | wb_unitmovements, wb_leaseprovisions |
-| 20261215000100_llp_catalog.sql | wb_llpcatalog, wb_thrustmap; replaces `erase_tenant()` to include them |
+| 20261213000100_provisions.sql | wb_lease_provisions, wb_unit_movements; replaces `erase_tenant()` to include them |
+| 20261215000100_llp_catalog.sql | wb_llp_catalog, wb_thrust_map; replaces `erase_tenant()` to include them |
+| 20261217000100_event_costs.sql | wb_event_costs; replaces `erase_tenant()` to include it (backend d33fa97; not run on the live database yet) |
+
+**`20261217000100_event_costs.sql`** (idempotent: `if not exists` / `drop … if exists` / `create
+or replace`; safe to run again):
+- `public.wb_event_costs`: `tenant_id uuid not null references public.tenants(id) on delete
+  cascade`, `k_unit_kind`, `k_unit_type`, `k_event_id`, `k_active_from_year` (all `text not null
+  default ''`), `row_no integer not null default 0`, `data jsonb not null default '{}'::jsonb`,
+  `updated_at timestamptz not null default now()`; primary key (tenant_id, k_unit_kind,
+  k_unit_type, k_event_id, k_active_from_year).
+- Index `wb_event_costs_order_idx` on (tenant_id, row_no); trigger `wb_event_costs_updated_at`
+  (before insert or update, `public.set_updated_at()`).
+- RLS on; policies `wb_event_costs_select` / `_insert` / `_update` / `_delete` for
+  `authenticated`, each `tenant_id in (select tenant_id from public.tenant_members where user_id =
+  auth.uid())` (update: both using and with check); `revoke all … from anon`; `grant select,
+  insert, update, delete … to authenticated`.
+- `public.erase_tenant(p_tenant uuid)` (security definer, `search_path = public`): raises
+  `'not the owner of this workspace'` (errcode 42501) unless the caller is the tenant's `owner`;
+  deletes the tenant's rows from wb_config, wb_unit_types, wb_events, wb_event_links, wb_fleet,
+  wb_components, wb_utilization, wb_llp_registry, wb_unit_status, wb_settings, wb_lists,
+  wb_historic_utilization, wb_event_history, wb_derate, wb_leases, wb_lease_periods,
+  wb_lease_events, wb_rate_history, wb_rate_tables, wb_mr_opening_balances, wb_mr_ledger,
+  wb_lease_provisions, wb_unit_movements, wb_llp_catalog, wb_thrust_map, wb_event_costs,
+  invoice_lines, tenant_sheets, documents, notifications, audit_log; then writes one audit_log
+  row (action `erase`, detail `tenant erased at <UTC YYYY-MM-DDTHH:MM:SSZ>`) and sets
+  `tenants.last_updated_at` and `as_of_date` to null. Execute revoked from public / anon, granted
+  to authenticated. Because this function deletes from wb_lease_provisions, wb_unit_movements,
+  wb_llp_catalog and wb_thrust_map too, the two earlier later-migrations should be run first
+  (in date order); otherwise "Erase everything" fails on the missing table.
+- `supabase/migrations/README.md` lists it with "Until it runs, Event_Costs reads as empty and
+  saving to it says to run it" (its row sits above the `20261207000500_storage.sql` row there,
+  out of date order).
 
 ### B3.7 Params JSON (Lease_Events and Lease_Provisions)
 
@@ -958,15 +1037,33 @@ its other findings are listed in §B11.
   - `claim = min(balance, Reimbursement_Cap)`, and the balance resets to 0 (the excess is forfeited
     to the lessor).
   - `reimbursement = lesser_of_cost`: `claim = min(claim, cost)`, and the rest stays in the reserve.
-    The cost is the Event_History cost, else `event_cost` escalated from `event_cost_date` by
-    `event_cost_escalation_pct` (else the rate's %).
+  - **Visit cost, in this order** (backend d33fa97; one cost per computed claim):
+    1. for a visit from Event_History: its `Cost` (that unit / event / month; combined rate: the
+       sum over the covered events of the visit on the unit and the units on the tail; a history
+       row with no Cost goes on to 2) — note "actual cost (Event_History)";
+    2. else the rate's Params `event_cost`, escalated with `escalate(event_cost, event_cost_date
+       (else Rate_Start_Date, else Delivery_Date), Annual, event_cost_escalation_pct (else the
+       rate's Escalation_Pct), claim month)` — note "estimated event cost";
+    3. else the Event_Costs table (§B5.14) for the visit year — note "event cost (Event_Costs)".
+       If the row's currency is set and differs from the lease currency: WARNING "Lease <id>
+       <Event_ID> <Unit_ID>: Event_Costs cost in <ccy>, the reserve is in <lease ccy> — no
+       conversion made." and the amount is used as it is;
+    4. else no cost: with lesser_of_cost, WARNING "Lease <id> <eid> <uid>: reimbursement is the
+       lesser of the event cost and the reserve, but no event cost is known — full balance used."
+    - The cost is used only by lesser_of_cost and by the lessor-contribution cap; with `full`
+      reimbursement Event_Costs changes nothing (test `test_no_event_costs_keeps_the_old_behaviour`).
+    - Claim note with a cost: "claim at shop visit (projected|Event_History); lesser of <cost
+      source> <cost 2 dp> [(after lessor contribution)] and reserve <balance 2 dp>; <rest 2 dp>
+      stays in the reserve".
   - `Reimbursable` = No: no claim.
   - A visit outside the lease: no claim.
   - Provision `replacement` on for that position: a projected visit of that engine gives no claim,
     and MR keeps accruing.
 - **Lessor contribution.**
   - Paid once, at the first shop visit, as line type `LESSOR_CONTRIBUTION` (negative).
-  - It is escalated (default) or fixed, and capped at the visit cost.
+  - It is escalated (default) or fixed, and capped at the visit cost (the cost of the order
+    above, so an Event_Costs cost also caps it). With a cost, the rest after the contribution is
+    what lesser_of_cost compares with the reserve.
 - **Ledger:**
   - Claims entered in MR_Ledger count on their own, on any date, and replace the computed claim in
     that month.
@@ -1316,6 +1413,131 @@ One card per Lease_Events row of the lease. Per card:
   "2026-01-01", 2027 = "2027-07-01".
 - The card's "Current" year on screen is the last year whose `rate_from` ≤ today (§B7.5).
 
+### B5.14 Event costs (`financial/event_costs.py`, sheet Event_Costs, backend d33fa97)
+Fields: §B3.2. The module never raises: a missing / empty sheet or bad rows give no cost.
+
+**`rows(ds_or_rows)`** accepts a Dataset (`.get("Event_Costs")`), a `{sheet: DataFrame}` workbook,
+a DataFrame or a list of row dicts; anything else, or no sheet → `[]`. Column names are trimmed.
+
+**`lookup(ds_or_rows, unit_kind, unit_type, event_id, year)`** → `{amount, currency, cost,
+cost_year, escalation_pct, active_from_year, unit_type}` or None:
+1. `Y` = `year.year` for a date / Timestamp, else `int(float(year))`; unreadable → None. Kind and
+   Event_ID blank → None.
+2. Keep rows with the same kind (normalised, AIRCRAFT → AIRFRAME) and Event_ID (trimmed, upper
+   case), a readable `Cost`, and `Active_From_Year` blank or ≤ Y.
+3. Split them: **exact** (row Unit_Type = the asked type, when a type is asked) and **generic**
+   (row Unit_Type blank). Exact first; if no exact row is active, the generic ones. Rows of
+   another type are never used.
+4. In the chosen group the row with the largest `Active_From_Year` wins (blank = −∞, i.e. the
+   oldest); same year → the later row in the sheet.
+5. `cy` = Cost_Year, else Active_From_Year; `pct` = Escalation_Pct, else 0;
+   `amount = Cost × (1 + pct/100)^(Y − cy)` with Python `Decimal` (inputs via `repr(float)`),
+   integer exponent (a negative exponent discounts), quantized to 0.01 with ROUND_HALF_UP; both
+   years blank → exponent 0. An arithmetic error (e.g. −100 % discounted) → None.
+6. `currency` = the row's Currency trimmed, upper case, `''` when blank.
+
+**`event_cost(...)`** → `(amount, currency)` or None.
+
+**Which unit kind / type a unit has** (engine `_unit_kinds_types(ctx, lease, uid, eid)`; candidate
+pairs tried in this order, the first with an active row wins; duplicates and blank kinds
+dropped). `ek` = the event's kind from Events (`_event_kind`, §B5.4):
+1. the Components row of the unit (`Component_ID`, else a `Unit_ID` column): (Unit_Kind,
+   Unit_Type), then (ek, that Unit_Type);
+2. the projection's events of the unit (first (Unit_Kind, Unit_Type) seen): that pair, then (ek,
+   that type);
+3. type candidates: the Fleet row with `Tail` = the unit → its `Aircraft_Family`; and, when the
+   unit is the lease's Asset_ID, the lease's `Asset_Type`. For each: (ek, type), then
+   (`AIRFRAME`, type).
+
+**Cost of a visit in the claim engine** (`_table_cost(ctx, lease, uid, eids, month, pool)`): the
+year is the claim month's year. Units tried: the reserve's unit; for a combined rate (pool) also
+the tail (lease Asset_ID) and then the units projected on it (sorted). For each event of the visit
+(sorted; one event for a single rate, the covered events of the visit for a combined rate) the
+first unit with an active row gives that event's cost; the visit cost = the sum, rounded to 2 dp;
+currency = the first non-blank currency found. No event found → None (the order in §B5.4 goes on
+to "no cost"). The rows are read once per run (cached on the context).
+
+**Currency.** No conversion. A set currency different from the lease currency gives the WARNING of
+§B5.4 and the amount is used as it is (test `test_event_costs_in_another_currency_is_flagged`: an
+EUR 100,000 row on a USD lease → MR_CLAIM −100,000.00 and the warning).
+
+**Session sheets.** `GET /data/sheets` returns Event_Costs cells like the contract sheets: a blank
+stays blank and numbers keep full precision (3.5, 600000.5), whole numbers as integers.
+
+**Worked examples** (all fictional; `tests/finance/test_event_costs.py` rows: ENGINE V2600 PRSV
+4,500,000 USD Cost_Year 2024 3.0 % from 2024 ("old estimate"); ENGINE V2600 PRSV 5,000,000 USD
+2026 3.5 % from 2026; ENGINE blank-type PRSV 3,800,000 EUR 2025 2.0 % from 2025; APU blank-type FH
+600,000 USD, Cost_Year blank, 4.0 % from 2026; AIRFRAME A321X 6Y 1,234,567.89 USD 2025 2.5 % from
+2025):
+
+| Lookup | Result |
+|---|---|
+| ENGINE V2600 PRSV 2023 | None (nothing active yet; the blank-type row starts 2025) |
+| … 2024 | 4,500,000.00 USD |
+| … 2025 | 4,635,000.00 USD (4.5 M × 1.03) |
+| … 2026 | 5,000,000.00 USD (the newer row) |
+| … 2029 | 5,543,589.38 USD (5 M × 1.035³ = 5,543,589.375, half-up; float would give …374999) |
+| AIRFRAME A321X 6Y 2029 | 1,362,731.95 USD (× 1.025⁴) |
+| APU APU131 FH 2028 | 648,960.00 USD (Cost_Year blank → 2026; × 1.04²) |
+| ENGINE CFM-X PRSV 2027 | 3,953,520.00 EUR (blank-type row; × 1.02²) |
+| ENGINE V2600 PRSV 2027 | USD (the exact-type row wins over the active blank-type row) |
+| " engine " / "v2600" / "prsv" 2026 | 5,000,000.00 USD (case and spaces ignored) |
+| AIRCRAFT A321X 6Y 2025 | 1,234,567.89 USD (AIRCRAFT = AIRFRAME) |
+| unknown event / kind, empty list, None, sheet missing, empty sheet, row with blank Cost | None |
+| text values "5,000,000" / "2026" / "3.5" / "2026", year "2029" | 5,543,589.38 USD |
+
+Store tests (`tests/store/test_event_costs_store.py`, rows ENGINE V2600 PRSV 4,500,000 (2024,
+3.0 %, from 2024) / 5,000,000 (2026, 3.5 %, from 2026); APU blank-type FH 600,000.5, Cost_Year
+blank, 4.25 % from 2026): 2025 → 4,635,000.00; 2028 → 5,356,125.00 (5 M × 1.035²); APU APU131 FH
+2027 → 625,500.52 (600,000.5 × 1.0425); a row typed in the Data editor as "1,250,000.50" /
+"2027" / "2.75" / "2027" is stored as 1250000.5 / 2027 / 2.75 / 2027 and gives 1,284,375.51 in
+2028 (1,284,375.51375). The Excel round trip (SQLite and Supabase) gives the same frames back and a
+re-upload changes nothing.
+
+**Claim examples** (lease L-ECX-01, AIRCRAFT TS-ECX (Fleet Aircraft_Family A320X), 2023-11-01 →
+2030-10-25, USD; 48MT MR FLAT MONTH 3,400 from 2023-11-01, 3 % from 2024-11-01, Reimbursable
+Yes; Events AIRFRAME A320X 48MT CALENDAR_MONTHS 48; Config As_Of 2026-10-14,
+MR_Without_Utilisation Yes; opening balance 140,000.00 on 2026-09-30; projected 48MT visit
+2027-01-20; Event_Costs AIRFRAME A320X 48MT 90,000 (2024, 2.0 %, from 2024, "history") and
+100,000 (2026, 2.5 %, from 2026)):
+
+| Case | January 2027 claim |
+|---|---|
+| Params `{"reimbursement": "lesser_of_cost"}` | −102,500.00 (100,000 × 1.025), note contains "lesser of event cost (Event_Costs) 102500.00"; the rest stays in the reserve |
+| + `event_cost` 80,000, `event_cost_escalation_pct` 0 | −80,000.00, "estimated event cost" |
+| Event_History visit 2026-08-10 with Cost 95,000.00 (opening balance 2026-06-30) | August 2026 claim −95,000.00, "actual cost (Event_History)" |
+| Event_History visit 2026-08-10 without Cost | August 2026 claim −100,000.00 (2026 row, no escalation), "event cost (Event_Costs)" |
+| no Event_Costs sheet, or an empty one | full balance claimed (MR_BALANCE 0.00) and the "no event cost is known" warning; same lines either way |
+| `full` reimbursement | identical lines with or without Event_Costs |
+
+**Test database** (`scripts/build_test_database.py`, sheet inserted after Events): ENGINE V2500
+PRSV 4,500,000 USD 2024 3.0 % from 2024 "older estimate (history)"; ENGINE V2500 PRSV 5,000,000
+USD 2026 3.5 % from 2026 "current estimate"; ENGINE PW127 HSI 350,000 USD 2026 3.0 % from 2026;
+APU blank-type FH 600,000 USD 2026 3.0 % from 2026 "blank type = every APU type". Instructions
+row: "NEW. Cost of a shop visit per Unit_Kind / Unit_Type / Event_ID: Cost in Cost_Year,
+escalated by Escalation_Pct a year. The row with the latest Active_From_Year on or before the
+visit year applies (older rows are the history); blank Unit_Type = every type of that kind. Used
+for MR claims when there is no actual cost (Event_History) and no lease event cost." Template tab
+(`scripts/build_release_files.py`, group "1 · Set-up", after Events): "Cost of a shop visit per
+unit kind / type / event, with a yearly escalation %. The row with the latest Active_From_Year on
+or before the visit year applies; blank Unit_Type = every type of that kind. A lease's own event
+cost still wins for that lease."
+
+**Code vs the planned spec** (`docs/finance/specs/cashflow_by_asset.md` §1, not built beyond the
+lookup and the claim): [code ≠ doc]
+- table name: spec `wb_eventcosts`, code / migration `wb_event_costs`;
+- blank Currency: spec default USD, code `''` (no currency, taken as the reserve's);
+- blank Active_From_Year: spec = Cost_Year, code = applies from the start; spec has Cost_Year
+  required, code accepts it blank (→ Active_From_Year);
+- cost in another currency than the reserve: spec = no conversion and a lesser-of-cost claim
+  falls back to the full balance (flag `cost_currency_differs`); code = WARNING and the amount is
+  used as it is;
+- cost-source notes: spec "actual cost" / "lease event cost" / "Event Costs <year>", code "actual
+  cost (Event_History)" / "estimated event cost" / "event cost (Event_Costs)";
+- year: spec = year of the visit start, lease `event_cost` escalated to the visit month; code =
+  the claim month (return month with TAT) for both;
+- no EVENT_COST cash-flow line exists yet; the cost is used only in the claim (§B12).
+
 ## B6. API
 
 All routes need `Authorization: Bearer <Supabase access token>`, except `/` and `/health`. Each user
@@ -1341,7 +1563,7 @@ has an in-memory session bucket.
 | GET | /fleet/utilisation, /fleet/utilisation/units, /utilisation/historic | Utilisation (forward, per unit, actual history by kind) |
 | GET | /forecast/events, /llps, /powerplant/units | Projection outputs. Each `/forecast/events` row has id, tail (a spare shows its own serial), unit, kind, family, event, category, dueDate, reason, reasonText, cost, costCurrency, position (LH / RH / APU / AIRFRAME / LG / SPARE), and `tatDays` (integer, 0 = none) / `returnDate` (Return_Date, else dueDate) (§B4.9) |
 | GET | /llp-rate?units&stub&year | Catalogue LLP rate preview (parts, weights, missing) |
-| GET | /data/sheets, /data/sheets/names, /data/sheets/{name} | Session sheets |
+| GET | /data/sheets, /data/sheets/names, /data/sheets/{name} | Session sheets. Contract sheets and Event_Costs keep blanks blank and numbers at full precision (whole numbers as integers, dates YYYY-MM-DD); other sheets' blank numbers stay blank |
 | POST | /data/upload | Load an Excel workbook into the session (source = excel) |
 | PUT | /data/sheets | Edit the session Excel (409 if the database is shown) |
 | POST | /data/clear | Empty the session |
@@ -1362,8 +1584,8 @@ has an in-memory session bucket.
 | POST | /db/save {resolutions, name, load, keep_view} | Save the previewed changes |
 | POST | /db/erase {password} | Erase everything; 403 on a wrong login password. [code ≠ doc: Part A §2 and §8 say typed "ERASE" / `{confirm:"ERASE"}`; since abe594c the route requires the login password, checked with Supabase Auth. The store method still checks the word internally.] |
 | POST | /data/source | Switch database ↔ excel |
-| GET | /db/table/{sheet} | Rows of one sheet |
-| POST/PUT/DELETE | /db/table/{sheet}/row | Add / edit (a key change renames) / delete one row |
+| GET | /db/table/{sheet} | Rows of one sheet: `{sheet, key, keys, columns, enums, total, rows: [{_key, …columns}]}` plus `numeric` (sorted column names) for sheets in `NUMERIC_COLUMNS` (Event_Costs). `enums` = static lists + the tenant's `_Lists` + the method registry; for Event_Costs also `Event_ID` = the tenant's Events `Event_ID` values (unique, sheet order; only when Events has any). A later table whose migration has not run reads as empty |
+| POST/PUT/DELETE | /db/table/{sheet}/row | Add / edit (a key change renames) / delete one row. Text typed in a numeric column is stored as a number (§B3.1). Saving to a later table whose migration has not run → error "<Sheet> needs a one-time database update: run supabase/migrations/<file> in the Supabase SQL editor." |
 | DELETE | /db/table/{sheet}/rows | Erase this tab (every row of one sheet) |
 | GET | /db/rates/{lease} | Rate cards per event and unit (matrix by year, `rate_from` per year, applied, revisions, covers, LLP fields, running and history from the forecast; §B5.13) |
 | POST | /db/rates/{lease}/event | Edit a rate in place: editable columns + Params keys reimbursement, event_cost, event_cost_escalation_pct, event_cost_date, lessor_contribution, lessor_contribution_escalated, ratio_lookup, initial_ratio, running_rate, running_rate_date, llp_source, llp_reserve, stub_pct, llp_escalation |
@@ -1449,6 +1671,7 @@ has an in-memory session bucket.
   include Engine, Part, Limit, "Life (consumed ▸ remaining)" and "Projected date". It shows the
   prorated life used when proration is on. Empty state: "No parts match these filters."
 - **Cash Flows:** filters by lease, asset and dates. Lines are tagged Actual / computed / Projected.
+  A rebuild of this page in place is planned (§B12, not built yet).
 - **Notifications:** bell and page.
 - **Every table** has ExportMenu (CSV / Excel / PNG).
 
@@ -1469,12 +1692,44 @@ has an in-memory session bucket.
 - **Panels:** "My database" (settings), "Fleet-wide tables", "Consistency · n".
 - **Tabs, in order:** Fleet, Events, Unit Types, Event Links, LLP registry, LLP catalogue, Thrust
   map, Config, Settings, Lists, Utilisation, Derate, Engines location.
+  - How the chips are built (`database.tsx`, frontend 0faff31): `[FLEET_TAB, ...fleetWideChips(all),
+    UTIL_TAB, DERATE_TAB, ENGINES_TAB]`, where `all` = the sheet names from `GET /db/sheets` (else
+    `KNOWN_SHEETS`) after `groupSheets`, and `fleetWideChips(all)` = the `FLEET_WIDE` names present
+    in `all`, minus `DB_SUB_SHEETS`.
+  - `FLEET_WIDE` (`src/lib/db.ts`) = Events, Event_Costs, Unit_Types, Event_Links, LLP_Registry,
+    LLP_Catalog, Thrust_Map, Config, Settings, _Lists. These sheets are never shown per asset in
+    Lease Manager (`SHARED`).
+  - `DB_SUB_SHEETS` = { Event_Costs }: shown inside another tab, never as its own chip.
+  - `EDITOR_GROUP_DEFS` "Assets" group: Fleet, Components, LLP_Registry, LLP_Catalog,
+    Thrust_Map, Unit_Types, Events, Event_Costs, Event_Links.
 - Column headers of the SheetEditor tables carry an ⓘ InfoTip when `COLUMN_HINTS` has a text for
   that sheet and column (list in §B7.6).
 - Each upload tab (Utilisation, Derate, Engines location, LLP registry, LLP catalogue, Thrust map)
   has an ⓘ beside its upload / sample buttons (texts in §B7.6, "Upload tabs").
-- **Fleet:** pills "Aircraft" | "Engines & APUs" (the Fleet / Components sheets as the app reads
-  them).
+- **Sub-tabs (`SheetParts`, `src/components/db/SheetParts.tsx`, frontend 0faff31).** A row of
+  small buttons (`role="tablist"`, each `role="tab"` with `aria-selected`; classes `rounded-md
+  border px-3 py-1 text-xs font-medium`, selected `border-primary/60 bg-primary/10
+  text-foreground`, others `border-border text-muted-foreground hover:text-foreground`). It opens
+  on the first part. Under the buttons, when `PART_NOTE[sheet]` exists, one line
+  (`text-xs text-muted-foreground`), then `<SheetEditor key={part} sheet={part} hasDb />`.
+  - **Fleet:** parts `FLEET_PARTS` = [["Fleet", "Aircraft"], ["Components", "Engines & APUs"]]
+    (the Fleet / Components sheets as the app reads them). Same look as before; the old
+    `FleetOverview` component is replaced by SheetParts.
+  - **Events:** parts `EVENT_PARTS` = [["Events", "Events"], ["Event_Costs", "Event costs"]].
+    - "Events": the Events SheetEditor (as before).
+    - "Event costs": the note "Cost of one shop visit. Used in Cash Flows at each projected
+      visit, escalated to the visit year." and the Event_Costs SheetEditor (column hovers
+      §B7.6; Event_ID pick-list from Events; Cost, Cost_Year, Escalation_Pct, Active_From_Year
+      right-aligned number fields from `SHEET_SPEC.Event_Costs.numeric`). [code ≠ doc: the note
+      says "Used in Cash Flows", but today the cost is used only in MR claims (§B5.4); the
+      Cash Flows use is planned, §B12.]
+    - Before the migration has run (live database) the table reads as empty ("No rows.") and
+      saving shows the backend message naming `20261217000100_event_costs.sql`; a load error
+      shows the backend's message in an alert.
+  - `SHEET_SPEC.Event_Costs` (`src/lib/db.ts`): key Unit_Kind, Unit_Type, Event_ID,
+    Active_From_Year; numeric Cost, Cost_Year, Escalation_Pct, Active_From_Year; columns
+    Unit_Kind, Unit_Type, Event_ID, Cost, Currency, Cost_Year, Escalation_Pct, Active_From_Year,
+    Notes.
 - **Events / Unit Types / Event Links / Config / Settings / Lists:** SheetEditor.
   - Driver and LLP Driver are pick-lists.
   - The LLP link event is chosen from that unit type's events.
@@ -1920,6 +2175,15 @@ figures; chips are pills with a primary-tinted border (28%) and background (8%).
 | Events | Hard_Limit | Life between two shop visits, in the driver's unit. Example: 20000 (FH) or 72 (months). |
 | Events | Soft_Threshold_Years | Bundle this event into a linked shop visit when less than this many years of life remain. Example: 1 = do it if under a year is left. |
 | Events | TAT_Days | Turnaround time: days from the start of the shop visit until the unit is back in service. Blank = no turnaround time. Example: 60. |
+| Event_Costs | Unit_Kind | Kind of unit, as in Events. Example: ENGINE, APU, AIRFRAME. |
+| Event_Costs | Unit_Type | Unit type the cost is for, as in Unit Types. Example: V2500. |
+| Event_Costs | Event_ID | Event this cost is for, as in Events. Example: PRSV. |
+| Event_Costs | Cost | Cost of one shop visit in the cost year. Example: 4500000. |
+| Event_Costs | Currency | Money of the cost. Example: USD. |
+| Event_Costs | Cost_Year | Year the cost is stated in. Later years add the escalation. Example: 2025. |
+| Event_Costs | Escalation_Pct | Yearly increase after the cost year, in %. Example: 3 → 2027 cost = 2025 cost × 1.03². |
+| Event_Costs | Active_From_Year | First year this cost applies. Add a new row with a later year when the price changes; older rows stay as history. Example: 2027. |
+| Event_Costs | Notes | Free text, e.g. the quote it comes from. Example: Shop quote Q3 2025. |
 | LLP_Registry | SLSV | Cycles the part has used (CSN). Example: 14200. |
 | LLP_Registry | Limit_Cycles | Life limit of this part in cycles. Leave blank to use the LLP catalogue limit. |
 | LLP_Registry | ToGo | Cycles left = limit − cycles used. |
@@ -1992,6 +2256,9 @@ exactly; Reserves & claims "Balance as of", "Invoice total", "Max claimable"):
 | LLP catalogue, switch "Prorate LLP life by thrust" | Counts each cycle against the limit of the thrust the engine flew at (from Engines location and the Thrust map). Example: cycles flown on an A321neo use the 33K limit. |
 | Thrust map | Which thrust an engine type runs at on each aircraft type; it picks the LLP limit. Example: PW1100G-JM on A321neo = 33K. |
 
+- **Sub-tab notes** (`PART_NOTE`, `SheetParts.tsx`; a plain line, not a hover): Event_Costs →
+  "Cost of one shop visit. Used in Cash Flows at each projected visit, escalated to the visit
+  year."
 - **Other hover texts:** event tables "Back in service" header (§B7.2); Lease overview "Rent
   schedule" ⓘ (text inline in `LeaseDetails.tsx`, §B7.5); button titles on the rate cards
   ("Edit this rate", "Amend: new rates from a date (the older rate is kept for history)", "Copy
@@ -2014,6 +2281,7 @@ aliases. Each tab offers a sample file with 2–3 example rows.
 | Thrust map | Aircraft_Type, Engine_Type, Thrust, Notes | Thrust normalised (27,000 → 27K) | A320neo PW1100G-JM 27K; A321neo 33K; A320ceo V2500-A5 27K |
 | Installations (provisions) | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes (aliases) | Positions normalised to LH / RH / APU | — |
 | Full workbook | All sheets of §B3 | Excel upload (session) → optional save to the database with preview and conflict resolutions | Guide & Templates: template and test database |
+| Event_Costs (sheet of the full workbook; no own upload tab) | Unit_Kind, Unit_Type, Event_ID, Cost, Currency, Cost_Year, Escalation_Pct, Active_From_Year, Notes (exact names; the lookup trims column names) | Merged by key (Unit_Kind, Unit_Type, Event_ID, Active_From_Year); a new price = a new row with a later Active_From_Year. Also typed row by row in My Database → Events → Event costs. Saving needs migration 20261217000100 on Supabase | Test database rows and template tab: §B5.14 (in the scripts; the committed `.xlsx` files are not rebuilt yet) |
 
 ## B9. Conventions and user preferences
 - **Words.** Never the word "correction"; say edit / update / change. Use plain wording such as
@@ -2048,8 +2316,56 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   is used — in the screens labelled "Fleet record" (frontend v1.5) and in the forecast with an
   INFO issue (backend 0136536, v1.6). Rates and rate changes set for one period follow the rent
   steps (§B5.8.1). An amended rate keeps the contract's escalation (Amend hint "(kept)", §B5.3).
+  Event costs follow the same rule: a new price is a new Event_Costs row with a later
+  Active_From_Year, and older rows stay as history (§B5.14).
 
 ## B10. Change log (newest first)
+
+### 2026-12-17 — v1.9 (Event_Costs, Events sub-tabs, Cash Flows / Invoice Controlling plan)
+- **New sheet Event_Costs** (§B3.2, §B5.14). Why: the user approved a price list of shop visits
+  (plan §1) so that claims and, later, the Cash Flows page know what a visit costs when there is
+  no actual cost and no lease cost. Backend d33fa97:
+  - `src/fleet_erp/store/schema.py`: SheetSpec Event_Costs, key (Unit_Kind, Unit_Type, Event_ID,
+    Active_From_Year), group status, table `wb_event_costs`; columns Unit_Kind, Unit_Type,
+    Event_ID, Cost, Currency, Cost_Year, Escalation_Pct, Active_From_Year, Notes; new
+    `NUMERIC_COLUMNS` / `numeric_columns()`; `enums(sheet, lists_frame, events_frame)` gives
+    Event_Costs.Event_ID from the tenant's Events; `LATER_TABLES["Event_Costs"]`.
+  - `src/fleet_erp/store/base.py`: `table_get` passes the Events rows for the pick-list and
+    returns `numeric`; `_build_row` stores text typed in numeric columns as numbers.
+  - `supabase/migrations/20261217000100_event_costs.sql` (+ README row): `wb_event_costs` with
+    RLS and `erase_tenant()` covering it. **Not run on the live database yet — awaiting the
+    user's approval.** Until then the table reads as empty and saving names the file.
+  - `src/fleet_erp/financial/event_costs.py` (new): `rows`, `lookup`, `event_cost` — the row with
+    the largest Active_From_Year ≤ the visit year; `Cost × (1 + Esc%/100)^(Y − Cost_Year)` exact
+    (Decimal), half-up to the cent; blank Unit_Type = every type of that kind, exact type wins;
+    AIRCRAFT read as AIRFRAME.
+  - `src/fleet_erp/financial/engine.py`: `_unit_kinds_types` (Components → projection events →
+    Fleet Aircraft_Family / lease Asset_Type, with the event's own kind and AIRFRAME) and
+    `_table_cost`; in `_mr_lines` the claim cost order is now Event_History → lease Params
+    `event_cost` → Event_Costs → none, with a WARNING when the Event_Costs currency differs from
+    the lease's (no conversion). (§B5.4)
+  - `api/main.py`: `/data/sheets` keeps Event_Costs blanks blank and numbers at full precision.
+  - `scripts/build_test_database.py` (fictional rows, Instructions text) and
+    `scripts/build_release_files.py` (template tab text); the committed `.xlsx` files were not
+    rebuilt.
+  - Tests: `tests/finance/test_event_costs.py`, `tests/store/test_event_costs_store.py`.
+- **My Database: Events tab with sub-tabs "Events" / "Event costs"** (§B7.4, §B7.6). Frontend
+  0faff31: new `src/components/db/SheetParts.tsx` (`SheetParts`, `PART_NOTE`), used by the Fleet
+  tab (replacing `FleetOverview`) and the Events tab (`EVENT_PARTS`); `src/lib/db.ts`
+  `DB_SUB_SHEETS`, `fleetWideChips`, Event_Costs added to `FLEET_WIDE`, the Assets group and
+  `SHEET_SPEC`; `src/lib/hints.ts` `COLUMN_HINTS.Event_Costs` (nine hover texts);
+  `src/routes/_authenticated/database.tsx`; test `src/components/db/SheetParts.test.tsx`.
+- **Planned, not built** (§B12): `docs/finance/CASHFLOW_INVOICE_PLAN.md` and
+  `docs/finance/specs/cashflow_by_asset.md` (with §13a decisions) — Cash Flows page rebuilt per
+  asset with Performed / Projection / Combined, event costs, gap, invoiced months; Invoice
+  Controlling tab in Lease Manager.
+- **This document:** Postgres table names in §B3 now written as the code builds them
+  (`wb_lease_events`, not `wb_leaseevents`; §B3.1); the migrations table lists the provisions
+  migration's `erase_tenant()` too (§B3.6); version v1.9.
+- **Differences noted** (code described): the Event costs note says "Used in Cash Flows" while
+  the cost is only used in MR claims today (§B7.4); the spec's Event_Costs details differ from the
+  code (table name, blank Currency / Active_From_Year, currency mismatch, notes, cost year;
+  §B5.14); the spec's acceptance-test names for Event_Costs differ from the tests written.
 
 ### 2026-12-17 — v1.8 (reserve balance: edit the entry shown, newer statement, entries with remove)
 - **Update balance edits the latest entered balance** (§B7.5, §B5.4). Why: the user changed the
@@ -2404,3 +2720,82 @@ built:
 | F5 | Per-LLP sub-ledger (each part's own accrual at its own price, balance and claims) not built. |
 | F7 | LLP reimbursement prorated by life used during the lease (`llp_reimb`, cycles at delivery) not built. |
 | F10 | Done (a45e236 / 2d76e4d, §B5.12, §B7.5) except: the claim Status column (Draft / Submitted / Approved / Paid / Rejected, Not reimbursed = invoice − approved) and C9 (choose the LLP S/N for a per-LLP reserve). |
+
+## B12. Planned / in progress (NOT BUILT YET)
+
+Approved plan `docs/finance/CASHFLOW_INVOICE_PLAN.md` (user, 2026-12-17) and implementation spec
+`docs/finance/specs/cashflow_by_asset.md` (committed with backend d33fa97). Only §1 of the plan
+(Event_Costs, §B5.14 / §B7.4) is built. Everything below describes what is coming; none of the
+routes, screens, line types or flags exists in the code yet.
+
+**1. Cash Flows page rebuilt in place** (`/cashflows`, not in Lease Manager).
+- Filters: asset kind (Aircraft / Engine / APU) → asset; From / To with quick picks (last 12
+  months, this year, next 5 years, full lease); mode Performed | Projection | Combined; show /
+  hide each rate. Everything recomputes with every filter; from/to and rate filters never change
+  amounts or balances.
+- Charts: monthly stacked bars (rent, each reserve accrual, claims back, event cost out); reserve
+  balance lines per rate; FH / FC per month with shop months shaded. Hover = month figures; click
+  = scroll the table to that month.
+- Monthly table per rate: utilisation, rate in force, amount, balance, source marker (Invoiced /
+  Estimate); rent, event costs, claims, own share (cost − claim), monthly total. Export Excel (as
+  shown + one long sheet) and CSV.
+- An aircraft shows its own rates plus the engines / APU installed on it (Fleet LHENG_ESN,
+  RHENG_ESN, APU_SN); an engine or APU shows its own.
+- Planned route `GET /finance/cashflows/asset?kind&asset&mode&from&to&rates` → `{asset, kind,
+  mode, status_month, last_utilisation_month, lines, visits, totals, missing_status, skipped,
+  issues}`; new line types EVENT_COST and GAP; sources `invoiced` / `estimate` / `projected` /
+  `actual_visit`; sign + = cash out for the lessee, − = cash in; never mix currencies in a total.
+- Month sources: past with an approved invoice → invoiced amount (MR posted to the reserve); past
+  without → estimate (utilisation × rate in force; rent from the schedule); future → projection.
+- Modes: Performed (past utilisation and rates, Event_History visits; no status needed),
+  Projection (from Unit_Status; status month S = month of Config As_Of_Date), Combined (Performed
+  to S, then Projection; balances carry across, plus a Gap line).
+- Inclusion: a unit with no status and no rate / cost is skipped quietly; an event with a rate or
+  a cost but no status is named on the page ("ESN <sn>: no current status for <events> — shop
+  visits not projected."), other events still run.
+- Projected visits come only from the technical projection (same dates as Events / Dashboard; a
+  test must fail if they differ): event cost out in the visit month (Event_Costs escalated to that
+  year); no flying for the TAT days (airframe events ground the whole aircraft, rent continues);
+  one downtime per visit (longest TAT); claim in the return month under the existing lease rules;
+  back after redelivery → claimed at redelivery; own share = cost − |claim| − |lessor
+  contribution|.
+- Gap (Combined, month S, FH / FC / APUH reserves): `gap = status TSN − (TSN at the last
+  reading + flying since)`; `gap ≥ 1.0` → one GAP line at the rate in force; `gap ≤ −1.0` → flag
+  only, no credit.
+- Every MR_Opening_Balances row resets the running balance from its date, also when dated after
+  Config As_Of_Date (today such rows are ignored with a WARNING, §B5.4 — to change).
+- Approved invoice amounts replace the estimate for that month and reserve only; quantity and rate
+  stay ours; utilisation never changes.
+
+**2. Invoice Controlling** (new Lease Manager tab after "Reserves & claims"; sub-tabs **Rent** and
+**Maintenance**).
+- Rent grid: one row per month — Estimate, Invoiced, Difference, Status. Maintenance grid: one
+  row per month, one column group per component + rate (e.g. PRSV ESN 123, LLP ESN 123, 6Y, APU) —
+  Estimate, Invoiced, Difference, Status; totals.
+- Flow: upload the invoice in the sub-tab + month → Claude reads it (existing extraction) and
+  fills Invoiced per recognised line, matching differing names to the lease's rates (e.g. "Eng #2
+  Perf. Restoration" → PRSV of the RH engine's serial); unmatched lines left for the user →
+  each difference flagged when `|Invoiced − Estimate| > max(0.5 % × |Estimate|, 1.00)` with a
+  short likely cause (Utilisation differs / Escalation not applied / Wrong rate / Unknown) →
+  Approve or Reject per line or per invoice → approved amounts saved (Invoice_Lines Approved; MR
+  posted to MR_Ledger as now) and used as Cash Flows history; rejected / pending keep the estimate.
+- Planned route `GET /invoice-control/{lease_id}?tab=rent|maintenance&from&to`.
+
+**Decisions** (plan §4 and spec §13a, 2026-12-17): negative gap flagged only; positive gap one
+line in the status month; claim in the return month; difference flag > max(0.5 %, 1 currency
+unit); old Cash Flows page rebuilt in place; all spec §13 defaults accepted (visit year before
+Cost_Year discounts; the lease `event_cost` also drives the EVENT_COST line; claim includes the
+return month's accrual; status month from Config As_Of_Date; gaps under 1.0 ignored; Projection
+without an entered balance starts from the Performed balance at end of S; mid-month entered
+balance = full cash, partial balance; rent invoices compared net of rent reductions; event costs
+on a leased asset only inside the lease; Gap included in the status-month estimate; cost in
+another currency → full balance claimed, flag) **except #3**: an Event_History visit is claimed
+in its return month (Event_Date + the visit's longest TAT), the same as a projected visit; claims
+already in MR_Ledger for that visit win (no double claim). Today's code still claims an
+Event_History visit in its own date's month (§B5.4).
+
+Planned acceptance tests (spec §14): `tests/finance/test_cashflow_by_asset.py`,
+`tests/finance/test_invoice_control.py` and further cases in `tests/finance/test_event_costs.py`
+(E1 a–e, E2, T1 a–d, G1, G2, B1, B1-mid, B2, I1, the §9.3 boundary, and
+`test_visit_dates_equal_the_technical_projection`). The spec's worked examples hold the exact
+numbers; they are not tests yet.
