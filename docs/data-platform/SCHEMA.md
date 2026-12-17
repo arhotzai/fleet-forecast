@@ -1,6 +1,6 @@
 # FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
 
-Version: v1.10 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+Version: v1.11 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
 downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 added the TAT
 round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
 overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
@@ -34,9 +34,15 @@ one shop visit per unit and date (projection and Event_History), claims in the r
 every visit (Event_History too), visit cost priced at the visit start, entered balances that
 reset the running balance from their own date (also after As_Of_Date, flag `balance_entered`),
 a ledger that replaces only its own month and reserve, approved invoice lines applied in the
-per-asset runs, the Gap line and the `no_utilisation` flag (§B5.1, §B5.4, §B5.5, §B5.14).
+per-asset runs, the Gap line and the `no_utilisation` flag (§B5.1, §B5.4, §B5.5, §B5.14); v1.11
+adds the rebuilt Cash Flows page (frontend 964445f, §B7.7): asset kind and asset picker, modes
+Actual / Actual & projected / Projected, From / To with quick picks, Event / Asset / serial filters
+and rate chips, KPI strip with "Checked: X of Y months", the cash, reserve-balance and utilisation
+charts, the Monthly table with Approved / Estimate · not checked yet / Projected markers, Shop
+visits, Notes, the filtered Lines table, Excel / CSV export, the Cash Flows hover texts (§B7.6) and
+the on-screen wording rule (§B9).
 It covers both repositories up to backend `e82fdb1` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and
-frontend `0faff31` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
+frontend `964445f` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
 
 How this document is built:
 - **Part A** is the approved data-platform schema v0.2 of 2026-12-07, kept word for word. It holds
@@ -429,7 +435,8 @@ fleet-forecast-ui (React SPA, Vercel)  ──HTTPS + user's Supabase JWT──�
   scripts are run again.
 - `docs/finance/*.md`: the analyst specs. Each one's worked example is a test.
   `docs/finance/CASHFLOW_INVOICE_PLAN.md` and `docs/finance/specs/cashflow_by_asset.md` are the
-  approved plan and spec for work not built yet (§B12).
+  approved plan and spec of the Cash Flows rebuild (built: backend e82fdb1, frontend 964445f) and
+  of Invoice Controlling (not built yet, §B12).
 
 **Frontend `~/fleet-forecast-ui`** (TypeScript, React 19, TanStack Start / Router, TanStack Query,
 Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
@@ -441,6 +448,10 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   `EditDetails`, `RentSchedule`, `useRentPeriods` and `rentOn` (§B7.5).
   `src/components/db/SheetParts.tsx` holds `SheetParts` (sub-tabs over SheetEditors) and
   `PART_NOTE` (§B7.4).
+- `src/components/cashflow/` (frontend 964445f): the Cash Flows page — `AssetCashFlow.tsx` (page,
+  filter bar, KPI strip, missing status, Notes), `CashFlowCharts.tsx` (cash, reserve-balance and
+  utilisation charts), `CashFlowTable.tsx` (Monthly table, Shop visits, source markers),
+  `CashFlowLines.tsx` (Lines table); pure helpers in `src/lib/cashflow-asset.ts` (§B7.7).
 
 **Run locally.**
 - Backend:
@@ -495,6 +506,8 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   `dbAddRow` with `{sheet: "MR_Opening_Balances", row: {Event_ID: "PRSV", As_Of_Date:
   "2026-12-01", Balance: 410000}}`),
   `src/components/db/LlpRegistry.test.ts` (hover lookup),
+  `src/components/cashflow/AssetCashFlow.test.tsx` (frontend 964445f, 13 tests: the Cash Flows
+  page and its helpers, §B7.7),
   `src/components/db/SheetParts.test.tsx` (Events sub-tabs: opens on "Events", "Event costs"
   shows its note and rows, a load error shows the backend's message as an alert, Event_Costs is
   never its own chip; every Event_Costs hint has "Example:", is under 160 characters and avoids
@@ -1684,7 +1697,8 @@ built in the backend since e82fdb1, §B5.15): [code ≠ doc]
 Spec `docs/finance/specs/cashflow_by_asset.md` §1–§8, §10, §11 and the §13a decision; what was built
 is listed in `docs/finance/specs/cashflow_by_asset_IMPLEMENTED.md`. Invoice Controlling (§9 routes,
 matching, approve / reject) is not built (§B12); only "an approved invoice amount replaces the
-estimate" is in. The frontend page is not rebuilt yet (§B7.2, §B12). Never raises on finance data.
+estimate" is in. The frontend page that shows it is §B7.7 (frontend 964445f). Never raises on
+finance data.
 
 **Modes** (`MODES` = performed, projection, combined; default combined). `S` = the status month =
 the month of Config `As_Of_Date`. Each mode is one detailed engine run over the whole lease
@@ -2023,11 +2037,10 @@ has an in-memory session bucket.
 - **LLP Status:** "Life-limited parts with consumed versus remaining cycles per part". Columns
   include Engine, Part, Limit, "Life (consumed ▸ remaining)" and "Projected date". It shows the
   prorated life used when proration is on. Empty state: "No parts match these filters."
-- **Cash Flows:** filters by lease, asset and dates. Lines are tagged Actual / computed / Projected.
-  It still calls `GET /finance/cashflows` (classic run; its shape is unchanged, but its numbers
-  follow the engine changes of backend e82fdb1, §B5.4). The backend of the per-asset rebuild
-  exists (`/finance/cashflows/assets`, `/asset`, `/asset/export`, §B5.15); the page itself is not
-  rebuilt yet (§B12, in progress).
+- **Cash Flows:** rebuilt per asset (frontend 964445f) — full specification in §B7.7. It calls
+  `GET /finance/cashflows/assets`, `/finance/cashflows/asset` and `/asset/export` (§B5.15); the
+  old lease / asset / Tag page on `GET /finance/cashflows` is gone (the route itself stays, used
+  by other screens).
 - **Notifications:** bell and page.
 - **Every table** has ExportMenu (CSV / Excel / PNG).
 
@@ -2078,7 +2091,8 @@ has an in-memory session bucket.
       §B7.6; Event_ID pick-list from Events; Cost, Cost_Year, Escalation_Pct, Active_From_Year
       right-aligned number fields from `SHEET_SPEC.Event_Costs.numeric`). [Since backend e82fdb1
       the cost gives EVENT_COST lines in `GET /finance/cashflows/asset` (§B5.15) and drives MR
-      claims (§B5.4); the Cash Flows page that will show it is not rebuilt yet (§B12).]
+      claims (§B5.4); since frontend 964445f the Cash Flows page shows it ("Event costs out",
+      Shop visits, §B7.7).]
     - Before the migration has run (live database) the table reads as empty ("No rows.") and
       saving shows the backend message naming `20261217000100_event_costs.sql`; a load error
       shows the backend's message in an alert.
@@ -2616,6 +2630,19 @@ exactly; Reserves & claims "Balance as of", "Invoice total", "Max claimable"):
 | LLP catalogue, switch "Prorate LLP life by thrust" | Counts each cycle against the limit of the thrust the engine flew at (from Engines location and the Thrust map). Example: cycles flown on an A321neo use the 33K limit. |
 | Thrust map | Which thrust an engine type runs at on each aircraft type; it picks the LLP limit. Example: PW1100G-JM on A321neo = 33K. |
 
+**`CASHFLOW_HINTS`** (Cash Flows page, §B7.7; frontend 964445f):
+
+| Key | Where | Hover text |
+|---|---|---|
+| mode | ⓘ after the Mode switch | Actual: past only — reported utilisation × rates. Projected: future only — starts from your current status. Actual & projected: past, then future; balances carry over. |
+| rates | ⓘ after the "Rates" label of the rate chips | Show or hide a reserve. Totals never change. |
+| ownShare | KPI "Own share", Monthly table header "Own share", Shop visits header "Own share" | What the shop visit costs you: cost minus the claim back. |
+| source | ⓘ after the marker legend under the Monthly table | Green check = Approved: invoice checked and approved in Invoice Controlling. Dotted = Estimate · not checked yet: utilisation × rate. Blue ring = Projected. Underlined amount: hover to see our estimate. |
+| inShop | ⓘ after "Shaded = in shop" on the Utilisation chart | Shaded months: unit in the shop. No flying, no MR for those days; rent continues. |
+| gap | not shown anywhere yet (defined only) | Flying since the last report, found by the status TSN/CSN. Billed once, in the status month. |
+
+The flag badges of the Monthly table have their own hover texts (`FLAG_TEXT`, §B7.7).
+
 - **Sub-tab notes** (`PART_NOTE`, `SheetParts.tsx`; a plain line, not a hover): Event_Costs →
   "Cost of one shop visit. Used in Cash Flows at each projected visit, escalated to the visit
   year."
@@ -2624,6 +2651,360 @@ exactly; Reserves & claims "Balance as of", "Invoice total", "Max claimable"):
   ("Edit this rate", "Amend: new rates from a date (the older rate is kept for history)", "Copy
   this rate to another engine or event") and on rent steps ("Remove this step (the rent before it
   carries on)").
+
+### B7.7 Cash Flows (`/cashflows`, frontend 964445f)
+One aircraft, engine or APU at a time, on the backend cash flow by asset (§B5.15). The page never
+recalculates money: every amount, balance and total comes from the API; the page only groups,
+hides and formats.
+
+**Files.**
+- `src/routes/_authenticated/cashflows.tsx`: route `/_authenticated/cashflows`, `seo("Cash
+  Flows", "Cash flow by aircraft, engine or APU: rent, MR paid, shop visit costs, claims back and
+  reserve balances.")`, component `AssetCashFlow`.
+- `src/components/cashflow/AssetCashFlow.tsx` (page, filter bar, KPI strip, missing status,
+  Notes), `CashFlowCharts.tsx` (charts), `CashFlowTable.tsx` (Monthly table, Shop visits, source
+  markers), `CashFlowLines.tsx` (Lines table).
+- `src/lib/cashflow-asset.ts`: pure helpers (`cfQuery`, `cfPath`, `cfExportPath`,
+  `fullCashFlow`, `ym`, `monthLabel`, `thisMonth`, `QUICK_PICKS`, `quickRange`, `STATUS_LABEL`,
+  `monthRows`, `checkedMonths`, `chartMonths`, `kpis`, `rateLabels`, `visitSort`, `FLAG_TEXT`,
+  `BADGE_FLAGS`, `TYPE_LABEL`, `typeLabel`, `sourceLabel`, `serialOf`, `eventOf`, `LINE_COLS`,
+  `lineValue`, `lineOptions`, `filterSortLines`, `NO_LINE_FILTER`, `KIND_LABEL`, `MODES`).
+- `src/lib/hints.ts` `CASHFLOW_HINTS` (§B7.6).
+- `src/types.ts`: `CfAssetKind` = AIRCRAFT | ENGINE | APU; `CfMode` = performed | projection |
+  combined; `CfAsset {kind, id, label, lease_ids, first_month, last_month, has_status}`; `CfRate
+  {rate_label, unit_id, serial, event_id, currency}`; `CfSource` = invoiced | estimate | projected
+  | actual_visit; `CfLine` (the API `lines[]` keys of §B5.15 + optional `period_no`); `CfVisit`;
+  `CfTotal {month, currency, rent, mr, eol, event_costs, claims, own_share, total}`;
+  `CfMissingStatus {unit_id, serial, unit_kind, event_ids, text}`; `AssetCashFlow` (the response
+  keys of §B5.15); `CfParams {kind, asset, mode, from, to}` (from / to = YYYY-MM, blank = all).
+- The old page (filters Lease / Asset / From / To / Tag on `GET /finance/cashflows`, tags actual /
+  computed / projected) is removed. Its helpers in `src/lib/db.ts` (`filterLines`,
+  `monthlyTagged`, `tagOf`, `assetOptions`, `EMPTY_CF_FILTER`) remain, used only by
+  `src/test/db.test.ts`.
+
+**Data calls** (`src/lib/api.ts`, `src/lib/queries.ts`):
+- `api.cashflowAssets()` → `GET /finance/cashflows/assets` (null → `[]`; mock mode `[]`). Query
+  `q.cashflowAssets(enabled)`: key `["finance", "cashflows", "assets"]`, no retry.
+- `api.cashflowAsset(p)` → `GET /finance/cashflows/asset?<cfQuery(p)>`, the answer passed through
+  `fullCashFlow(r, p)`: asset / kind / mode default to the params, `status_month` and
+  `last_utilisation_month` to null, every list to `[]`, each line's `flags` to `[]` and `note` to
+  "", each visit's `flags` and `event_ids` to `[]`. Query `q.cashflowAsset(p, enabled)`: key
+  `["finance", "cashflows", "asset", kind, asset, mode, from, to]`, enabled only with an asset, no
+  retry, `placeholderData` = the previous answer (the page uses an answer only when its `asset`
+  equals the chosen asset).
+- `api.cashflowAssetExport(p, format, rates?)` → `GET /finance/cashflows/asset/export?<cfQuery(p,
+  rates, format)>` with the user's token; the file is downloaded under the name in the
+  Content-Disposition header, else `cashflow_<asset>_<mode>.<xlsx|csv>`.
+- `cfQuery(p, rates?, format?)`: `asset`, `kind`, `mode` always; `from` and `to` only when not
+  blank; `rates` (labels joined by ",") only when a non-empty list is given; `format` last.
+  Examples (tests): `{AIRCRAFT, TS-EXA, projection, from 2026-01, to ""}` →
+  `/finance/cashflows/asset?asset=TS-EXA&kind=AIRCRAFT&mode=projection&from=2026-01`;
+  `cfExportPath({ENGINE, 900111, combined, 2026-01, 2026-12}, "xlsx", ["Rent", "PRSV ESN
+  900111"])` →
+  `/finance/cashflows/asset/export?asset=900111&kind=ENGINE&mode=combined&from=2026-01&to=2026-12&rates=Rent%2CPRSV+ESN+900111&format=xlsx`.
+- The page never sends `rates` to `GET /finance/cashflows/asset` (test: no call has a `rates`
+  key). Hiding a rate is done on screen only, so KPIs and month totals always cover every rate.
+  `rates=` is sent only on export (below). Every change of kind, asset, mode, From or To refetches.
+
+**Page states** (title "Cash Flows" in every state):
+1. Snapshot or database status loading → table skeleton (5 rows).
+2. Nothing loaded (no Excel snapshot, no saved database, no session) → `EmptyState` with its
+   default text "Upload your database to begin — nothing is pre-loaded." (while the database is
+   opening: "Opening your database…").
+3. Asset list loading → skeleton (5 rows); asset list error → the message in red (`role="alert"`).
+4. No assets → EmptyState "No leases or event costs yet. Add a lease in Lease Manager."
+5. Asset chosen, cash flow not there yet → six KPI skeletons + table skeleton (6 rows); cash flow
+   error → the message in red (`role="alert"`).
+6. Cash flow with no month in the window → KPI strip, missing status, then a panel "No cash flow
+   in this window." (Shop visits, Notes and Lines still follow when present).
+- Header subtitle (when a cash flow is shown): "Lease <lease_ids joined ", ">" and "Status <Mon
+  YYYY>" (the status month), joined by " · ", each part only when present.
+- The page uses the Lease Manager look (`.lm` wrapper, filter bar `.lm-bar`, §B7.5).
+- Months are written "Mon YYYY" (`monthLabel`, e.g. "Sep 2026") everywhere on screen; amounts
+  with 2 decimals, quantities with 1.
+
+**Filter bar** (sticky under the top bar, `data-testid="cf-filters"`), top to bottom:
+- Row 1:
+  - **Asset kind** switch (segmented, group "Asset kind"): Aircraft | Engine | APU. A kind with no
+    asset is disabled. On first load the page opens on Aircraft; when no aircraft exists it moves
+    to the first kind (order Aircraft, Engine, APU) that has assets, then to that kind's first
+    asset (API order: AIRCRAFT, ENGINE, APU, then id). Changing the kind picks the kind's first
+    asset and resets the rate filters (hidden chips, Event, Asset / serial, selected month); From,
+    To and mode are kept.
+  - **Asset picker** (aria-label "Asset"; options = the `label` of each asset of the kind, e.g.
+    "TS-EXA (A320)", "ESN 900111 (CFM56-5B4)"): fewer than 15 assets → a plain drop-down; 15 or
+    more → a searchable list (button showing the label or "Choose…", search box "Search…",
+    empty result "Nothing found.", matching on "<label> <id>", a check mark on the current
+    asset). Changing the asset resets the rate filters as above.
+  - **Mode** switch (segmented, group "Mode") + ⓘ (`mode` hint), exactly three buttons in this
+    order:
+
+    | Label | API `mode` |
+    |---|---|
+    | Actual | performed |
+    | Actual & projected (default, pressed at start) | combined |
+    | Projected | projection |
+
+  - Right side: a spinner (aria-label "Updating") while the cash flow refetches, and **Export**
+    (outline button with a download icon, aria-label "Export cash flow", disabled without an
+    asset) → menu "Excel (.xlsx)" / "CSV".
+- Row 2:
+  - **From** → **To**: two month inputs (aria-labels "From" / "To"), blank at start (= the whole
+    result), separated by "→".
+  - **Quick picks** (pill buttons; a pick shows pressed when From and To equal its range),
+    `quickRange(pick, asset, now)` with M = the current month of the browser clock:
+
+    | Label | From | To |
+    |---|---|---|
+    | Last 12 months | M − 11 months | M |
+    | This year | January of the current year | December of the current year |
+    | Next 5 years | M | M + 59 months |
+    | Full lease | the asset's `first_month` (YYYY-MM) | the asset's `last_month` (blank when null) |
+
+    Test (now = 17 Dec 2026): Last 12 months 2026-01 → 2026-12; This year 2026-01 → 2026-12; Next 5
+    years 2026-12 → 2031-11; Full lease of TS-EXA (first 2026-01-01, last 2029-12-01) 2026-01 →
+    2029-12.
+  - **Chart currency** switch (segmented, group "Chart currency", right aligned), only when the
+    month totals hold more than one currency; default = the currency of the first RENT line, else
+    the first currency in alphabetical order.
+- Row 3 (only when the result has at least one reserve rate):
+  - **Event** multi-select (only when the rates have more than one event) and **Asset / serial**
+    multi-select (only when they have more than one serial). Options come from `rates` without
+    Rent: event = `event_id`, else "—"; serial = `serial`, else `unit_id`; sorted. Multi-select
+    button text: "All" / the one value / "<n> selected"; its list starts with "Clear selection"
+    when something is ticked. They narrow which rate chips are offered.
+  - **Rates** label + ⓘ (`rates` hint), then one chip per reserve rate label (`rateLabels` =
+    `rates[].rate_label` without "Rent", in API order, e.g. "PRSV ESN 900111", "LLP ESN 900111",
+    "6Y") that passes Event and Asset / serial. A chip on: solid border, filled dot in the rate's
+    colour; off (clicked): dashed border, label struck through, hollow dot. "Show all" (link)
+    appears when fewer than all labels are shown; it resets hidden chips, Event, Asset / serial and
+    the selected month.
+  - Rate colour = `PALETTE[index of the label among all labels % 12]`, PALETTE = #8b7cf6, #17b3a3,
+    #e0a458, #3987e5, #d55181, #199e70, #c98500, #6aa5ff, #b07cd8, #5fc4b8, #e07a5f, #9bc53d.
+  - What the rate filters change: the MR / end-of-lease / event-cost / claim series of the cash
+    chart, the lines of the reserve-balance chart and the rate column groups of the Monthly table.
+    They never change the KPIs, the Month total columns or the Lines table (tests: hiding "LLP ESN
+    900111" or picking Event "LLP" removes / keeps the column groups while the KPI tiles and the
+    footer Total stay the same).
+
+**Export (bar).** Same params as the screen (kind, asset, mode, from, to). `rates` = ["Rent", …the
+shown labels] only when fewer than all labels are shown (hidden chips or Event / Asset / serial
+filter), else not sent (= all). On failure a toast shows the error message, else "Export failed".
+File layout §B5.15. Tests: all shown, Excel → `(params, "xlsx", undefined)`; "LLP ESN 900111"
+hidden, CSV → `["Rent", "PRSV ESN 900111"]`; Event "LLP" → `["Rent", "LLP ESN 900111"]`.
+[Note: the backend computes the file's "Month total" columns from the returned lines, i.e. after
+the `rates` filter (§B5.15), so an export with hidden rates has smaller month totals than the
+screen, whose totals always cover every rate.]
+
+**No-status note** (mode is not Actual and the chosen asset has `has_status` false; amber,
+`role="note"`): "No current status for <asset label>. Upload Unit_Status (TSN, CSN, as-of date) to
+project. “Actual” works without it." Switching to Actual hides it (test).
+
+**KPI strip** (six tiles, 2 / 3 / 6 per row by width). `kpis(cf)` works per currency on the API
+`totals` (every rate, inside the window); each tile shows one line per currency in compact form
+"USD 1.5M" (up to 2 decimals), hover = the exact figure "1,500,000.00 USD"; "—" when empty.
+
+| Tile (accent) | Value per currency |
+|---|---|
+| Rent + MR paid (blue) | Σ (rent + mr + eol) |
+| Claims back (green) | Σ \|claims\| |
+| Event costs (pink) | Σ event_costs |
+| Own share (amber) + ⓘ `ownShare` | Σ own_share |
+| Reserve balance (teal) | for each reserve rate label, the `balance_after` of its last non-rent line in the window that has one; summed per currency |
+| Checked (green) | "X of Y months", hover "Months whose figures are all approved"; "—" when Y = 0 |
+
+Checked rule (`checkedMonths`): Y = month rows of the window that are not projected (month ≤ the
+status month); X = those whose status is "approved" (below). Test fixture (fictional TS-EXA, ESN
+900111, status month Nov 2026; lines Sep 2026 – Feb 2027): Rent + MR paid = 1,500,000 + 37,800 +
+13,252.50 + 74,400 + 16,800 + 6,000 + 21,600 + 15,390; Claims back 950,600; Event costs 5,408,000;
+Own share 4,457,400 (5,408,000 − 950,600); Reserve balance 434,642.50 (PRSV 0 + LLP 434,642.50);
+Checked "1 of 3 months" (Sep approved; Oct, Nov estimate).
+
+**Month rows** (`monthRows(cf)`; one row per month with a line or a total, ascending):
+- Rent = Σ RENT + RENT_REDUCTION amounts; "rent approved" when any of them has source invoiced;
+  rent estimate = Σ their `estimate_amount`.
+- Per rate label (non-rent lines) one cell: Qty = Σ MR_ACCRUAL `quantity`; unit = its
+  `quantity_unit`; Rate = the MR_ACCRUAL `rate`; approved / projected = an MR_ACCRUAL with source
+  invoiced / projected; estimate = Σ MR_ACCRUAL `estimate_amount`; in-shop days = the largest
+  MR_ACCRUAL `in_shop_days`; Gap = the GAP line; Amount = Σ MR_ACCRUAL + GAP + ADJ_DEBIT +
+  ADJ_CREDIT + EOL_COMP (no such line → no amount); Balance = the last `balance_after` of the
+  label in the month; flags = the union of its lines' flags.
+- FH / FC / APU h of the month = the largest MR_ACCRUAL quantity with that unit (MONTH ignored);
+  month in-shop days = the largest MR_ACCRUAL `in_shop_days`.
+- Month status: month after the status month → **projected**; else, over the month's RENT,
+  RENT_REDUCTION and MR_ACCRUAL lines: all with source invoiced → **approved**, some → **part
+  approved**, none → **estimate**. Words (`STATUS_LABEL`): approved "Approved", part approved
+  "Partly approved", estimate "Estimate · not checked yet", projected "Projected".
+
+**Missing status** (`missing_status` non-empty; amber, `role="note"`, aria-label "Missing
+status"): heading "Missing status", one line per unit "<serial or unit_id> · <event_ids joined ",
+"> — <API text>", e.g. "900222 · PRSV, LLP — ESN 900222: no current status for PRSV, LLP — shop
+visits not projected." When `skipped` is non-empty a small grey "<n> skipped" sits beside it, its
+hover listing "<unit_id>[ <event_id>]: <reason>" one per line.
+
+**Charts.** All three: x-axis months "Mon YYYY", y-axis compact numbers, no animation. A click on
+any month (bar, line or empty space) selects that month in the Monthly table and scrolls the row
+to the centre (smooth). Reference lines: "Status" (amber, dashed, label top-left) at the status
+month and "Today" (grey, dotted, label top-right) at the browser's current month, each only when
+that month is on the chart; "Today" is left out when it equals the status month. Tooltip box:
+header "<Mon YYYY> · <status word>" (`STATUS_LABEL` of the month); then only items that are not
+zero; "Nothing this month" when none.
+1. **"Cash per month"** (+ " · <ccy>" when there is a chart currency), full width,
+   `data-testid="cash-chart"`, stacked bars around zero (`chartMonths`: with more than one
+   currency only the lines of the chart currency; with one, all lines):
+
+   | Series | Colour | Lines summed |
+   |---|---|---|
+   | Rent paid | #3987e5 | RENT + RENT_REDUCTION (never filtered by the rate chips) |
+   | MR paid | #8b7cf6 | MR_ACCRUAL + GAP + ADJ_DEBIT + ADJ_CREDIT of the shown rates |
+   | End of lease | #c98500 | EOL_COMP of the shown rates |
+   | Event costs out | #d55181 | EVENT_COST of the shown rates |
+   | Claims back | #199e70 | MR_CLAIM + LESSOR_CONTRIBUTION of the shown rates (negative, below zero) |
+
+   A series that is zero in every month is left out (legend included). Bar look per month:
+   Approved = solid colour; Estimate · not checked yet and Partly approved = the same colour
+   lighter (opacity 0.62); Projected = hatched (45° stripes of the colour over a 28 % tint). Legend
+   line under the chart: "Approved" (solid swatch), "Estimate · not checked yet" (lighter swatch),
+   "Projected" (hatched swatch), "Click a month to open it in the table". Tooltip
+   (`cashTipItems(d, ccy)`): each non-zero series "<amount 2 dp> <ccy>" with its colour; "MR
+   paid" is followed by one indented line per rate label with a non-zero amount (no currency).
+   Export (icon menu) `cashflow_monthly`: Month, Status, Rent paid, MR paid, End of lease, Event
+   costs out, Claims back (+ PNG of the chart). Tests: Oct 2026 → items ["Rent paid"] and header
+   word "Estimate · not checked yet"; Feb 2027 → status projected, items ["Rent paid", "MR paid",
+   "PRSV ESN 900111", "LLP ESN 900111", "Claims back"]; Sep 2026 → approved.
+2. **"Reserve balances"** (+ " · <ccy>"), left half: one line per shown rate label that has a
+   balance (with a chart currency, only rates in that currency), in the rate colour; a month without a balance keeps the previous one (carried forward;
+   blank before the first). Tooltip: each label's balance (2 dp). Empty: "No reserve balance."
+   Export `cashflow_balances`: Month + one column per label.
+3. **"Utilisation"**, right half: lines FH #3987e5, FC #17b3a3, APU h #e0a458 (only those that
+   have values); in-shop months shaded amber (12 %) as runs of consecutive months. Header text
+   "Shaded = in shop" + ⓘ (`inShop` hint). Tooltip: FH / FC / APU h (1 dp) and "In shop <n> d" when
+   in shop. Empty: "No utilisation." Export `cashflow_utilisation`: Month, the shown of FH / FC /
+   APU h, In shop days.
+
+**Monthly table** (panel "Monthly", max height 68 % of the window, sticky header, first column and
+footer):
+- Header row 1: "Month" (over both header rows), one group per shown rate label (four columns,
+  label as the API gives it), "Month total" (five columns). Header row 2: per rate the unit ("FH",
+  "FC", "APU h", "Month"; "Qty" when unknown), "Rate", "Amount", "Balance"; then "Rent", "Event
+  costs", "Claims", "Own share" (+ ⓘ `ownShare`), "Total".
+- Month cell: status marker (Approved = green check; Partly approved = faded green check;
+  Estimate · not checked yet = small dotted grey circle; Projected = small blue ring; hover = the
+  word), the month, and an amber "Shop" tag (hover "In shop <n> days") when in shop.
+- Rate cells: Qty (1 dp, else "—") followed by an amber "·<n>d" (hover "In shop <n> days") when
+  the unit was in the shop; Rate (2 dp, grey; blank when none); Amount: source marker (green
+  check when approved, blue ring when projected, else dotted) + amount (2 dp; negative green;
+  "—" when the rate had no amount that month). When an approved amount differs from our estimate
+  by 0.01 or more the amount is dotted-underlined with hover "Estimate <estimate 2 dp>". A Gap
+  adds an amber "Gap" chip (hover "<gap note> · <qty 1 dp> × <rate 2 dp> = <amount 2 dp>", e.g.
+  note "status TSN 45,670.0 − expected 45,050.0") and tints the amount cell amber; then the flag
+  badges (below); Balance (2 dp, else "—").
+- Month total: Rent = the month's rent with its marker (approved when any rent line is approved;
+  hover estimate when different), "—" when zero and not approved; Event costs, Claims, Own share,
+  Total = the API totals of the month (one figure per currency, each followed by its small
+  currency code when there is more than one currency; "—" when zero; negatives green; Total
+  medium weight).
+- Rows: click = select (highlighted with an outline; no scroll); projected rows slightly dimmer;
+  a month with a Gap has the whole row tinted amber.
+- Footer "Total": per rate Σ Qty (1 dp, "—" when 0), blank, Σ Amount, closing balance (last
+  balance in the window); Month total columns = Σ of the API totals of all rows, per currency.
+- Under the table, the marker legend (`data-testid="source-legend"`) + ⓘ (`source` hint), each
+  item = marker icon + word + text: [green check] "Approved" " — invoice checked in Invoice
+  Controlling"; [dotted circle] "Estimate · not checked yet" " — utilisation × rate"; [blue ring]
+  "Projected".
+- Export (icon menu) `cashflow_table`: "Month", "Status" (the word), per shown rate "<label>
+  <unit|Qty>", "<label> Rate", "<label> Amount", "<label> Balance", then "Rent", "Event costs",
+  "Claims", "Own share", "Total" from the API totals (with more than one currency: each of the five
+  per currency, "<name> <ccy>"); PNG of the table.
+- **Flag badges** (`FLAG_TEXT` [short, hover]; only the flags in `BADGE_FLAGS` show as badges in
+  the Amount cell; the others have texts but no badge):
+
+  | Flag | Badge | Hover | Badge shown |
+  |---|---|---|---|
+  | no_utilisation | No util. | No utilisation reported for this month: no MR. | yes |
+  | gap_negative | Gap − | Status is below the reported utilisation: flagged, not credited. | yes |
+  | gap_unknown | Gap ? | No TSN/CSN reading to compute the gap. | yes |
+  | balance_entered | Entered | Balance reset to the figure you entered. | yes |
+  | invoice_difference | Diff | Invoice differs from our estimate. | yes |
+  | cap_binding | Cap | Claim limited by the cap. | yes |
+  | above_cap_forfeited | Forfeit | Balance above the cap forfeited. | yes |
+  | claimed_at_redelivery | Redel. | Back after redelivery: claimed at redelivery. | yes |
+  | no_opening_balance | No open. | No opening balance: starts at 0. | yes |
+  | opening_from_history | Hist. | Opening balance taken from the actual history. | yes |
+  | cost_currency_differs | Ccy | Event cost in another currency than the reserve. | yes |
+  | in_shop | Shop | Unit in the shop part of the month: less flying, less MR. | no (shown as "·<n>d") |
+  | part_month | Part | Delivery or redelivery inside the month: prorated. | no |
+  | ratio_undefined | Ratio | No cycles this month: previous FH/FC ratio used. | no |
+  | no_event_cost | No cost | No event cost found: own share unknown. | no |
+  | status_date_differs | As-of | Status as-of date is not in the status month. | no |
+
+  An unknown flag would show its name with "_" as spaces.
+
+**Shop visits** (panel "Shop visits · <n>", only when the result has visits; sorted by `start`):
+columns Visit month (a link "Mon YYYY" that selects and scrolls to that month in the Monthly table;
+a projected visit adds the blue ring), Unit (serial, else unit_id), Events (joined ", "), TAT days
+("—"), Return (return month "Mon YYYY", else "—"), Cost, Claim (green), Own share (+ ⓘ `ownShare`;
+medium weight, followed by the small currency code). Projected visits slightly dimmer. Export
+`cashflow_visits`: Visit month, Unit, Events, TAT days, Return month, Cost, Claim, Own share,
+Currency, Source (the API source value, e.g. projected / actual_visit).
+
+**Notes** (`issues` non-empty): a closed fold-out "Notes · <n>"; each line "<LEVEL> <message>",
+ERROR red, WARNING amber, e.g. "WARNING TS-EXA: utilisation after the status month ignored."
+
+**Lines table** (panel "Lines · <shown> of <all>", numbers with thousands separators; only when
+the result has lines). It lists every line of the result in the window — all rates, whatever the
+rate chips and the bar's Event / Asset filters — with its own filters:
+- Filter row (`data-testid="lines-filters"`): multi-selects **Event** (event_id, else "—"),
+  **Type** (type words, in order of first appearance), **Asset / serial** (serial, else unit_id),
+  **Source** (in the order Approved, Estimate, Projected, Gap, Recorded visit; only those present),
+  **Lease** (only when there is more than one lease); **Search** box (aria-label "Search lines"):
+  case-insensitive text match on month, lease, asset, serial, unit, event, rate label, type word,
+  source word, note and currency; **Clear** (shown when any filter or search is set) empties all.
+- Columns (`LINE_COLS`), each header a sort button (first click ascending, second descending,
+  third off; blanks last; equal values keep the API order): Month ("Mon YYYY"), Lease ("—"),
+  Asset · serial ("<asset> · <serial>" when they differ, else the asset), Event ("—"), Period
+  (`period_no`, "—"), Type, Qty ("<1 dp> <FH | FC | APU h | MONTH>", "—"), Rate (2 dp, "—"),
+  Amount (2 dp; negative green; MR balance lines grey), Ccy, Balance after (2 dp, "—"), Source.
+- Type words (`TYPE_LABEL`): RENT and RENT_REDUCTION "Rent", MR_ACCRUAL "MR paid", GAP "Gap",
+  MR_BALANCE "MR balance", MR_CLAIM "Claim", LESSOR_CONTRIBUTION "Lessor contribution",
+  EVENT_COST "Event cost", ADJ_DEBIT and ADJ_CREDIT "Adjustment", EOL_COMP "End of lease",
+  MR_PAYMENT "MR payment", MR_REIMBURSEMENT "Reimbursement"; any other type: "_" → space, lower
+  case, first letter capital.
+- Source words (`sourceLabel`): a GAP line → "Gap" (amber chip); source invoiced → "Approved"
+  (green check); projected → "Projected" (blue ring); actual_visit → "Recorded visit" (dotted
+  marker); estimate → "Estimate" (dotted marker).
+- Row hover = the line's note; GAP rows tinted amber; projected rows slightly dimmer.
+- At most 1,000 rows drawn; then "First 1,000 shown · export for all."; no match → "No lines
+  match."
+- Export (icon menu, disabled when no line matches) `cashflow_lines` = exactly the filtered and
+  sorted lines, columns Month (YYYY-MM), Lease, Asset · serial ("<asset> · <serial>"), Event,
+  Period, Type, Qty, Rate, Amount, Ccy, Balance after, Source.
+- Test (18 fixture lines): "Lines · 18 of 18"; Type "MR paid" → 10 of 18; + Source "Approved" →
+  2; Clear, Source "Gap" → 1; Clear, search "45,670" → 1; Event "PRSV" → 8; Amount sorted
+  ascending → first −950,600.00, descending → first 5,408,000.00; "MR paid", "Event cost" and
+  "Claim" appear; CSV export has those 12 columns, 8 rows, first Amount 5408000, every Event PRSV.
+
+**Words on this page** (§B9): never "computed", "performed", "accrual" or "correction" on screen;
+the test asserts the page text contains none of "performed", "computed", "accrual" and no "Tag".
+
+**Tests** (`src/components/cashflow/AssetCashFlow.test.tsx`, 13, all pass; fictional fleet
+TS-EXA / ESN 900111 / 900222; the API and the file export are mocked; charts get a fixed size):
+- Page: "sends every filter to the API and refetches on change" (first call `{kind AIRCRAFT,
+  asset TS-EXA, mode combined, from "", to ""}`; From 2026-10, To 2027-03; "Full lease" → 2026-01
+  … 2029-12; "Engine" → `{kind ENGINE, asset 900111}`; `cfPath` example); "has exactly three modes
+  with user words and maps them to the API mode"; "hiding a rate hides its columns but never
+  changes totals"; "clicking a month in the chart or the visits list scrolls the table there and
+  highlights it" (first bar → Sep 2026 selected and scrolled; visit link "Dec 2026" → Dec
+  selected, Sep not); "names missing status calmly and keeps issues under Notes" ("Notes · 1"
+  closed); "exports with the same params (shown rates only when some are hidden)"; "highlights the
+  gap line amber with its note, and shows flags and sources" (Nov 2026 row `data-gap`, Gap chip
+  label contains "status TSN 45,670.0", Oct has a `no_utilisation` badge, Sep has "Approved"
+  markers and the hover "Estimate 37,200.00", legend contains "Estimate · not checked yet",
+  Checked "1 of 3 months"); "Event filter in the bar picks the monthly rates; totals stay";
+  "Lines table: filters, search, sort, count and export of exactly the filtered lines"; "shows
+  short empty states: no assets, projection without status".
+- Helpers: "tooltip lists only non-zero series, status once in the header word"; "KPIs come from
+  every rate; balances close per rate; checked months count past months"; "quick picks".
 
 ## B8. Upload formats
 
@@ -2645,7 +3026,12 @@ aliases. Each tab offers a sample file with 2–3 example rows.
 
 ## B9. Conventions and user preferences
 - **Words.** Never the word "correction"; say edit / update / change. Use plain wording such as
-  Edit and Save.
+  Edit and Save. On screen also never "computed", "performed" or "accrual" (user rule, recorded
+  with the Cash Flows rebuild, frontend 964445f): say Actual / Actual & projected / Projected for
+  the modes, "MR paid" for a monthly reserve payment, "Estimate · not checked yet" for a figure
+  of ours not yet matched to an approved invoice, "Approved" for an approved invoice figure,
+  "Recorded visit" for a shop visit from Event_History. API values (`performed`, `MR_ACCRUAL`,
+  `estimate`) stay as they are in data and files.
 - **Text.** Minimal on-screen explanation. No small explanation lines under fields, and hover help
   (ⓘ InfoTip, §B7.6) instead of paragraphs. A hover text says what the item is, how to fill it
   and gives one example.
@@ -2680,6 +3066,66 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   Active_From_Year, and older rows stay as history (§B5.14).
 
 ## B10. Change log (newest first)
+
+### 2026-12-17 — v1.11 (Cash Flows page rebuilt: frontend)
+- **Cash Flows page rebuilt per asset** (§B7.7). Why: the approved plan
+  (`docs/finance/CASHFLOW_INVOICE_PLAN.md` §2, spec `cashflow_by_asset.md`) — the page now shows
+  the backend cash flow by asset of v1.10 (§B5.15) instead of the classic lease lines. Frontend
+  964445f:
+  - `src/routes/_authenticated/cashflows.tsx`: the old page (Lease / Asset / From / To / Tag
+    filters on `GET /finance/cashflows`, tags actual / computed / projected) replaced by
+    `AssetCashFlow`; new page description.
+  - `src/components/cashflow/AssetCashFlow.tsx` (new): filter bar — Asset kind (Aircraft /
+    Engine / APU, empty kinds disabled), asset picker (drop-down, searchable from 15 assets),
+    Mode Actual / Actual & projected (default) / Projected → performed / combined / projection,
+    From → To with quick picks Last 12 months / This year / Next 5 years / Full lease, chart
+    currency, Event and Asset / serial filters, rate chips with "Show all", Export (Excel / CSV;
+    `rates=` only when some rates are hidden); no-status note; KPI strip (Rent + MR paid, Claims
+    back, Event costs, Own share, Reserve balance, Checked "X of Y months"); Missing status and
+    "<n> skipped"; Notes fold-out; empty states.
+  - `src/components/cashflow/CashFlowCharts.tsx` (new): "Cash per month" stacked bars (Rent paid,
+    MR paid, End of lease, Event costs out, Claims back; solid = Approved, lighter = Estimate · not
+    checked yet, hatched = Projected), "Reserve balances" lines, "Utilisation" FH / FC / APU h with
+    shaded shop months; Status / Today lines; tooltip "<month> · <status>" with non-zero items
+    only; click a month → the table scrolls there.
+  - `src/components/cashflow/CashFlowTable.tsx` (new): Monthly table (per rate Qty / Rate /
+    Amount / Balance, Month total Rent / Event costs / Claims / Own share / Total; markers
+    Approved / Partly approved / Estimate · not checked yet / Projected; Gap chip and amber row;
+    flag badges; footer totals; marker legend); Shop visits table.
+  - `src/components/cashflow/CashFlowLines.tsx` (new): Lines table with Event / Type / Asset /
+    serial / Source / Lease filters, search, sortable columns, "Lines · X of Y", export of the
+    filtered lines; type words ("MR paid", "Event cost", "Claim", …) and source words (Approved /
+    Estimate / Projected / Gap / Recorded visit).
+  - `src/lib/cashflow-asset.ts` (new): the pure helpers (query strings, month rows, month status,
+    checked months, chart series, KPIs, quick picks, flag texts, type / source words, Lines filter
+    and sort).
+  - `src/lib/api.ts`: `cashflowAssets`, `cashflowAsset` (through `fullCashFlow`),
+    `cashflowAssetExport`. `src/lib/queries.ts`: `q.cashflowAssets`, `q.cashflowAsset` (keeps
+    the previous answer while loading). `src/lib/hints.ts`: `CASHFLOW_HINTS` (§B7.6).
+    `src/types.ts`: `CfAssetKind`, `CfMode`, `CfAsset`, `CfRate`, `CfSource`, `CfLine`, `CfVisit`,
+    `CfTotal`, `CfMissingStatus`, `AssetCashFlow`, `CfParams`.
+  - Tests: `src/components/cashflow/AssetCashFlow.test.tsx` (new, 13 tests, pass).
+- **Backend:** unchanged (e82fdb1). Uncommitted backend work (Invoice Controlling) is not
+  described.
+- **Still in progress** (§B12): Invoice Controlling.
+- **This document:** version v1.11; header; §B2 frontend files and tests; §B5.15 page pointer;
+  §B7.2 Cash Flows bullet; §B7.4 Event costs note; §B7.6 `CASHFLOW_HINTS`; new §B7.7; §B9 on-screen
+  words; §B12 Cash Flows page moved to built.
+- **Differences noted** (code described):
+  - The exported file's "Month total" columns follow the `rates` filter (backend totals are of
+    the returned lines, §B5.15), so with hidden rates they are smaller than the screen's totals,
+    which always cover every rate.
+  - The marker legend and the `source` hover say "invoice checked in Invoice Controlling", but
+    Invoice Controlling is not built; today a figure is Approved when its Invoice_Lines row has
+    Approved = yes (or it comes from MR_Ledger).
+  - The Lines table has a "Period" column (`period_no`), but `GET /finance/cashflows/asset` lines
+    carry no `period_no` (`LINE_KEYS`, §B5.15), so it always shows "—".
+  - `CASHFLOW_HINTS.gap` is defined but not shown anywhere.
+  - The `gap_unknown` badge hover says "No TSN/CSN reading to compute the gap." ("compute" is
+    close to the banned on-screen word "computed", §B9).
+  - Plan wording "Performed | Projection | Combined" and markers "Invoiced / Estimate" were built
+    as Actual / Actual & projected / Projected and Approved / Estimate · not checked yet /
+    Projected (§B12).
 
 ### 2026-12-17 — v1.10 (cash flow by asset: backend)
 - **Cash flow by asset, backend** (§B5.15, §B6.2). Why: the user approved the Cash Flows rebuild
@@ -3139,27 +3585,24 @@ built:
 
 Approved plan `docs/finance/CASHFLOW_INVOICE_PLAN.md` (user, 2026-12-17) and implementation spec
 `docs/finance/specs/cashflow_by_asset.md` (committed with backend d33fa97). **Built:** plan §1
-Event_Costs (backend d33fa97, frontend 0faff31; §B5.14, §B7.4) and the **backend** of the cash
+Event_Costs (backend d33fa97, frontend 0faff31; §B5.14, §B7.4); the **backend** of the cash
 flow by asset (backend e82fdb1): modes, visits, EVENT_COST / GAP lines, sources, flags, entered
 balances from their date, ledger per month, claim timing with TAT for projected and recorded
 visits, approved invoice amounts replacing the estimate, asset picker, xlsx / csv export and the
-§10 consistency test — described in §B5.1, §B5.4, §B5.15 and §B6.2. **Still in progress (not
-built):** the frontend Cash Flows page rebuild and Invoice Controlling.
+§10 consistency test — described in §B5.1, §B5.4, §B5.15 and §B6.2; and the **frontend Cash
+Flows page** (frontend 964445f, §B7.7). **Still in progress (not built):** Invoice Controlling.
 
-**1. Cash Flows page rebuilt in place** (`/cashflows`, not in Lease Manager) — frontend, not built.
-The page today still shows the classic `/finance/cashflows` lines (§B7.2).
-- Filters: asset kind (Aircraft / Engine / APU) → asset (from `GET /finance/cashflows/assets`);
-  From / To with quick picks (last 12 months, this year, next 5 years, full lease); mode
-  Performed | Projection | Combined; show / hide each rate (`rates`). Everything recomputes with
-  every filter; from/to and rate filters never change amounts or balances (the backend already
-  guarantees this).
-- Charts: monthly stacked bars (rent, each reserve accrual, claims back, event cost out); reserve
-  balance lines per rate; FH / FC per month with shop months shaded. Hover = month figures; click
-  = scroll the table to that month.
-- Monthly table per rate: utilisation, rate in force, amount, balance, source marker (Invoiced /
-  Estimate); rent, event costs, claims, own share (cost − claim), monthly total. Export Excel and
-  CSV through `GET /finance/cashflows/asset/export`.
-- Missing-status texts and skipped units shown from the route's `missing_status` / `skipped`.
+**1. Cash Flows page rebuilt in place** (`/cashflows`, not in Lease Manager) — **built** (frontend
+964445f); the specification is §B7.7. Built as planned (asset kind → asset; From / To with the four
+quick picks; three modes; show / hide each rate; three charts with hover and click-to-scroll;
+monthly table per rate with source markers, rent, event costs, claims, own share and totals;
+Excel / CSV export; missing-status and skipped units), with these differences from the plan text:
+the mode words on screen are Actual / Actual & projected / Projected (API values performed /
+combined / projection); the source markers are Approved / Estimate · not checked yet / Projected
+(not "Invoiced / Estimate"); the page adds a KPI strip ("Checked: X of Y months"), Event and
+Asset / serial filters for the rate chips, a Shop visits table, Notes and a filtered Lines table;
+`rates` is sent only on export, never on the screen request (screen totals always cover every
+rate).
 
 **2. Invoice Controlling** (new Lease Manager tab after "Reserves & claims"; sub-tabs **Rent** and
 **Maintenance**) — backend routes and frontend, not built.

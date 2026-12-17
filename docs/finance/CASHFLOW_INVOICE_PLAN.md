@@ -91,3 +91,23 @@ Flow:
 ## 4. Defaults (approved)
 Negative gap flagged only · positive gap one line in the status month · claim in the return month ·
 difference flag > max(0.5 %, 1 currency unit) · old Cash Flows page rebuilt in place.
+
+## 5. Invoice Controlling — user decisions (2026-12-17, approved "yes to all")
+1. **Upload anywhere**: a global "Upload invoice" button (app header) and one in the Invoice Controlling tab.
+   The user does NOT pick the aircraft: Claude reads the PDF and detects lessor, asset (tail / ESN / APU SN),
+   lease, month(s) and category; if unsure, the user picks from a short candidate list.
+2. **Review screen** opens at once: PDF on the side; table: invoice line as written → matched rate,
+   Estimate, Invoiced, Difference (flag), Why (explanation). Approve / Reject per line or whole invoice;
+   unmatched lines assigned with one click.
+3. **Monthly board** in Lease Manager → Invoice Controlling: estimate shown before any invoice arrives;
+   status per month+line: Awaiting invoice / To review / Approved / Approved with difference / Rejected;
+   click a month to open its review; upload there with lease+month prefilled.
+4. **Bell reminders**: "Invoice not received" (month closed, estimate exists, no invoice) and
+   "Invoice to review" (pending decision).
+5. **Find invoices**: in Invoice Controlling, a searchable list of all invoices with filters
+   (category, lease/asset, lessor, month range, status, amount, invoice no.) and categories
+   **Rent**, **Maintenance reserves**, **Maintenance claims** (claims = reimbursements requested from the
+   lessor after a shop visit). Plus a free-text box: the user describes what they want
+   ("PRSV claims for SX-DVS in the first half of 2026") and Claude turns it into the filters (shown as chips
+   the user can edit) — never a free-form database query.
+6. Later (not now): forwarding email address that drops invoices into the review list.
