@@ -1,6 +1,6 @@
 # FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
 
-Version: v1.7 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+Version: v1.8 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
 downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 added the TAT
 round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
 overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
@@ -20,9 +20,11 @@ period it joins (§B5.8.1), how an amended single rate escalates (§B5.3) and th
 rate" hint; v1.7 adds the all-units rate of an event not projected on the aircraft (charged on
 the installed engines / APU of the event's kind, §B5.4), the Reserves all-units item leaving out
 units with their own item (§B6.3), the all-units row naming its serials (§B7.5) and the test of
-the amended-rate escalation (§B5.3).
-It covers both repositories up to backend `98e7bf0` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and
-frontend `4f80973` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
+the amended-rate escalation (§B5.3); v1.8 adds the reserve-balance form that edits the latest
+entered balance, lists every entry ("used" / "history") with remove, and offers "Add as a newer
+statement" (§B7.5).
+It covers both repositories up to backend `c925f24` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and
+frontend `e906052` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
 
 How this document is built:
 - **Part A** is the approved data-platform schema v0.2 of 2026-12-07, kept word for word. It holds
@@ -452,7 +454,11 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   - technical tests: APU hours (`tests/technical/test_apu_hours.py`, also the TAT downtime and
     `downtime_fraction` tests), interpolation, consistency, and others
 - Frontend: `npm run test` (vitest), `npm run lint`, `npm run build`. Among the suites:
-  `src/components/db/ReservesClaims.test.tsx` (claim check box),
+  `src/components/db/ReservesClaims.test.tsx` (claim check box; reserve balance: "Update balance"
+  opens with Balance date "2026-06-30" (the latest entry), after changing it to "2026-12-01" and
+  Balance to "410,000" the list still shows "used", and "Add as a newer statement" calls
+  `dbAddRow` with `{sheet: "MR_Opening_Balances", row: {Event_ID: "PRSV", As_Of_Date:
+  "2026-12-01", Balance: 410000}}`),
   `src/components/db/LlpRegistry.test.ts` (hover lookup) and
   `src/components/db/LeaseDetails.test.tsx` (rent schedule: lists $200,000 and $180,000; "Rent
   changes from a date" → Rent from 2029-01-01, New monthly rent "210,000" → Save calls
@@ -967,6 +973,12 @@ its other findings are listed in §B11.
   - C10 flags a claim greater than the balance.
 - **Opening balance.** An MR_Opening_Balances row starts the reserve the day after `As_Of_Date`,
   shown as an MR_BALANCE line tagged actual.
+  - With several rows for one reserve (lease, event, unit), only the one with the latest
+    `As_Of_Date` is used (`ob = max(ok_obs, key=as_of)` in `src/fleet_erp/financial/engine.py`);
+    older rows are history and do not affect the reserve.
+  - Rows dated after Config `As_Of_Date` are ignored (WARNING "MR_Opening_Balances <key>
+    <date>: after As_Of_Date — ignored."); rows in a currency other than the lease's are left out
+    (C11). A row dated before delivery stands at delivery (INFO).
 - **End of lease.** The balance left at redelivery is shown as "end-of-lease balance — retained by
   lessor".
 - **Lease periods and gaps:**
@@ -1762,7 +1774,38 @@ new rates from a date (the older rate is kept)"). Field labels with a `RATE_HINT
   Unit_ID → "Unit <Unit_ID>"; the all-units row → its serials, i.e. the distinct `unit_id`s of
   its `balance_now` entries, leaving out blanks and the lease's Asset_ID: one → "Unit V13100",
   more → "Units <a>, <b>"; "each unit" only when there are none.
-- **"Enter balance" / "Update balance".** Toast: "Balance saved — reserve recalculated".
+- **"Enter balance" / "Update balance"** (button per row; "Update balance" when the row has an
+  entered balance). Opens the panel **"Reserve balance · <Event_ID>[ · <Unit_ID>]"** with a close
+  ✕ (aria-label "Close") — `BalanceForm` in `src/components/db/ReservesClaims.tsx` (frontend
+  e906052).
+  - Text: "The balance the reserve held on a date (e.g. from the lessor's statement). The reserve
+    builds up from the latest one; claims and accruals up to that date are already in it."
+  - **Entries list** (only when the item has entered balances, `item.opening`, sorted by date by
+    the backend): a small table, newest first, one row per MR_Opening_Balances entry — date
+    (`nice`), balance (`money`, right-aligned), then "used" for the newest (medium weight) and
+    "history" for older ones (grey), and a remove button (trash icon, title "Remove this entry",
+    aria-label "Remove balance of <YYYY-MM-DD>"). Remove calls `api.dbDeleteRow({sheet:
+    "MR_Opening_Balances", key: {Lease_ID, Event_ID, Unit_ID (blank → ""), As_Of_Date}})`
+    (`DELETE /db/table/MR_Opening_Balances/row`), refreshes all queries and toasts "Balance entry
+    removed — reserve recalculated"; errors toast the message. Removing the "used" entry makes the
+    next older one used.
+  - **Fields:** "Balance as of" (date input, aria-label "Balance date") and "Balance" (text,
+    decimal, right-aligned, aria-label "Balance"). Both open **filled with the latest entered
+    entry** (its As_Of_Date and Balance); empty when there is none.
+  - **Buttons** (disabled without a date, without a valid number, or while saving):
+    - **"Save"** (labelled **"Save balance"** when no balance is entered yet). Writes the row
+      `{Lease_ID, Event_ID, Unit_ID, As_Of_Date, Balance (parsed, commas allowed), Notes "Entered
+      in Lease Manager"}`:
+      - date equal to an existing entry's date → `dbUpdateRow` on that key (amount changed);
+      - otherwise, when an entry exists → `dbDeleteRow` of the latest entry, then `dbAddRow` of
+        the new row, so the shown entry really moves to the new date (no old entry left behind);
+      - no entry yet → `dbAddRow`.
+    - **"Add as a newer statement"** (outline; shown only when an entry exists and the date
+      differs from the latest entry's date) → `dbAddRow` only; the old entry stays as "history".
+      (When the date equals an older history entry's date, that entry is updated instead.)
+  - On success: the panel closes, all queries refresh, toast "Balance saved — reserve
+    recalculated"; errors toast the message.
+  - The engine uses the entry with the latest As_Of_Date (§B5.4).
 - **"Add a claim":** upload a claim invoice that Claude reads (`/claims/read`), or type it.
   - Fields: Event (`<event> · <unit>`), Claim date, Amount, **Currency** (3 letters, shown upper
     case, placeholder "lease", aria-label "Claim currency", frontend 1051b48), "Invoice total" (ⓘ,
@@ -2005,6 +2048,25 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   steps (§B5.8.1). An amended rate keeps the contract's escalation (Amend hint "(kept)", §B5.3).
 
 ## B10. Change log (newest first)
+
+### 2026-12-17 — v1.8 (reserve balance: edit the entry shown, newer statement, entries with remove)
+- **Update balance edits the latest entered balance** (§B7.5, §B5.4). Why: the user changed the
+  date of the 12Y reserve balance in "Update balance", but the form always opened empty and a new
+  date was added as another row, so the old 31 Dec 2025 entry stayed shown (and the panel kept
+  saying "Latest entered … as of 31 Dec 2025"). Frontend e906052
+  (`src/components/db/ReservesClaims.tsx` `BalanceForm`, `ReservesClaims.test.tsx`):
+  - the form opens filled with the latest entry's date and amount;
+  - all entries listed newest first, "used" / "history", each with a remove button
+    (`dbDeleteRow` on MR_Opening_Balances, key Lease_ID / Event_ID / Unit_ID / As_Of_Date; toast
+    "Balance entry removed — reserve recalculated");
+  - "Save" ("Save balance" when none exists): same date → update the row; other date → delete
+    the latest row and add the new one, so the date really changes;
+  - "Add as a newer statement" (only when the date differs from the latest) adds a row and keeps
+    the old one as history;
+  - the help text now says the reserve builds up from the latest balance (the "Latest entered: …
+    — a later date replaces it from then on." sentence is gone).
+  - No backend change: the engine already uses the latest As_Of_Date (§B5.4 now states it). The
+    v1.7 schema itself was committed with backend c925f24.
 
 ### 2026-12-17 — v1.7 (all-units rate on the installed engines / APU, Reserves own-rate units, serials on the all-units row)
 - **All-units rate of an event not projected on the aircraft** (§B5.4). Why: such a rate (e.g. a
