@@ -208,7 +208,7 @@ def event_history(wb) -> list[dict]:
         out.append({"row": i, "unit_id": uid, "event_id": eid, "date": _d(r.get("Event_Date")),
                     "raw_date": r.get("Event_Date"),
                     "tsn": _n(r.get("TSN_At_Event")), "csn": _n(r.get("CSN_At_Event")),
-                    "cost": _n(r.get("Cost"))})
+                    "cost": _n(r.get("Cost")), "currency": _s(r.get("Currency")).upper()})
     return out
 
 

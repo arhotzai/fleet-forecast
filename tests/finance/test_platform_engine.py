@@ -303,8 +303,12 @@ def test_ob_example1_opening_balance_and_ledger():
     assert sep["amount"].tolist() == [2227.89] and sep["tag"].tolist() == ["computed"]
     nov = _at(df, "MR_ACCRUAL", "2026-11-01")
     assert nov["amount"].tolist() == [2294.73] and nov["tag"].tolist() == ["projected"]
-    assert _at(df, "MR_ACCRUAL", "2026-06-01").empty                  # ≤ OB date
-    assert any("ledger gap 2026-09" in m for _, m in res.issues)
+    # cashflow_by_asset §7: history is computed from the reserve start; the June ledger accrual is
+    # shown (invoiced) but sits inside the entered balance of 30 Jun (month end → nothing added after it)
+    jun = _at(df, "MR_ACCRUAL", "2026-06-01")
+    assert jun["amount"].tolist() == [2227.89] and jun["balance_after"].tolist() == [61250.00]
+    assert _at(df, "MR_ACCRUAL", "2025-06-01")["amount"].tolist() == [2163.00]          # 2100 × 1.03
+    assert not any("ledger gap" in m for _, m in res.issues)          # §8: no warning for estimate months
     assert any("on/before the opening" in m for _, m in res.issues)
     # without the ledger (what invoices reconcile against) Jul is computed
     comp = fe.run_full(ds, None, use_ledger=False).lines
@@ -335,8 +339,11 @@ def test_ob_example3_mid_month_opening_balance():
                                    "As_Of_Date": "2026-10-14", "Balance": 41870.00, "Currency": "USD"}])
     df = fe.run(ds, None)
     oct_ = _at(df, "MR_ACCRUAL", "2026-10-01")
-    assert oct_["units"].iloc[0] == pytest.approx(68.0) and oct_["amount"].tolist() == [2720.00]
-    assert _at(df, "MR_BALANCE", "2026-10-01")["amount"].tolist() == [41870.00, 44590.00]
+    # cashflow_by_asset §7 (mid-month entered balance): the October accrual keeps its full cash
+    # (124 FH × 40.00), only the 17/31 after the 14th builds on the entered 41,870.00
+    assert oct_["units"].iloc[0] == pytest.approx(124.0) and oct_["amount"].tolist() == [4960.00]
+    assert oct_["balance_after"].tolist() == [44590.00]
+    assert _at(df, "MR_BALANCE", "2026-10-01")["amount"].tolist() == [44590.00]
 
 
 def test_c10_ledger_claim_exceeds_balance_and_c11_excluded():

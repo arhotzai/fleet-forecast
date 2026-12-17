@@ -42,6 +42,7 @@ from fleet_erp import financial as fin                 # noqa: E402
 from fleet_erp.financial import engine as fin_engine   # noqa: E402
 from fleet_erp.financial import loader as fin_loader   # noqa: E402
 from fleet_erp.financial import reconcile as fin_reconcile  # noqa: E402
+from fleet_erp.financial import cashflow_asset as fin_asset  # noqa: E402
 from fleet_erp import consistency                      # noqa: E402
 from fleet_erp import notifications as fin_notify      # noqa: E402
 
@@ -1894,6 +1895,74 @@ def finance_cashflows(lease_id: str | None = None, lease: str | None = None, ass
             row["period_no"] = int(row["period_no"])
         out.append(row)
     return out
+
+
+# ── Cash flow by asset (docs/finance/specs/cashflow_by_asset.md) — the rebuilt /cashflows page.
+# Same session dataset + projection as every finance route (database mode included: the opened
+# database IS the session dataset); the three mode runs are cached on the finance result, so any
+# data change (which resets STATE["fin"]) drops them too.
+
+def _asset_cache() -> dict | None:
+    res = _fin()
+    if res is None:
+        return None
+    cache = getattr(res, "_asset_modes", None)
+    if cache is None:
+        cache = {}
+        res._asset_modes = cache
+    return cache
+
+
+def _asset_cf(asset: str, kind: str | None, mode: str, frm: str | None, to: str | None, rates: str | None) -> dict:
+    if kind and kind.upper() not in fin_asset.KINDS:
+        raise HTTPException(400, "kind must be AIRCRAFT, ENGINE or APU")
+    if (mode or "combined").lower() not in fin_asset.MODES:
+        raise HTTPException(400, "mode must be performed, projection or combined")
+    _month_arg(frm, "from")
+    _month_arg(to, "to")
+    ds = _ds()
+    if ds is None:
+        return fin_asset._empty(asset, kind, (mode or "combined").lower())
+    return fin_asset.cashflow_by_asset(ds, STATE.get("proj"), asset, kind, mode, frm, to, rates, cache=_asset_cache())
+
+
+@app.get("/finance/cashflows/assets")
+def finance_cashflow_assets():
+    """Assets for the Cash Flows picker: [{kind AIRCRAFT|ENGINE|APU, id, label, lease_ids,
+    first_month, last_month, has_status}]. Empty when no Leases / Event_Costs."""
+    ds = _ds()
+    if ds is None:
+        return []
+    return fin_asset.list_assets(ds, STATE.get("proj"), cache=_asset_cache())
+
+
+@app.get("/finance/cashflows/asset")
+def finance_cashflow_asset(asset: str, kind: str | None = None, mode: str = "combined",
+                           frm: str | None = Query(None, alias="from"), to: str | None = None,
+                           rates: str | None = None):
+    """Cash flow of one aircraft (its own rates + the engines / APU installed on it) or one engine /
+    APU: {asset, kind, mode, status_month, last_utilisation_month, lease_ids, rates, lines, visits,
+    totals, missing_status, skipped, issues}. mode = performed | projection | combined; from / to
+    (YYYY-MM) and rates (comma-separated labels) only filter — amounts and balances never change."""
+    return _asset_cf(asset, kind, mode, frm, to, rates)
+
+
+@app.get("/finance/cashflows/asset/export")
+def finance_cashflow_asset_export(asset: str, kind: str | None = None, mode: str = "combined",
+                                  frm: str | None = Query(None, alias="from"), to: str | None = None,
+                                  rates: str | None = None, format: str = "xlsx"):
+    """The same cash flow as a file: xlsx = sheet "Cash flow" (one row per month, a column group per
+    rate, month totals) + sheet "Lines" (every line); csv = the lines."""
+    fmt = (format or "xlsx").lower()
+    if fmt not in ("xlsx", "csv"):
+        raise HTTPException(400, "format must be xlsx or csv")
+    out = _asset_cf(asset, kind, mode, frm, to, rates)
+    name = "".join(c if c.isalnum() or c in "-_" else "_" for c in f"cashflow_{asset}_{out['mode']}")
+    if fmt == "csv":
+        return StreamingResponse(io.BytesIO(fin_asset.export_csv(out).encode("utf-8")), media_type="text/csv",
+                                 headers={"Content-Disposition": f"attachment; filename={name}.csv"})
+    return StreamingResponse(io.BytesIO(fin_asset.export_xlsx(out)), media_type=_XLSX_MIME,
+                             headers={"Content-Disposition": f"attachment; filename={name}.xlsx"})
 
 
 def _recon():

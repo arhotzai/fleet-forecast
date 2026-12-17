@@ -167,3 +167,91 @@ def test_event_costs_in_another_currency_is_flagged():
     df, issues = _run({"reimbursement": "lesser_of_cost"}, event_costs=rows)
     assert _at(df, "MR_CLAIM", "2027-01-01")["amount"].tolist() == [-100000.00]
     assert any("Event_Costs cost in EUR" in m and "no conversion made" in m for _, m in issues)
+
+
+# ─────────────────────────── spec cashflow_by_asset §1 (E1, E2) ───────────────────────────
+
+from fleet_erp.financial import cashflow_asset as ca            # noqa: E402
+
+E1_A = _ec("ENGINE", "CFM56-5B4", "PRSV", 4200000, cost_year=2020, pct=3.0, active=2020)
+E1_B = _ec("ENGINE", "CFM56-5B4", "PRSV", 5000000, cost_year=2025, pct=4.0, active=2025)
+E1_C = _ec("ENGINE", "CFM56-5B4", "PRSV", 5800000, cost_year=2029, pct=4.0, active=2028)
+
+
+def _e_ds(event_costs, leases=(), lease_events=(), as_of="2018-12-31"):
+    sheets = {"Config": [{"Setting": "As_Of_Date", "Value": as_of}],
+              "Fleet": [{"Tail": "TS-EXA", "Aircraft_Family": "A320X", "MSN": 9001, "LHENG_ESN": "900111",
+                         "RHENG_ESN": "900222"}],
+              "Components": [{"Component_ID": u, "Unit_Kind": "ENGINE", "Unit_Type": "CFM56-5B4"}
+                             for u in ("900111", "900222", "900333")],
+              "Unit_Status": [{"Unit_ID": u, "Event_ID": "PRSV", "Driver": "FH", "SLSV_FH": 1000.0}
+                              for u in ("900111", "900222", "900333")],
+              "Event_Costs": list(event_costs), "Leases": list(leases), "Lease_Events": list(lease_events)}
+    return Dataset(sheets={k: pd.DataFrame(v) for k, v in sheets.items() if v})
+
+
+def _e_proj(*visits):
+    ev = [{"Date": pd.Timestamp(d), "Unit_ID": u, "Unit_Kind": "ENGINE", "Unit_Type": "CFM56-5B4",
+           "Tail": "TS-EXA" if u != "900333" else "SPARE", "Event_ID": "PRSV", "Event": "PRSV", "TAT_Days": 30,
+           "Return_Date": pd.Timestamp(d) + pd.Timedelta(days=30), "Trigger": "LIMIT"} for u, d in visits]
+    return SimpleNamespace(events=pd.DataFrame(ev), unit_series=[], dates=list(pd.date_range("2018-12-31", "2032-12-31", freq="ME")))
+
+
+def _costs(out):
+    return {(x["visit_id"]): x["amount"] for x in out["lines"] if x["line_type"] == "EVENT_COST"}
+
+
+def test_event_cost_row_active_in_visit_year():
+    rows = [E1_A, E1_B]
+    assert event_cost(rows, "ENGINE", "CFM56-5B4", "PRSV", 2024) == (4727137.00, "USD")        # a: 4.2M × 1.03⁴
+    assert event_cost(rows, "ENGINE", "CFM56-5B4", "PRSV", 2027) == (5408000.00, "USD")        # b: 5M × 1.04²
+    assert event_cost(rows, "ENGINE", "CFM56-5B4", "PRSV", 2031) == (6326595.09, "USD")        # c: after the last row
+    assert event_cost(rows, "ENGINE", "CFM56-5B4", "PRSV", 2019) is None                        # d: before the first row
+    assert event_cost(rows + [E1_C], "ENGINE", "CFM56-5B4", "PRSV", 2028) == (5576923.08, "USD")  # e: 1.04^−1
+    # the same through the cash flow: the visit start year prices the EVENT_COST line (owned engine 900333)
+    visits = [("900333", "2024-06-30"), ("900333", "2027-03-15"), ("900333", "2031-05-31"), ("900333", "2019-10-31")]
+    out = ca.cashflow_by_asset(_e_ds(rows), _e_proj(*visits), "900333", kind="ENGINE", mode="projection")
+    assert _costs(out) == {"900333|2024-06-30": 4727137.00, "900333|2027-03-15": 5408000.00,
+                           "900333|2031-05-31": 6326595.09}
+    d = next(v for v in out["visits"] if v["start"] == "2019-10-31")
+    assert d["cost"] is None and d["own_share"] is None and "no_event_cost" in d["flags"]
+    note = next(x["note"] for x in out["lines"] if x["visit_id"] == "900333|2031-05-31")
+    assert note.startswith("Event Costs 2025")
+    out = ca.cashflow_by_asset(_e_ds(rows + [E1_C]), _e_proj(("900333", "2028-04-30")), "900333", mode="projection")
+    assert _costs(out) == {"900333|2028-04-30": 5576923.08}
+
+
+L_EXA = {"Lease_ID": "L-EXA", "Asset_Kind": "AIRCRAFT", "Asset_ID": "TS-EXA", "Leased_Owned": "Leased",
+         "Delivery_Date": "2026-01-01", "Redelivery_Date": "2029-12-31", "Currency": "USD"}
+
+
+def test_lease_event_cost_wins():
+    lev = {"Lease_ID": "L-EXA", "Event_ID": "PRSV", "Payment_Type": "MR", "Method": "FLAT", "Basis": "MONTH",
+           "Rate": 10000, "Unit_ID": "900111", "Rate_Start_Date": "2026-01-01", "Reimbursable": "Yes",
+           "Params": json.dumps({"event_cost": 5200000, "event_cost_date": "2026-07-01",
+                                 "event_cost_escalation_pct": 3.0})}
+    ds = _e_ds([E1_A, E1_B], [L_EXA], [lev], as_of="2026-11-30")
+    proj = _e_proj(("900111", "2027-03-15"), ("900111", "2027-08-31"), ("900222", "2027-03-15"),
+                   ("900333", "2027-03-15"))
+    air = ca.cashflow_by_asset(ds, proj, "TS-EXA", mode="projection")
+    c = _costs(air)
+    assert c["900111|2027-03-15"] == 5200000.00                    # no anniversary of 1 Jul 2026 by Mar 2027
+    assert c["900111|2027-08-31"] == 5356000.00                    # one anniversary (1 Jul 2027): × 1.03
+    assert c["900222|2027-03-15"] == 5408000.00                    # no lease cost for that engine → Event_Costs
+    spare = ca.cashflow_by_asset(ds, proj, "900333", kind="ENGINE", mode="projection")
+    assert _costs(spare) == {"900333|2027-03-15": 5408000.00}      # owned spare → Event_Costs
+
+
+def test_claim_cost_priced_in_the_visit_year_not_the_claim_month():
+    lev = {"Lease_ID": "L-EXA", "Event_ID": "PRSV", "Payment_Type": "MR", "Method": "FLAT", "Basis": "MONTH",
+           "Rate": 300000, "Unit_ID": "900111", "Rate_Start_Date": "2026-01-01", "Reimbursable": "Yes",
+           "Params": json.dumps({"reimbursement": "lesser_of_cost"})}
+    sheets = {"Config": [{"Setting": "As_Of_Date", "Value": "2026-11-30"},
+                         {"Setting": "MR_Without_Utilisation", "Value": "Yes"}],
+              "Fleet": [{"Tail": "TS-EXA", "Aircraft_Family": "A320X", "LHENG_ESN": "900111"}],
+              "Components": [{"Component_ID": "900111", "Unit_Kind": "ENGINE", "Unit_Type": "CFM56-5B4"}],
+              "Leases": [L_EXA], "Lease_Events": [lev], "Event_Costs": [E1_B]}
+    ds = Dataset(sheets={k: pd.DataFrame(v) for k, v in sheets.items()})
+    df = fe.run_full(ds, _e_proj(("900111", "2027-12-20"))).lines        # back 19 Jan 2028
+    claim = _at(df, "MR_CLAIM", "2028-01-01")
+    assert claim["amount"].tolist() == [-5408000.00]                      # 2027 price, not 2028's 5,624,320.00

@@ -1391,3 +1391,25 @@ def test_period_rates_follow_rent_steps(api):
     assert c.delete("/db/leases/L1/rent-steps/3", headers=as_("A")).status_code == 200
     pn = sorted(int(r["Period_No"]) for r in c.get("/db/table/Lease_Events", headers=as_("A")).json()["rows"] if r["Event_ID"] == "6Y")
     assert pn == [2]                          # joined back: period 2's own rate applies
+
+
+def test_cashflow_by_asset_in_database_mode(api):
+    """GET /finance/cashflows/asset(s) read the opened database exactly as the other finance routes."""
+    wb, _ = read_workbook(sample_bytes())
+    wb["Leases"] = pd.DataFrame([{"Lease_ID": "TLDB", "Asset_Kind": "AIRCRAFT", "Asset_ID": "DEMO-02",
+                                  "Leased_Owned": "Leased", "Delivery_Date": "2026-01-01",
+                                  "Redelivery_Date": "2027-12-31", "Monthly_Rent": 50000, "Currency": "USD"}])
+    wb["Lease_Events"] = pd.DataFrame([{"Lease_ID": "TLDB", "Event_ID": "6Y", "Payment_Type": "MR", "Method": "FLAT",
+                                        "Basis": "MONTH", "Rate": 1000}])
+    _create_db(api, raw=to_xlsx(wb))
+    api.post("/data/clear", headers=as_("A"))
+    assert api.post("/db/open", headers=as_("A")).json()["loaded"] is True
+    assets = api.get("/finance/cashflows/assets", headers=as_("A")).json()
+    assert any(a["id"] == "DEMO-02" and a["lease_ids"] == ["TLDB"] for a in assets)
+    body = api.get("/finance/cashflows/asset?asset=DEMO-02&mode=combined&from=2027-01&to=2027-03",
+                   headers=as_("A")).json()
+    rent = [x for x in body["lines"] if x["line_type"] == "RENT"]
+    assert [x["amount"] for x in rent] == [50000.0] * 3 and body["lease_ids"] == ["TLDB"]
+    assert {x["rate_label"] for x in body["lines"]} >= {"Rent", "6Y"}
+    # user B sees nothing of A's database
+    assert api.get("/finance/cashflows/assets", headers=as_("B")).json() == []
