@@ -1,6 +1,6 @@
 # FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
 
-Version: v1.6 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+Version: v1.7 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
 downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 added the TAT
 round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
 overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
@@ -17,9 +17,12 @@ a number by Edit details, the Overview Status worked out from today, and the Lea
 polish (scoped `.lm` CSS); v1.6 adds the forecast's use of the Fleet record's rent when the
 lease has none (loader, INFO issue), Rate_History rows of a removed rent step moving to the
 period it joins (§B5.8.1), how an amended single rate escalates (§B5.3) and the Amend "Current
-rate" hint.
-It covers both repositories up to backend `0136536` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and
-frontend `cb3861d` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
+rate" hint; v1.7 adds the all-units rate of an event not projected on the aircraft (charged on
+the installed engines / APU of the event's kind, §B5.4), the Reserves all-units item leaving out
+units with their own item (§B6.3), the all-units row naming its serials (§B7.5) and the test of
+the amended-rate escalation (§B5.3).
+It covers both repositories up to backend `98e7bf0` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and
+frontend `4f80973` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
 
 How this document is built:
 - **Part A** is the approved data-platform schema v0.2 of 2026-12-07, kept word for word. It holds
@@ -434,7 +437,9 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
     per-engine / LLP rates, turnaround: claim month and no flight-based MR in the shop, LLP
     catalogue escalation once a year, rent from Lease_Periods `test_rent_steps_from_lease_periods`,
     rate-card years `test_rate_card_year_shows_the_rate_from_its_escalation_date`, blank lease
-    rent from the Fleet record `test_blank_lease_rent_uses_the_fleet_record`)
+    rent from the Fleet record `test_blank_lease_rent_uses_the_fleet_record`, all-engines rate on
+    the installed engines `test_all_engines_rate_without_projection_uses_installed_engines_minus_own_rate`,
+    amended-rate escalation `test_amended_rate_escalates_with_the_contract_from_its_date`)
   - `tests/finance/test_platform_engine.py`: lease periods, rate history, opening balances,
     reimbursement, lessor contribution
   - `tests/finance/test_provisions.py`
@@ -862,14 +867,17 @@ its other findings are listed in §B11.
     - `rate = base × (1 + pct/100)^k`, `k` = the escalation dates `D` with
       `Effective_From < D ≤ at`. Only dates after Effective_From count; the escalations before it
       are already in the amended rate.
-    - Worked example (computed with the engine; all data fictional). Lease_Events: FLAT, MONTH,
+    - Worked example (test `test_amended_rate_escalates_with_the_contract_from_its_date`,
+      `tests/finance/test_engine.py`; all data fictional). Lease_Events: FLAT, MONTH,
       Rate 6,000, Rate_Start_Date 1 Jul 2026, Escalation_Pct 3.5, Annual, no Escalation_Date →
       anniversaries 1 Jul 2027, 1 Jul 2028, 1 Jul 2029. Without an amendment: Jul 2026 – Jun 2027
       6,000; Jul 2027 6,210; Jul 2028 6,427.35; Jul 2029 6,652.31. With an Amend row
       Effective_From 1 Mar 2027, Rate 6,500 (blank Period_No / frequency): Feb 2027 6,000;
       Mar – Jun 2027 6,500; Jul 2027 6,727.50 (= 6,500 × 1.035); Jul 2028 6,962.96 (× 1.035²);
-      Jul 2029 7,206.67 (× 1.035³). [code note: no test covers this case; the numbers come from a
-      run of `fe.run` on these rows.]
+      Jul 2029 7,206.67 (× 1.035³). The test (Config as_of 30 Jun 2026, lease 1 Jul 2026 – 31 Dec
+      2029, Rate_History Reason "Amendment") asserts the MR_ACCRUAL amounts Feb 2027 = 6,000,
+      Mar 2027 = 6,500, Jul 2027 = 6,727.50 and Jul 2028 = 6,962.96; the Jul 2029 figure is not
+      asserted.
 
 ### B5.4 MR accrual, reserve, claims
 - **Accrual:**
@@ -877,8 +885,32 @@ its other findings are listed in §B11.
     months.
   - It starts at `Rate_Start_Date` and only in months with utilisation. MONTH basis also accrues
     without utilisation when Config `MR_Without_Utilisation` = Yes.
-- **Units:**
-  - A blank `Unit_ID` on an aircraft lease gives every unit carrying the event its own reserve.
+- **Units** (`_units_for(lev, lease, proj, issues, ctx)`, in this order):
+  - A row with `Unit_ID` → that unit only. A non-aircraft lease → its Asset_ID. A combined rate
+    (Params covers) → the aircraft (below).
+  - A blank `Unit_ID` on an aircraft lease gives every unit carrying the event its own reserve:
+    the projected unit series on the tail (`tail` = Asset_ID) whose Event_ID equals the row's
+    (Event_ID `LLP` matches `LLP_*`), in projection order, each once.
+  - **No projected unit carries the event (backend 5376249).** The units of the event's kind
+    installed on the aircraft are used. The kind = `_event_kind(ctx, eid)`: Events.`Unit_Kind`
+    (trimmed, upper case) of the first Events row whose Event_ID matches (case-insensitive);
+    '' when there is no Events sheet / column or no row.
+    - ENGINE → `ctx.engines_on[tail]`: the Fleet row(s) with that `Tail`, non-blank `LHENG_ESN`
+      then `RHENG_ESN` (trimmed), in sheet order.
+    - APU → the first non-blank `APU_SN` (trimmed) of the Fleet rows with that `Tail`.
+    - Any other kind (e.g. AIRFRAME, blank) → nothing here.
+    - When units are found: INFO "Lease <Lease_ID> event <Event_ID>: not projected on <tail> —
+      charged on the installed <kind lower case> unit(s) <units joined by ", ">." This also
+      applies when there is no projection at all.
+  - Only when still none: the airframe (`[tail]`), with INFO "Lease <id> event <eid>: no projected
+    unit on <tail> carries this event — charged against the airframe." (only when a projection
+    exists).
+  - Units with their own rate for the event (below) are removed afterwards, also from the
+    installed-units list.
+  - Test `test_all_engines_rate_without_projection_uses_installed_engines_minus_own_rate`: Fleet
+    SX-T1 with LHENG_ESN E1, RHENG_ESN E2; Events PRSV Unit_Kind ENGINE; an empty projection;
+    Lease_Events PRSV MR FLAT FH all-engines Rate 100 and PRSV Unit_ID E1 Rate 120 → MR_ACCRUAL
+    lines only on E1 (rate 120) and E2 (rate 100), never on the airframe.
   - A per-unit row replaces the all-engines row for that unit. The engine issues the INFO "has its
     own rate — the all-engines rate does not apply to it" (no double accrual).
 - **Combined rate (Params covers):**
@@ -1328,7 +1360,7 @@ has an in-memory session bucket.
 | POST | /db/leases/{lease}/rename {new_id} | Rename a Lease_ID everywhere (sheets, table IDs `<id>-…`, documents) |
 | POST | /db/leases/{lease}/rent-steps?reload=true, body `{date, rent, currency?, esc_pct?, esc_date?, esc_freq?, reason = "Amendment", notes?}` | The rent changes from a date: split the Lease_Periods period containing it (first day = update that period), renumber, shift later Period_No of Lease_Events / Rate_History, copy the split period's Lease_Events rows to the new part; a lease with no rent writes the Fleet record's rent into Period 1 (§B5.8.1). 404 unknown lease; 400 bad date, negative rent, no delivery / redelivery dates, date outside the lease |
 | DELETE | /db/leases/{lease}/rent-steps/{period_no}?reload=true | Remove a rent step: the period joins the one before it; its Lease_Events rows move to that period unless it has its own row for the event / unit, and its Rate_History rows move to that period; later Period_No move down by 1 (§B5.8.1). 400 for period 1 or a number beyond the last period |
-| GET | /db/reserves/{lease}?as_of&last_invoice | Reserve per event: entered balance, claims, balance at today / last invoice / a date, next projected claim |
+| GET | /db/reserves/{lease}?as_of&last_invoice | Reserve per event: entered balance, claims, balance at today / last invoice / a date, next projected claim. Items are keyed by (Event_ID, Unit_ID) from the lease's non-EOL Lease_Events rows (plus claims in MR_Ledger); `balance_now` / `projected_claims` hold one entry per forecast unit. The all-units item (blank Unit_ID) leaves out the units that have their own item for the same event (backend 5376249), so an own-rate engine shows only on its own line |
 | GET | /db/claims/check?lease_id&event_id&date&amount&unit_id&currency&invoice&contribution&reference&old_reference | Claim check before saving (reads only, §B5.12); 404 "Lease <id> not found." See below |
 | GET | /db/provisions/{lease} | Provisions, reductions to date, replaced engines, installations |
 | POST | /db/movements/read, /db/movements/save | Installations file for provisions |
@@ -1726,6 +1758,10 @@ new rates from a date (the older rate is kept)"). Field labels with a `RATE_HINT
 - "Balance as of" selector (Today / Last invoice entered / A date…) has an ⓘ (`PROVISION_HINTS`).
 - **Columns:** Event, Balance entered, Claims entered, Balance (today / at the last invoice / at a
   chosen date), Next projected claim.
+- **Event cell subtitle** (small grey line under the Event_ID, frontend 4f80973): a row with a
+  Unit_ID → "Unit <Unit_ID>"; the all-units row → its serials, i.e. the distinct `unit_id`s of
+  its `balance_now` entries, leaving out blanks and the lease's Asset_ID: one → "Unit V13100",
+  more → "Units <a>, <b>"; "each unit" only when there are none.
 - **"Enter balance" / "Update balance".** Toast: "Balance saved — reserve recalculated".
 - **"Add a claim":** upload a claim invoice that Claude reads (`/claims/read`), or type it.
   - Fields: Event (`<event> · <unit>`), Claim date, Amount, **Currency** (3 letters, shown upper
@@ -1969,6 +2005,30 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   steps (§B5.8.1). An amended rate keeps the contract's escalation (Amend hint "(kept)", §B5.3).
 
 ## B10. Change log (newest first)
+
+### 2026-12-17 — v1.7 (all-units rate on the installed engines / APU, Reserves own-rate units, serials on the all-units row)
+- **All-units rate of an event not projected on the aircraft** (§B5.4). Why: such a rate (e.g. a
+  PRSV all-engines rate with no projected engine visit) was charged against the airframe. Backend
+  5376249 (`src/fleet_erp/financial/engine.py`): new `_event_kind(ctx, eid)` (Events.Unit_Kind by
+  Event_ID, cached on ctx); `_units_for(lev, lease, proj, issues, ctx)` — when no projected unit on
+  the tail carries the event it uses the installed units of the event's kind (ENGINE →
+  `ctx.engines_on[tail]` from Fleet LHENG_ESN / RHENG_ESN; APU → Fleet APU_SN) with INFO "Lease
+  <id> event <eid>: not projected on <tail> — charged on the installed <kind> unit(s) <list>.";
+  only if still none, the airframe as before. Own-rate engines are still removed afterwards
+  (`run_full` passes ctx). Test
+  `test_all_engines_rate_without_projection_uses_installed_engines_minus_own_rate`
+  (`tests/finance/test_engine.py`).
+- **Reserves: own-rate units only on their own line** (§B6.3). Backend 5376249 (`api/db_routes.py`,
+  `db_reserves`): the all-units item (blank Unit_ID) leaves out the units that have their own
+  item for the same event.
+- **All-units row names its serials** (§B7.5). Frontend 4f80973
+  (`src/components/db/ReservesClaims.tsx`): the Event subtitle of the all-units row lists the
+  units of its balances, without the lease's asset ("Unit V13100" / "Units …"); "each unit" only
+  when none.
+- **Test of the amended-rate escalation** (§B5.3, §B2). Backend 98e7bf0:
+  `test_amended_rate_escalates_with_the_contract_from_its_date` (6,000 Feb 2027, 6,500 Mar 2027,
+  6,727.50 Jul 2027, 6,962.96 Jul 2028). The v1.6 code note (no test) in §B5.3 is removed. The
+  v1.6 schema itself was committed with backend 98e7bf0.
 
 ### 2026-12-17 — v1.6 (forecast rent from the Fleet record, rate changes follow a removed step, amended-rate escalation)
 - **Forecast uses the Fleet record's rent when the lease has none** (§B3.2, §B3.4, §B5.8, §B9).
