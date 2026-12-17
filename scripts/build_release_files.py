@@ -55,6 +55,9 @@ TABS = [
      "visit they bundle with, soft threshold)."),
     ("1 · Set-up", "Events", "The maintenance programme — the RULES. One row per unit type × event: stable "
      "Event_ID, name, driver (FH / FC / calendar), hard limit, soft threshold, workscope class."),
+    ("1 · Set-up", "Event_Costs", "Cost of a shop visit per unit kind / type / event, with a yearly escalation %. "
+     "The row with the latest Active_From_Year on or before the visit year applies; blank Unit_Type = every "
+     "type of that kind. A lease's own event cost still wins for that lease."),
     ("1 · Set-up", "Event_Links", "Which events reset others. HARD = always reset together; SOFT = reset if the "
      "target is within its soft threshold. Unlimited rows."),
     ("2 · Fleet", "Fleet", "One row per aircraft (plus spare engines / APUs with Asset_Kind ENGINE / APU): "

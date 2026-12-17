@@ -443,6 +443,72 @@ def _event_kind(ctx, eid: str) -> str:
     return ctx._ev_kind.get(eid.upper(), "")
 
 
+def _unit_kinds_types(ctx, lease, uid: str, eid: str) -> list[tuple[str, str]]:
+    """(Unit_Kind, Unit_Type) candidates of a unit for an Event_Costs lookup, most reliable first:
+    Components, the projection's events, the Fleet record (airframe = its Aircraft_Family; the
+    event's own kind from Events, e.g. landing gear on the tail), the lease's Asset_Type."""
+    if not hasattr(ctx, "_ec_units"):
+        comp, fleet = {}, {}
+        c = ctx.ds.get("Components") if getattr(ctx, "ds", None) is not None else None
+        if c is not None and not c.empty and "Unit_Type" in c.columns:
+            idc = "Component_ID" if "Component_ID" in c.columns else "Unit_ID"
+            for _, r in c.iterrows():
+                if pd.notna(r.get(idc)):
+                    comp[str(r.get(idc)).strip()] = (str(r.get("Unit_Kind") or "").strip(), str(r.get("Unit_Type") or "").strip())
+        f = ctx.ds.get("Fleet") if getattr(ctx, "ds", None) is not None else None
+        if f is not None and not f.empty and "Tail" in f.columns:
+            for _, r in f.iterrows():
+                if pd.notna(r.get("Tail")):
+                    fam = r.get("Aircraft_Family")
+                    fleet[str(r.get("Tail")).strip()] = "" if fam is None or pd.isna(fam) else str(fam).strip()
+        proj = {}
+        ev = getattr(ctx.proj, "events", None)
+        if ev is not None and not ev.empty and {"Unit_ID", "Unit_Kind", "Unit_Type"} <= set(ev.columns):
+            for _, r in ev[["Unit_ID", "Unit_Kind", "Unit_Type"]].drop_duplicates().iterrows():
+                proj.setdefault(str(r["Unit_ID"]), (str(r["Unit_Kind"] or ""), str(r["Unit_Type"] or "")))
+        ctx._ec_units = (comp, fleet, proj)
+    comp, fleet, proj = ctx._ec_units
+    ek = _event_kind(ctx, eid)
+    out: list[tuple[str, str]] = []
+    for kt in (comp.get(uid), proj.get(uid)):
+        if kt:
+            out += [kt] + ([(ek, kt[1])] if ek else [])
+    types = [fleet[uid]] if uid in fleet and fleet[uid] else []
+    if uid == lease.get("asset_id") and lease.get("asset_type"):
+        types.append(str(lease["asset_type"]))
+    for t in types:
+        out += ([(ek, t)] if ek else []) + [("AIRFRAME", t)]
+    return list(dict.fromkeys((k, t) for k, t in out if k))
+
+
+def _table_cost(ctx, lease, uid: str, eids, m: pd.Timestamp, pool: bool):
+    """Visit cost from Event_Costs (docs/finance/CASHFLOW_INVOICE_PLAN.md §1): the sum over the
+    events of the visit, each on the first unit (the reserve's unit, the tail, the units on it)
+    with an active row. → (amount, currency) or None (no sheet / no active row)."""
+    from fleet_erp.financial import event_costs as ec
+    if not hasattr(ctx, "_ec_rows"):
+        try:
+            ctx._ec_rows = ec.rows(ctx.ds)
+        except Exception:
+            ctx._ec_rows = []
+    if not ctx._ec_rows:
+        return None
+    tail = lease.get("asset_id")
+    units = list(dict.fromkeys([uid] + ([tail] if pool and tail else [])
+                               + (sorted(ctx.units_on(tail)) if pool and tail else [])))
+    total, cur, hit = 0.0, "", False
+    for e in sorted(eids):
+        for u in units:
+            got = next((x for k, t in _unit_kinds_types(ctx, lease, u, e)
+                        if (x := ec.event_cost(ctx._ec_rows, k, t, e, m.year)) is not None), None)
+            if got is not None:
+                total += got[0]
+                cur = cur or got[1]
+                hit = True
+                break
+    return (r2(total), cur) if hit else None
+
+
 def _units_for(lev, lease, proj, issues, ctx=None) -> list[str]:
     if lev["unit_id"]:
         return [lev["unit_id"]]
@@ -1082,6 +1148,14 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                 cost = escalate(float(_num(p.get("event_cost"))), _date_or(p.get("event_cost_date"), v["rate_start"] or lease["delivery"]),
                                 None, v["esc_pct"] if cpct is None else cpct, m, "Annual")
                 cost_src = "estimated event cost"
+            if cost is None:                                 # then the Event_Costs table
+                tc = _table_cost(ctx, lease, uid, pool_ev.get(m, ()) if pool else (eid,), m, bool(pool))
+                if tc is not None:
+                    cost, ccur = tc
+                    cost_src = "event cost (Event_Costs)"
+                    if ccur and ccur != str(lease["currency"] or "").upper():
+                        issues.append(("WARNING", f"Lease {lid} {eid} {uid}: Event_Costs cost in {ccur}, the reserve "
+                                                  f"is in {lease['currency']} — no conversion made."))
             left = cost
             lc = _num(p.get("lessor_contribution"))
             if lc and not contributed:

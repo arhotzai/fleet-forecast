@@ -121,7 +121,16 @@ INVOICE_LINES = (
      ["DOC-INV-2703", "INV-SCP-2703", 1, "L-PIE-01", None, None, 2027, 3, "Rent", 1, "Month", None, 267947.18, "USD",
       None, None, 1.0, "No", "two periods — pending approval"]])
 
+EVENT_COSTS = (   # fictional shop-visit costs (CASHFLOW_INVOICE_PLAN.md §1)
+    ["Unit_Kind", "Unit_Type", "Event_ID", "Cost", "Currency", "Cost_Year", "Escalation_Pct", "Active_From_Year",
+     "Notes"],
+    [["ENGINE", "V2500", "PRSV", 4500000, "USD", 2024, 3.0, 2024, "older estimate (history)"],
+     ["ENGINE", "V2500", "PRSV", 5000000, "USD", 2026, 3.5, 2026, "current estimate"],
+     ["ENGINE", "PW127", "HSI", 350000, "USD", 2026, 3.0, 2026, None],
+     ["APU", None, "FH", 600000, "USD", 2026, 3.0, 2026, "blank type = every APU type"]])
+
 NEW_SHEETS = {   # name → (definition, insert after)
+    "Event_Costs": (EVENT_COSTS, "Events"),
     "Event_History": (EVENT_HISTORY, "Unit_Status"),
     "Lease_Periods": (LEASE_PERIODS, "Leases"),
     "Rate_History": (RATE_HISTORY, "Lease_Events"),
@@ -132,6 +141,10 @@ NEW_SHEETS = {   # name → (definition, insert after)
 }
 
 INSTRUCTIONS = [   # (tab, what it does) — rows after the core tabs
+    ("Event_Costs", "NEW. Cost of a shop visit per Unit_Kind / Unit_Type / Event_ID: Cost in Cost_Year, escalated "
+                    "by Escalation_Pct a year. The row with the latest Active_From_Year on or before the visit year "
+                    "applies (older rows are the history); blank Unit_Type = every type of that kind. Used for MR "
+                    "claims when there is no actual cost (Event_History) and no lease event cost."),
     ("Leases", "One row per leased aircraft / engine / APU: lessor, delivery & redelivery dates, currency. Rent "
                "columns are used only when the lease has no Lease_Periods rows (= one implicit Period 1). "
                "Escalation_Frequency: Annual (blank) / Semi-annual / Quarterly / Monthly / Once / None."),

@@ -760,9 +760,9 @@ def _sheets(ds) -> list[dict]:
             continue
         cols = [str(c) for c in df.columns]
         rows = []
-        if name in fin_loader.FINANCE_SHEETS:
-            # contract sheets: a blank stays blank (blank cap ≠ 0 cap) and rates keep
-            # full precision; dates as YYYY-MM-DD.
+        if name in fin_loader.FINANCE_SHEETS or name == "Event_Costs":
+            # contract sheets (+ Event_Costs): a blank stays blank (blank cap ≠ 0 cap) and rates /
+            # escalation % keep full precision; dates as YYYY-MM-DD.
             for _, r in df.iterrows():
                 rows.append([_fin_cell(r[c]) for c in df.columns])
             out.append({"name": name, "columns": cols, "rows": rows})

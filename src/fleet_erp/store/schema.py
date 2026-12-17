@@ -48,6 +48,7 @@ SHEETS: tuple[SheetSpec, ...] = (
     SheetSpec("Config", ("Setting",), "status"),
     SheetSpec("Unit_Types", ("Unit_Kind", "Unit_Type"), "status"),
     SheetSpec("Events", ("Unit_Kind", "Unit_Type", "Event_ID"), "status"),
+    SheetSpec("Event_Costs", ("Unit_Kind", "Unit_Type", "Event_ID", "Active_From_Year"), "status"),
     SheetSpec("Event_Links", ("Unit_Type", "Source_Event", "Target_Event"), "status"),
     SheetSpec("Fleet", ("Tail",), "status"),
     SheetSpec("Components", ("Component_ID",), "status"),
@@ -108,7 +109,8 @@ INVOICE_LINE_TYPES = ("Rent", "MR", "EOL", "Adjustment", "Other")
 LATER_TABLES = {"Unit_Movements": "supabase/migrations/20261213000100_provisions.sql",
                 "Lease_Provisions": "supabase/migrations/20261213000100_provisions.sql",
                 "LLP_Catalog": "supabase/migrations/20261215000100_llp_catalog.sql",
-                "Thrust_Map": "supabase/migrations/20261215000100_llp_catalog.sql"}
+                "Thrust_Map": "supabase/migrations/20261215000100_llp_catalog.sql",
+                "Event_Costs": "supabase/migrations/20261217000100_event_costs.sql"}
 
 
 def spec(sheet: str) -> SheetSpec | None:
@@ -125,6 +127,9 @@ _STATUS_COLUMNS: dict[str, list[str]] = {
                    "Notes"],
     "Events": ["Unit_Kind", "Unit_Type", "Event_ID", "Event_Name", "Driver", "Hard_Limit",
                "Soft_Threshold_Years", "Workscope_Class", "TAT_Days"],
+    # cost of a shop visit per unit kind / type / event; blank Unit_Type = every type of that kind
+    "Event_Costs": ["Unit_Kind", "Unit_Type", "Event_ID", "Cost", "Currency", "Cost_Year", "Escalation_Pct",
+                    "Active_From_Year", "Notes"],
     "Event_Links": ["Unit_Type", "Source_Event", "Target_Event", "Link_Type"],
     "Fleet": ["Tail", "Aircraft_Family", "MSN", "Manufacture_Date", "Operator", "Owner", "Leased_Owned", "Status",
               "Delivery_Date", "Redelivery_Date", "Extension_Date", "LHENG_ESN", "RHENG_ESN", "APU_SN",
@@ -150,6 +155,18 @@ _STATUS_COLUMNS: dict[str, list[str]] = {
     "Settings": [],
     "_Lists": [],
 }
+
+# columns stored as numbers when typed in the Data editor (a new, empty table has no cells to
+# take the type from)
+NUMERIC_COLUMNS: dict[str, set[str]] = {
+    "Event_Costs": {"Cost", "Cost_Year", "Escalation_Pct", "Active_From_Year"},
+}
+
+
+def numeric_columns(sheet: str) -> list[str]:
+    sp = spec(sheet)
+    return sorted(NUMERIC_COLUMNS.get(sp.name if sp else sheet, ()))
+
 
 FREQUENCIES = ["Annual", "Semi-annual", "Quarterly", "Monthly", "Once", "None"]
 _ENUMS_ANY: dict[str, list[str]] = {          # column → allowed values, on every sheet
@@ -201,9 +218,9 @@ def columns(sheet: str) -> list[str]:
     return [k for k in sp.keys if k != ROW_KEY]
 
 
-def enums(sheet: str, lists_frame=None) -> dict[str, list[str]]:
+def enums(sheet: str, lists_frame=None, events_frame=None) -> dict[str, list[str]]:
     """{column: allowed values} for a sheet's columns (static + the tenant's _Lists +
-    the finance method registry)."""
+    the finance method registry; Event_Costs.Event_ID from the tenant's Events sheet)."""
     cols = set(columns(sheet))
     out = {c: list(v) for c, v in _ENUMS_ANY.items() if c in cols}
     for c, v in _ENUMS_SHEET.get(spec(sheet).name if spec(sheet) else sheet, {}).items():
@@ -227,4 +244,9 @@ def enums(sheet: str, lists_frame=None) -> dict[str, list[str]]:
                 vals = [str(v).strip() for v in lists_frame[lc].dropna() if str(v).strip()]
                 if vals:
                     out[col] = list(dict.fromkeys(vals))
+    if (spec(sheet).name if spec(sheet) else sheet) == "Event_Costs" and events_frame is not None \
+            and "Event_ID" in getattr(events_frame, "columns", ()):
+        vals = [str(v).strip() for v in events_frame["Event_ID"].dropna() if str(v).strip()]
+        if vals:
+            out["Event_ID"] = list(dict.fromkeys(vals))
     return out

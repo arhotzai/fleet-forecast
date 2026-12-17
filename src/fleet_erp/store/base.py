@@ -485,9 +485,13 @@ class Store(ABC):
         lists = None
         if "_Lists" in meta:
             lists = rows_to_frame(meta["_Lists"]["columns"], self._fetch_rows(ctx, t["id"], "_Lists"))
+        events = None
+        if sp.name == "Event_Costs" and "Events" in meta:      # Event_ID pick-list = the tenant's events
+            events = rows_to_frame(meta["Events"]["columns"], self._fetch_rows(ctx, t["id"], "Events"))
         page = rows[offset: offset + limit if limit else None]
         return {"sheet": sp.name, "key": list(sp.keys), "keys": list(sp.keys), "columns": cols,
-                "enums": schema.enums(sp.name, lists), "total": len(rows),
+                "enums": schema.enums(sp.name, lists, events), "total": len(rows),
+                **({"numeric": schema.numeric_columns(sp.name)} if schema.numeric_columns(sp.name) else {}),
                 "rows": [{"_key": key_dict(sp, r["key"]),
                           **{c: plain_cell(r["data"].get(c)) for c in cols}} for r in page]}
 
@@ -728,10 +732,18 @@ class Store(ABC):
             raise BadRequest("row must be an object {column: value}.")
         existing = list(rows.values())
         data = dict(base or {})
+        numeric = schema.NUMERIC_COLUMNS.get(sp.name, ())
         for c, v in values.items():
             if c == "_key":
                 continue
             data[str(c)] = self._coerce(existing, str(c), v)
+            if str(c) in numeric and isinstance(data[str(c)], str):      # typed number in a numeric column
+                try:
+                    f = float(data[str(c)].replace(",", ""))
+                    if f == f and abs(f) != float("inf"):
+                        data[str(c)] = int(f) if f.is_integer() else f
+                except ValueError:
+                    pass
         cols = cols + [str(c) for c in values if c != "_key" and str(c) not in cols]
         k = (position_key,) if sp.by_position else row_key(sp, data, row_no)
         if not sp.by_position and all(p == "" for p in k):
