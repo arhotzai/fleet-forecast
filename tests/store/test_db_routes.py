@@ -1337,3 +1337,28 @@ def test_claim_check_route(api):
     assert {"C2", "C3", "C4", "C5", "C7"} <= {w["id"] for w in j["warnings"]} and j["blocking"]
     assert c.get("/db/claims/check", params={"lease_id": "NOPE", "event_id": "PRSV", "date": "2027-05-10"},
                  headers=as_("A")).status_code == 404
+
+
+def test_rent_steps_keep_history_and_shift_periods(api):
+    c = api
+    assert c.post("/db/start", headers=as_("A")).status_code == 200
+    assert c.post("/db/table/Leases/row", json={"row": {"Lease_ID": "L1", "Asset_Kind": "AIRCRAFT", "Asset_ID": "SX-DVS",
+                  "Leased_Owned": "Leased", "Delivery_Date": "2020-01-01", "Redelivery_Date": "2030-12-31", "Currency": "USD",
+                  "Monthly_Rent": 200000}}, headers=as_("A")).status_code == 200
+    r = c.post("/db/leases/L1/rent-steps", json={"date": "2027-03-01", "rent": 180000}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    r = c.post("/db/leases/L1/rent-steps", json={"date": "2029-01-01", "rent": 210000, "reason": "Amendment"}, headers=as_("A"))
+    assert r.status_code == 200, r.text
+    per = sorted(c.get("/db/table/Lease_Periods", headers=as_("A")).json()["rows"], key=lambda x: x["Period_No"])
+    assert [(p["Period_No"], str(p["Period_Start"])[:10], str(p["Period_End"])[:10], p["Monthly_Rent"]) for p in per] == [
+        (1, "2020-01-01", "2027-02-28", 200000), (2, "2027-03-01", "2028-12-31", 180000), (3, "2029-01-01", "2030-12-31", 210000)]
+    # same first day → that period's rent changes, no new period
+    assert c.post("/db/leases/L1/rent-steps", json={"date": "2027-03-01", "rent": 185000}, headers=as_("A")).status_code == 200
+    per = sorted(c.get("/db/table/Lease_Periods", headers=as_("A")).json()["rows"], key=lambda x: x["Period_No"])
+    assert len(per) == 3 and per[1]["Monthly_Rent"] == 185000
+    # remove the middle step: period 1 runs on to 2028-12-31
+    assert c.delete("/db/leases/L1/rent-steps/2", headers=as_("A")).status_code == 200
+    per = sorted(c.get("/db/table/Lease_Periods", headers=as_("A")).json()["rows"], key=lambda x: x["Period_No"])
+    assert [(p["Period_No"], str(p["Period_End"])[:10], p["Monthly_Rent"]) for p in per] == [(1, "2028-12-31", 200000), (2, "2030-12-31", 210000)]
+    assert c.post("/db/leases/L1/rent-steps", json={"date": "2035-01-01", "rent": 1}, headers=as_("A")).status_code == 400
+    assert c.delete("/db/leases/L1/rent-steps/1", headers=as_("A")).status_code == 400

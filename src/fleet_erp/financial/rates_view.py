@@ -79,10 +79,21 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
         sched_years = [int(str(k)[:4]) for k in (raw if isinstance(raw, dict) else {}) if str(k)[:4].isdigit()]
         last_year = max([until] + [_d(h.get("Effective_From")).year for h in revisions] + sched_years)
         years = list(range(first_year, min(last_year, first_year + 30) + 1))
+
+        def at_of(y: int) -> pd.Timestamp:
+            """The rate shown for a year = the rate from that year's escalation date (its anniversary),
+            or 1 January when the year has no step (start year, no escalation)."""
+            if esc is not None and y >= esc.year and (pct or sched):
+                try:
+                    return pd.Timestamp(year=y, month=esc.month, day=esc.day)
+                except ValueError:                   # 29 Feb
+                    return pd.Timestamp(year=y, month=esc.month, day=28)
+            return pd.Timestamp(year=y, month=1, day=1)
+        rate_from = {str(y): at_of(y).strftime("%Y-%m-%d") for y in years}
         # cells keyed by (ratio, derate, derate_to) over every table used
         cells: dict[tuple, dict] = {}
         for y in years:
-            at = pd.Timestamp(year=y, month=1, day=1)
+            at = at_of(y)
             rev = [h for h in revisions if _d(h.get("Effective_From")) <= at]
             if rev:
                 tid, base_date = _s(rev[-1].get("Rate_Table_ID")), _d(rev[-1].get("Effective_From"))
@@ -98,7 +109,7 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
         if not cells and flat is not None:          # single rate, escalated per year
             c = {"Ratio": None, "Derate": None, "Derate_To": None, "rates": {}, "tables": {}}
             for y in years:
-                at = pd.Timestamp(year=y, month=1, day=1)
+                at = at_of(y)
                 rev = [h for h in hist if _d(h.get("Effective_From")) <= at and _f(h.get("Rate")) is not None
                        and not _s(h.get("Rate_Table_ID")) and _s(ev.get("Adjustment_Method")) != "ANNUAL_TRUE_UP"]
                 b, bd = (_f(rev[-1].get("Rate")), _d(rev[-1].get("Effective_From"))) if rev else (flat, start)
@@ -116,6 +127,7 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
             "escalation": {"pct": pct, "first": esc.strftime("%Y-%m-%d") if esc is not None else None,
                            "frequency": freq, "schedule": {str(k): v for k, v in sched.items()}},
             "rate_start": start.strftime("%Y-%m-%d") if start is not None else None,
+            "rate_from": rate_from,
             "adjustment": {"method": _s(ev.get("Adjustment_Method")) or None,
                            "date": _d(ev.get("Adjustment_Date")).strftime("%Y-%m-%d") if _d(ev.get("Adjustment_Date")) is not None else None},
             "escalation_by_year": {str(y): (sched.get(y, pct) if esc is not None and y >= esc.year else None) for y in years},

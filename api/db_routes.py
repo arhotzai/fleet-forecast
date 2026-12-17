@@ -20,6 +20,7 @@ import uuid
 import pandas as pd
 from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from fleet_erp.store import Principal, StoreError, get_store, schema
@@ -1122,6 +1123,107 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
         it["opening"].sort(key=lambda x: x["as_of"])
         it["claims"].sort(key=lambda x: x["date"])
     return {"lease_id": lease_id, "items": sorted(items.values(), key=lambda x: (x["event_id"], x["unit_id"] or ""))}
+
+
+class RentStep(BaseModel):
+    date: str
+    rent: float
+    currency: str | None = None
+    esc_pct: float | None = None
+    esc_date: str | None = None
+    esc_freq: str | None = None
+    reason: str | None = "Amendment"
+    notes: str | None = None
+
+
+def _iso(v) -> str | None:
+    try:
+        t = pd.Timestamp(v)
+        return None if pd.isna(t) else t.strftime("%Y-%m-%d")
+    except (TypeError, ValueError):
+        return None
+
+
+def _lease_periods(ctx, st, lease_id: str):
+    lease = next((r for r in _run(st.table_get, ctx, "Leases")["rows"] if str(r.get("Lease_ID") or "") == lease_id), None)
+    if lease is None:
+        raise HTTPException(404, f"Lease {lease_id} not found.")
+    per = sorted([dict(r) for r in _run(st.table_get, ctx, "Lease_Periods")["rows"] if str(r.get("Lease_ID") or "") == lease_id],
+                 key=lambda r: int(float(r.get("Period_No") or 0)))
+    if not per:       # the lease header is one implicit period: write it out as Period 1
+        if not _iso(lease.get("Delivery_Date")) or not _iso(lease.get("Redelivery_Date")):
+            raise HTTPException(400, "Set the lease's delivery and redelivery dates first.")
+        per = [{"Lease_ID": lease_id, "Period_No": 1, "Period_Start": _iso(lease.get("Delivery_Date")),
+                "Period_End": _iso(lease.get("Redelivery_Date")), "Monthly_Rent": lease.get("Monthly_Rent"),
+                "Currency": lease.get("Currency"), "Rent_Escalation_Pct": lease.get("Rent_Escalation_Pct"),
+                "Rent_Escalation_Date": _iso(lease.get("Rent_Escalation_Date")),
+                "Escalation_Frequency": lease.get("Escalation_Frequency"), "Reason": "Original"}]
+    return lease, per
+
+
+def _write_periods(ctx, st, lease_id: str, per: list, shift_from: int | None, by: int, reload: bool):
+    """Replace the lease's periods; Period_No of rates / rate history after ``shift_from`` move by ``by``."""
+    for i, r in enumerate(per, start=1):
+        r["Period_No"] = i
+    _run(st.table_delete_where, ctx, "Lease_Periods", lambda r: str(r.get("Lease_ID") or "") == lease_id)
+    if shift_from is not None and by:
+        for sheet in ("Lease_Events", "Rate_History"):
+            rows = [dict(r) for r in _run(st.table_get, ctx, sheet)["rows"] if str(r.get("Lease_ID") or "") == lease_id
+                    and _num_ok(r.get("Period_No")) and r.get("Period_No") not in (None, "")
+                    and int(float(r["Period_No"])) > shift_from]
+            if rows:
+                keys = {id(r) for r in rows}
+                old = [(str(r.get("Event_ID")), str(r.get("Unit_ID") or ""), int(float(r["Period_No"])), str(r.get("Effective_From") or "")) for r in rows]
+                _run(st.table_delete_where, ctx, sheet, lambda r, old=old: str(r.get("Lease_ID") or "") == lease_id
+                     and (str(r.get("Event_ID")), str(r.get("Unit_ID") or ""), int(float(r.get("Period_No") or 0)) if _num_ok(r.get("Period_No")) and r.get("Period_No") not in (None, "") else -1,
+                          str(r.get("Effective_From") or "")) in old)
+                for r in rows:
+                    r["Period_No"] = int(float(r["Period_No"])) + by
+                _run(st.upsert_records, ctx, {sheet: rows}, "rent-schedule")
+    return _after_edit(ctx, _run(st.upsert_records, ctx, {"Lease_Periods": per}, "rent-schedule"), reload)
+
+
+@router.post("/db/leases/{lease_id}/rent-steps")
+def db_rent_step(lease_id: str, body: RentStep, reload: bool = True):
+    """The rent changes from a date (amendment, step-up / step-down, end of a reduced-rent period):
+    the period containing the date is split there and the new part gets the new rent. Earlier rent
+    stays as it was (history); a date on a period's first day changes that period's rent."""
+    ctx = _ctx()
+    st = get_store()
+    d = _iso(body.date)
+    if d is None:
+        raise HTTPException(400, "date must be a date (YYYY-MM-DD).")
+    if body.rent < 0:
+        raise HTTPException(400, "The rent cannot be negative.")
+    lease, per = _lease_periods(ctx, st, lease_id)
+    idx = next((i for i, r in enumerate(per) if _iso(r.get("Period_Start")) <= d <= _iso(r.get("Period_End"))), None)
+    if idx is None:
+        raise HTTPException(400, f"{d} is outside the lease ({_iso(per[0].get('Period_Start'))} to {_iso(per[-1].get('Period_End'))}).")
+    cur = per[idx]
+    new = {"Lease_ID": lease_id, "Monthly_Rent": body.rent, "Currency": (body.currency or cur.get("Currency") or lease.get("Currency")),
+           "Rent_Escalation_Pct": body.esc_pct, "Rent_Escalation_Date": _iso(body.esc_date) if body.esc_date else None,
+           "Escalation_Frequency": body.esc_freq or cur.get("Escalation_Frequency"),
+           "Reason": body.reason or "Amendment", "Notes": body.notes}
+    if _iso(cur.get("Period_Start")) == d:
+        per[idx] = {**cur, **new, "Period_Start": cur.get("Period_Start"), "Period_End": cur.get("Period_End")}
+        return _write_periods(ctx, st, lease_id, per, None, 0, reload)
+    new.update(Period_Start=d, Period_End=_iso(cur.get("Period_End")))
+    cur["Period_End"] = (pd.Timestamp(d) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    per.insert(idx + 1, new)
+    return _write_periods(ctx, st, lease_id, per, idx + 1, 1, reload)
+
+
+@router.delete("/db/leases/{lease_id}/rent-steps/{period_no}")
+def db_rent_step_delete(lease_id: str, period_no: int, reload: bool = True):
+    """Remove a rent step: the period joins the one before it (that rent carries on)."""
+    ctx = _ctx()
+    st = get_store()
+    _lease, per = _lease_periods(ctx, st, lease_id)
+    if not 2 <= period_no <= len(per):
+        raise HTTPException(400, "Only a later step can be removed (the first period has no step before it).")
+    per[period_no - 2]["Period_End"] = per[period_no - 1].get("Period_End")
+    per.pop(period_no - 1)
+    return _write_periods(ctx, st, lease_id, per, period_no, -1, reload)
 
 
 @router.get("/db/claims/check")

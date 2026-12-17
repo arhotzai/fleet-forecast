@@ -463,3 +463,23 @@ def test_visit_started_in_the_lease_and_finished_after_redelivery_is_claimed():
     df = fe.run(ds, SimpleNamespace(events=ev, unit_series=[{"tail": "SX-T1", "unit_id": "E1", "event_id": "PRSV"}], dates=dates))
     claim = _lines(df, "MR_CLAIM")
     assert list(claim["month"]) == [pd.Timestamp("2025-12-01")] and claim.iloc[0]["amount"] < -300000
+
+
+def test_rent_steps_from_lease_periods():
+    ds = _ds(Config=_cfg("2024-12-31"),
+             Leases=[{**LEASE, "Delivery_Date": "2025-01-01", "Redelivery_Date": "2025-12-31", "Monthly_Rent": 200000}],
+             Lease_Periods=[{"Lease_ID": "L1", "Period_No": 1, "Period_Start": "2025-01-01", "Period_End": "2025-05-31", "Monthly_Rent": 200000, "Currency": "USD"},
+                            {"Lease_ID": "L1", "Period_No": 2, "Period_Start": "2025-06-01", "Period_End": "2025-12-31", "Monthly_Rent": 180000, "Currency": "USD"}])
+    rent = _lines(fe.run(ds, None), "RENT").set_index("month")["amount"]
+    assert rent[pd.Timestamp("2025-05-01")] == 200000 and rent[pd.Timestamp("2025-06-01")] == 180000 and len(rent) == 12
+
+
+def test_rate_card_year_shows_the_rate_from_its_escalation_date():
+    from fleet_erp.financial.rates_view import rates_view
+    v = rates_view("L1", [{"Lease_ID": "L1", "Delivery_Date": "2026-07-01", "Currency": "USD"}],
+                   [{"Lease_ID": "L1", "Event_ID": "LG", "Payment_Type": "MR", "Method": "FLAT", "Basis": "FH", "Rate": 6000,
+                     "Rate_Start_Date": "2026-07-01", "Escalation_Pct": 3.5, "Escalation_Frequency": "Annual"}], [], [], until_year=2028)
+    c = v["cards"][0] if isinstance(v, dict) and "cards" in v else v
+    rates = c["rows"][0]["rates"]
+    assert rates["2026"] == 6000 and rates["2027"] == 6210 and rates["2028"] == 6427.35
+    assert c["rate_from"]["2027"] == "2027-07-01" and c["rate_from"]["2026"] == "2026-01-01"
