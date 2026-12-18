@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 
 import pandas as pd
 
@@ -30,8 +31,8 @@ from fleet_erp.financial.loader import load as load_model
 
 MODES = ("performed", "projection", "combined")
 KINDS = ("AIRCRAFT", "ENGINE", "APU")
-LINE_KEYS = ["month", "asset", "lease_id", "unit_id", "serial", "event_id", "rate_label", "line_type", "quantity",
-             "quantity_unit", "rate", "amount", "currency", "balance_after", "source", "estimate_amount",
+LINE_KEYS = ["month", "asset", "lease_id", "period_no", "unit_id", "serial", "event_id", "rate_label", "line_type",
+             "quantity", "quantity_unit", "rate", "amount", "currency", "balance_after", "source", "estimate_amount",
              "in_shop_days", "visit_id", "flags", "note"]
 _RESERVE = {"MR_ACCRUAL", "GAP", "ADJ_DEBIT", "ADJ_CREDIT", "MR_CLAIM", "LESSOR_CONTRIBUTION", "MR_BALANCE",
             "MR_PAYMENT", "MR_REIMBURSEMENT"}
@@ -202,8 +203,9 @@ class _Fleet:
 
 # ───────────────────────── inclusion (spec §4) ─────────────────────────
 
-def _unit_events(ctx, fleet: _Fleet, uid: str) -> list[str]:
-    """Events tracked on a unit: the projection's series (LLP parts grouped as LLP), else Events."""
+def _defined_events(ctx, fleet: _Fleet, uid: str) -> list[str]:
+    """Events the technical projection can project on a unit: its series (LLP parts grouped as LLP),
+    and the Events rows of its Unit_Type (kind matching or blank)."""
     out: list[str] = []
     for s_ in (getattr(ctx.proj, "unit_series", None) or []):
         if str(s_.get("unit_id")) == uid:
@@ -218,6 +220,12 @@ def _unit_events(ctx, fleet: _Fleet, uid: str) -> list[str]:
                 e = _s(r.get("Event_ID"))
                 if e and e not in out:
                     out.append(e)
+    return out
+
+
+def _unit_events(ctx, fleet: _Fleet, uid: str) -> list[str]:
+    """Events tracked on a unit: the projection's series (LLP parts grouped as LLP), else Events."""
+    out: list[str] = list(_defined_events(ctx, fleet, uid))
     for v in ctx.visits():                                  # events the projection / history put on it
         if v["unit_id"] == uid:
             for e in v["events"]:
@@ -274,30 +282,70 @@ def _has_cost(ctx, fm, fleet: _Fleet, uid: str, eid: str) -> bool:
     return False
 
 
-def _inclusion(ctx, fm, fleet: _Fleet, units: list[str], mode: str):
-    """→ (included {(unit, event)}, missing_status [...], skipped [...])."""
+def _reserves(rows: list[dict], fm) -> dict[str, list[str]]:
+    """Unit → events with an MR reserve of their own in the run (a combined rate's reserve is on the
+    aircraft and claims from the covered events' visits, so it is left out)."""
+    combined = {v["event_id"] for v in fm.lease_events if fe.covers(v)}
+    out: dict[str, list[str]] = {}
+    for r in rows:
+        if r["type"] != "MR_ACCRUAL":
+            continue
+        u, e = _s(r.get("unit_id")), _s(r.get("event_id"))
+        if u and e and e not in combined and e not in out.setdefault(u, []):
+            out[u].append(e)
+    return out
+
+
+def _inclusion(ctx, fm, fleet: _Fleet, units: list[str], mode: str, reserves: dict | None = None):
+    """→ (included {(unit, event)}, missing_status [...], skipped [...]). Every event with a rate on
+    the unit is checked (review P1-4): an event the projection cannot trigger is named, never left
+    to be "retained by lessor" in silence."""
     included, missing, skipped = set(), [], []
+    reserves = reserves or {}
     for u in units:
         evs = _unit_events(ctx, fleet, u)
+        defined = set(_defined_events(ctx, fleet, u))
+        for e in reserves.get(u, []):
+            if e not in evs:
+                evs.append(e)
         info = {e: (bool(_levs_for(fm, fleet, u, e)) or _has_cost(ctx, fm, fleet, u, e)) for e in evs}
         status = {e: ctx.has_status(u, e) for e in evs}
         if not any(status.values()) and not any(info.values()):
             if evs:
                 skipped.append({"unit_id": u, "event_id": None, "reason": "no status, no rate, no cost"})
             continue
-        miss = []
+        miss, untracked, no_llp = [], [], False
         for e in evs:
             if not info[e]:
                 skipped.append({"unit_id": u, "event_id": e, "reason": "no rate or cost"})
                 continue
             included.add((u, e))
-            if not status[e] and mode != "performed":
+            if mode == "performed":
+                continue
+            if e.upper() == "LLP":
+                no_llp = no_llp or not status[e]
+            elif e not in defined:
+                untracked.append(e)
+            elif not status[e]:
                 miss.append(e)
-        if miss:
+        if miss or untracked or no_llp:
             k = fleet.kind(u)
             who = {"ENGINE": f"ESN {u}", "APU": f"APU S/N {u}", "AIRFRAME": u}.get(k, f"S/N {u}")
-            missing.append({"unit_id": u, "serial": fleet.serial(u), "unit_kind": k or None, "event_ids": miss,
-                            "text": f"{who}: no current status for {', '.join(miss)} — shop visits not projected."})
+            typ = fleet.unit_type(u)
+            details = []
+            if miss:
+                details.append({"event_ids": miss, "reason": "no_status",
+                                "text": f"{who}: no current status for {', '.join(miss)} — shop visits not projected."})
+            if no_llp:
+                details.append({"event_ids": ["LLP"], "reason": "no_llp_list",
+                                "text": f"{who}: no LLP list — LLP replacements not projected."})
+            if untracked:
+                where = f"the Events sheet for {typ}" if typ else "the Events sheet (no unit type known)"
+                details.append({"event_ids": untracked, "reason": "not_in_events",
+                                "text": f"{who}: {', '.join(untracked)} not in {where} — shop visits not projected."})
+            ids = [e for d in details for e in d["event_ids"]]
+            missing.append({"unit_id": u, "serial": fleet.serial(u), "unit_kind": k or None, "event_ids": ids,
+                            "text": " ".join(d["text"] for d in details), "details": details})
     return included, missing, skipped
 
 
@@ -323,10 +371,12 @@ def _base_currency(ds) -> str:
 
 
 def _event_cost(ctx, fm, fleet: _Fleet, lease, uid: str, e: str, visit: dict, dflt_cur: str):
-    """(amount, currency, note) of one event of a visit, or None (no cost known)."""
+    """(amount, currency, note, shared) of one event of a visit, or None (no cost known). The same cost
+    the claim is priced on. ``shared`` = (lease, combined event, claim month) when the cost is a
+    combined rate's own ``event_cost`` — one cost for all the covered events claimed together."""
     cur0 = (lease["currency"] if lease else "") or dflt_cur
     if visit["source"] == "actual_visit" and visit["costs"].get(e) is not None:
-        return fe.r2(visit["costs"][e]), visit["currencies"].get(e) or cur0, "actual cost"
+        return fe.r2(visit["costs"][e]), visit["currencies"].get(e) or cur0, "actual cost", None
     if e.upper().startswith("LLP_"):
         sn = e[4:]
         levs = [v for v in _levs_for(fm, fleet, uid, "LLP") if v["event_id"] == "LLP"]
@@ -338,23 +388,38 @@ def _event_cost(ctx, fm, fleet: _Fleet, lease, uid: str, e: str, visit: dict, df
             pr, _y = tech.price_in(part["prices"], y)
             if pr is not None:
                 amt = pr * (1 + esc / 100) ** max(0, y - max(part["prices"]))
-                return fe.r2(amt), (part.get("currency") or cur0), "LLP catalogue"
+                return fe.r2(amt), (part.get("currency") or cur0), "LLP catalogue", None
         c = visit["costs"].get(e)
         if c is not None:
-            return fe.r2(c), visit["currencies"].get(e) or cur0, "LLP catalogue"
+            if visit["source"] != "actual_visit" and levs and lease is not None:
+                # no catalogue price list: the part price escalated like the LLP rate (as the claim)
+                lev = next((v for v in levs if v["lease_id"] == lease["lease_id"]), levs[0])
+                c = c * fe._factor(lev, lease, fe._ms(visit["start"]))
+            return fe.r2(c), visit["currencies"].get(e) or cur0, "LLP catalogue", None
         return None
+    pool = False
     if lease is not None:
         levs = [v for v in fm.lease_events if v["lease_id"] == lease["lease_id"] and v["event_id"] == e
                 and (v["unit_id"] in (uid, ""))]
         levs.sort(key=lambda v: 0 if v["unit_id"] == uid else 1)
-        for v in levs:
+        comb = [v for v in fm.lease_events if v["lease_id"] == lease["lease_id"]
+                and e.upper() in [c.upper() for c in fe.covers(v)]]
+        pool = bool(comb)
+        for v in levs + comb:
             amt = fe._lease_event_cost(v["params"] or {}, v, lease, visit["start"])
             if amt is not None:
-                return fe.r2(amt), (v.get("currency") or cur0), "lease event cost"
-    hit = fe._ec_lookup(ctx, lease or {"asset_id": fleet.tail_of(uid) or uid}, uid, e, visit["start"].year)
+                shared = None
+                if v in comb:
+                    cm = fe._ms(visit["return"])
+                    rd = fe._ms(lease["redelivery"])
+                    if fe._ms(visit["start"]) <= rd < cm:
+                        cm = rd
+                    shared = (lease["lease_id"], v["event_id"], cm)
+                return fe.r2(amt), (v.get("currency") or cur0), "lease event cost", shared
+    hit = fe._ec_lookup(ctx, lease or {"asset_id": fleet.tail_of(uid) or uid}, uid, e, visit["start"].year, pool)
     if hit is not None:
         af = hit.get("active_from_year")
-        return hit["amount"], hit["currency"] or cur0, f"Event Costs {af if af is not None else ''}".strip()
+        return hit["amount"], hit["currency"] or cur0, f"Event Costs {af if af is not None else ''}".strip(), None
     return None
 
 
@@ -362,8 +427,9 @@ def _event_cost(ctx, fm, fleet: _Fleet, lease, uid: str, e: str, visit: dict, df
 
 def _empty(asset, kind, mode, issues=None) -> dict:
     return {"asset": asset, "kind": kind, "mode": mode, "status_month": None, "last_utilisation_month": None,
-            "lease_ids": [], "rates": [], "lines": [], "visits": [], "totals": [], "missing_status": [],
-            "skipped": [], "issues": [list(i) for i in (issues or [])]}
+            "lease_ids": [], "rates": [], "hidden_rates": [], "lines": [], "visits": [], "totals": [],
+            "utilisation": [], "end_of_lease": [], "missing_status": [], "skipped": [],
+            "issues": [list(i) for i in (issues or [])]}
 
 
 def cashflow_by_asset(ds, proj, asset: str, kind: str | None = None, mode: str = "combined",
@@ -412,8 +478,9 @@ def cashflow_by_asset(ds, proj, asset: str, kind: str | None = None, mode: str =
         _opening_flags(rows, all_rows, fm, ctx)
 
     # ── visits and event costs (spec §5) ──
-    included, missing, skipped = _inclusion(ctx, fm, fleet, units, mode)
+    included, missing, skipped = _inclusion(ctx, fm, fleet, units, mode, _reserves(all_rows, fm))
     visits_out, cost_rows = [], []
+    shared_seen: set = set()
     for v in ctx.visits():
         u = v["unit_id"]
         if u not in uset:
@@ -432,19 +499,24 @@ def cashflow_by_asset(ds, proj, asset: str, kind: str | None = None, mode: str =
             if got is None:
                 vflags.append("no_event_cost")
                 continue
-            amt, cur, note = got
+            amt, cur, note, shared = got
+            if shared is not None:
+                if shared in shared_seen:                       # one combined-rate cost per claim
+                    continue
+                shared_seen.add(shared)
             label = _cost_label(fm, fleet, lease, u, e)
             res_cur = next((r["currency"] for r in all_rows if r["type"] == "MR_ACCRUAL"
                             and fleet.label(_s(r["unit_id"]), _s(r["event_id"])) == label), None)
             fl = ["cost_currency_differs"] if res_cur and cur and cur != res_cur else []
             vflags += fl
             cost_rows.append({"month": fe._ms(v["start"]), "lease_id": lease["lease_id"] if lease else None,
+                              "period_no": fe._period_at(fe._periods(lease, ctx), v["start"]) if lease else None,
                               "asset_id": lease["asset_id"] if lease else u, "unit_id": u, "event_id": e,
                               "type": "EVENT_COST", "amount": amt, "currency": cur, "units": None, "rate": None,
                               "balance_after": None, "cf_source": "actual_visit" if v["source"] == "actual_visit" else "projected",
                               "in_shop_days": v["tat_days"], "visit_id": v["visit_id"], "flags": fl,
                               "note": f"{note}; {v['names'].get(e, e)}", "_label": label})
-        visits_out.append({"v": v, "events": evs, "flags": sorted(set(vflags))})
+        visits_out.append({"v": v, "events": evs, "flags": sorted(set(vflags)), "lease": lease})
     if mode == "performed":
         cost_rows = [r for r in cost_rows if r["month"] <= S]
     elif mode == "projection":
@@ -495,12 +567,18 @@ def cashflow_by_asset(ds, proj, asset: str, kind: str | None = None, mode: str =
         cost = fe.r2(c["cost"]) if c["cost"] is not None else None
         own = fe.r2(cost - abs(c["claim"]) - abs(c["lc"])) if cost is not None else None
         flags = sorted(set(item["flags"]) | c["flags"] | ({"own_share_negative"} if own is not None and own < 0 else set()))
+        cdate = None
+        if cm is not None:
+            cdate = item["lease"]["redelivery"] if "claimed_at_redelivery" in c["flags"] and item["lease"] else v["return"]
         visits.append({"visit_id": v["visit_id"], "unit_id": v["unit_id"], "serial": fleet.serial(v["unit_id"]),
                        "event_ids": item["events"], "start": _ymd(v["start"]), "tat_days": v["tat_days"],
                        "return": _ymd(v["return"]), "visit_month": _ymd(sm), "return_month": _ymd(rm),
-                       "claim_month": _ymd(cm), "cost": cost, "claim": fe.r2(c["claim"]),
+                       "claim_month": _ymd(cm), "claim_date": _ymd(cdate), "cost": cost, "claim": fe.r2(c["claim"]),
                        "lessor_contribution": fe.r2(c["lc"]), "own_share": own,
                        "currency": c["currency"], "source": v["source"], "flags": flags})
+
+    # ── end-of-lease position per reserve (whole lease, before the window) ──
+    eol = _end_of_lease(lines, lease_by, fleet, S, mode)
 
     # ── window and hidden rates (never change amounts) ──
     show = _rate_set(rates)
@@ -508,7 +586,13 @@ def cashflow_by_asset(ds, proj, asset: str, kind: str | None = None, mode: str =
         lines = [x for x in lines if x["month"] >= _ymd(a)]
     if b is not None:
         lines = [x for x in lines if x["month"] <= _ymd(b)]
+    # month totals and the flying cover every rate: hiding a rate never changes them (review P1-7)
+    totals = _totals(lines)
+    util = _utilisation(ctx, fm, fleet, k, units, lines)
+    lids = sorted({x["lease_id"] for x in lines if x["lease_id"]} | own_ids)
+    hidden = []
     if show:
+        hidden = [r["rate_label"] for r in rate_list if r["rate_label"] not in show]
         lines = [x for x in lines if x["rate_label"] in show]
 
     # ── status and utilisation months ──
@@ -520,12 +604,90 @@ def cashflow_by_asset(ds, proj, asset: str, kind: str | None = None, mode: str =
         if ms:
             B = max(ms)
             break
-    lids = sorted({x["lease_id"] for x in lines if x["lease_id"]} | own_ids)
     words = set(units) | set(lids)
-    issues = [[lv, msg] for lv, msg in res.issues if any(w and w in msg for w in words)]
+    issues = [[lv, _words(msg)] for lv, msg in res.issues if any(w and w in msg for w in words)]
     return {"asset": asset, "kind": k, "mode": mode, "status_month": _ymd(S), "last_utilisation_month": _ymd(B),
-            "lease_ids": lids, "rates": rate_list, "lines": lines, "visits": visits, "totals": _totals(lines),
-            "missing_status": missing, "skipped": skipped, "issues": issues}
+            "lease_ids": lids, "rates": rate_list, "hidden_rates": hidden, "lines": lines, "visits": visits,
+            "totals": totals, "utilisation": util, "end_of_lease": eol, "missing_status": missing,
+            "skipped": skipped, "issues": issues}
+
+
+def _utilisation(ctx, fm, fleet: _Fleet, kind: str, units: list[str], lines: list[dict]) -> list[dict]:
+    """The asset's flying per month of the returned window (review P1-8): an aircraft = its tail's
+    FH / FC (reported up to the status month, projected after it, nil while the aircraft is in an
+    airframe check) and its APU's running hours; an engine / APU = the unit's own flying (inherited
+    from its aircraft when it has no figures, off while in the shop). ``in_shop_days_by_unit`` = the
+    days each unit of the asset is in the shop that month (units with 0 days left out)."""
+    if not lines:
+        return []
+    host = units[0]
+    apu = next((u for u in units if fleet.kind(u) == "APU"), None) if kind == "AIRCRAFT" else \
+        (host if kind == "APU" else None)
+    k_param = None
+    if apu:
+        for l in _leases_for(fm, fleet, apu):
+            for v in fm.lease_events:
+                if v["lease_id"] == l["lease_id"] and v["basis"] == "APU_HR" and v["unit_id"] in (apu, ""):
+                    k_param = k_param or fe._f((v["params"] or {}).get("apu_hr_per_fh"))
+    months = sorted({x["month"] for x in lines})
+    m, last = pd.Timestamp(months[0]), pd.Timestamp(months[-1])
+    out = []
+    while m <= last:
+        u = ctx.util(host, m)
+        h = ctx.apu_hours(apu, m, k_param) if apu else None
+        shop = {}
+        for x in units:
+            d = ctx.in_shop_days(x, m)
+            if d:
+                shop[x] = d
+        out.append({"month": _ymd(m), "fh": round(u[0], 2) if u else None, "fc": round(u[1], 2) if u else None,
+                    "apu_hours": round(h, 2) if h is not None else None, "in_shop_days_by_unit": shop})
+        m = m + pd.offsets.MonthBegin(1)
+    return out
+
+
+def _end_of_lease(lines: list[dict], lease_by: dict, fleet: _Fleet, S, mode: str) -> list[dict]:
+    """Per reserve (and end-of-lease compensation) of a lease whose redelivery month lies in the mode
+    (review P2-1): MR paid and claims paid over the lease months shown by the mode, the balance at
+    redelivery, the amount retained by the lessor (a positive balance left at redelivery) and the
+    end-of-lease compensation."""
+    acc: dict[tuple, dict] = {}
+    for x in lines:
+        t = x["line_type"]
+        if t not in _RESERVE and t != "EOL_COMP" or not x["lease_id"]:
+            continue
+        lease = lease_by.get(x["lease_id"])
+        if lease is None:
+            continue
+        rm = _ymd(fe._ms(lease["redelivery"]))
+        if (mode == "performed" and rm > _ymd(S)) or (mode == "projection" and rm <= _ymd(S)):
+            continue
+        key = (x["lease_id"], x["rate_label"])
+        a = acc.setdefault(key, {"lease_id": x["lease_id"], "rate_label": x["rate_label"], "unit_id": x["unit_id"],
+                                 "serial": x["serial"], "event_id": x["event_id"], "currency": x["currency"],
+                                 "redelivery": _ymd(lease["redelivery"]), "mr_paid": 0.0, "claims_paid": 0.0,
+                                 "balance_at_redelivery": None, "retained_by_lessor": None, "eol": None,
+                                 "_bal_month": None})
+        if t in ("MR_ACCRUAL", "GAP", "ADJ_DEBIT", "ADJ_CREDIT"):
+            a["mr_paid"] += x["amount"]
+        elif t in ("MR_CLAIM", "LESSOR_CONTRIBUTION"):
+            a["claims_paid"] += -x["amount"]
+        elif t == "EOL_COMP":
+            a["eol"] = (a["eol"] or 0.0) + x["amount"]
+        if x["balance_after"] is not None and x["month"] <= rm and (a["_bal_month"] is None or x["month"] >= a["_bal_month"]):
+            a["balance_at_redelivery"], a["_bal_month"] = x["balance_after"], x["month"]
+    out = []
+    for a in acc.values():
+        if a.pop("_bal_month") is None and a["eol"] is None:
+            continue
+        a["mr_paid"], a["claims_paid"] = fe.r2(a["mr_paid"]), fe.r2(a["claims_paid"])
+        if a["eol"] is not None:
+            a["eol"] = fe.r2(a["eol"])
+        if a["balance_at_redelivery"] is not None:
+            a["retained_by_lessor"] = fe.r2(max(a["balance_at_redelivery"], 0.0))
+        out.append(a)
+    out.sort(key=lambda a: (a["redelivery"], a["lease_id"], a["rate_label"]))
+    return out
 
 
 def _rate_set(rates) -> set:
@@ -578,6 +740,7 @@ def _rent_from_invoices(ds, rows: list[dict], leases: list[dict], S, mode: str) 
             fl.append("invoice_difference")
         out.append({"month": mm, "lease_id": lid, "asset_id": lease["asset_id"], "unit_id": None, "event_id": None,
                     "type": "RENT", "amount": tot, "currency": items[0][1] or lease["currency"],
+                    "period_no": (rent[-1].get("period_no") if rent else (old[-1].get("period_no") if old else None)),
                     "units": sum(float(r["units"] or 0) for r in rent) if rent else None,
                     "rate": rent[-1]["rate"] if rent else None, "balance_after": None, "cf_source": "invoiced",
                     "estimate_amount": est if abs(tot - est) >= 0.005 else None, "quantity_unit": "MONTH",
@@ -629,16 +792,67 @@ def _out(r: dict, asset: str, fleet: _Fleet, lease_by: dict) -> dict:
             src = "invoiced"
     qty = None if t in _NO_QTY else _num(r.get("units"))
     qty = None if qty is None else round(qty, 6)
+    qunit = (_s(r.get("quantity_unit")) or None) if qty is not None else None
+    if qunit == "MONTH" and t != "RENT":
+        flags = [f for f in flags if f != "in_shop"]          # a per-month rate does not change in the shop
+    pno = _num(r.get("period_no"))
     return {"month": _ymd(r["month"]), "asset": asset, "lease_id": _s(r.get("lease_id")) or None,
+            "period_no": int(pno) if pno is not None else None,
             "unit_id": uid_out, "serial": fleet.serial(uid_out, lease),
             "event_id": _s(r.get("event_id")) or None, "rate_label": label, "line_type": t,
-            "quantity": qty, "quantity_unit": (_s(r.get("quantity_unit")) or None) if qty is not None else None,
+            "quantity": qty, "quantity_unit": qunit,
             "rate": _num(r.get("rate")) if t in _RATE_TYPES else None, "amount": fe.r2(r["amount"] or 0.0),
             "currency": _s(r.get("currency")) or None,
             "balance_after": (fe.r2(r["balance_after"]) if _num(r.get("balance_after")) is not None else None)
             if t in _RESERVE else None,
             "source": src, "estimate_amount": est, "in_shop_days": int(shop) if shop is not None else None,
-            "visit_id": _s(r.get("visit_id")) or None, "flags": flags, "note": _s(r.get("note"))}
+            "visit_id": _s(r.get("visit_id")) or None, "flags": flags, "note": _words(_s(r.get("note")))}
+
+
+# ───────────────────────── user words (notes, issues, exports) ─────────────────────────
+
+_MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+_METHOD = {"FLAT": "Flat rate", "RATIO_CURVE": "Rate by FH:FC ratio", "RATIO_DERATE_BANDS": "Rate by ratio, derate bands",
+           "RATIO_DERATE_POINTS": "Rate by ratio and derate"}
+_BASIS = {"FH": "FH", "FC": "FC", "APU_HR": "APU hour", "MONTH": "month"}
+_LEDGER = {"Accrual": "MR paid", "Claim": "claim", "Adjustment": "adjustment", "Payment": "payment",
+           "Reimbursement": "reimbursement"}
+
+
+def _thousands(m) -> str:
+    return f"{float(m.group(0)):,.2f}"
+
+
+def _words(text: str) -> str:
+    """Engine notes and messages in the words of the screen (review P3-9): approved invoice lines by
+    number and line, "our figure" for the calculated value, MR paid, numbers with thousands
+    separators, dates as "30 Jun 2026"."""
+    if not text:
+        return text or ""
+    t = text
+    # approved invoices: "MR_Ledger Accrual; INV/2; from approved invoice" → "Approved invoice INV line 2"
+    t = re.sub(r"MR_Ledger (\w+); ([^;]+?)/([^;/]+); from approved invoice",
+               lambda m: f"Approved invoice {m.group(2)} line {m.group(3)}"
+               + ("" if m.group(1) == "Accrual" else f" ({_LEDGER.get(m.group(1), m.group(1).lower())})"), t)
+    t = re.sub(r"approved invoice ((?:[^,;/]+/[^,;/]+)(?:, [^,;/]+/[^,;/]+)*)",
+               lambda m: "Approved invoice " + ", ".join(
+                   f"{a} line {b}" for a, b in (x.rsplit("/", 1) for x in m.group(1).split(", "))), t)
+    t = re.sub(r"MR_Ledger (\w+)", lambda m: f"MR ledger: {_LEDGER.get(m.group(1), m.group(1).lower())}", t)
+    t = re.sub(r"\b(FLAT|RATIO_CURVE|RATIO_DERATE_BANDS|RATIO_DERATE_POINTS) per (FH|FC|APU_HR|MONTH)\b",
+               lambda m: f"{_METHOD[m.group(1)]} per {_BASIS[m.group(2)]}", t)
+    t = t.replace("; computed ", "; our figure ").replace("EOL not computed", "no end-of-lease figure")
+    t = t.replace("computed adjustment", "our adjustment").replace("negative Accrual", "negative MR amount")
+    t = re.sub(r"\bcomputed\b", "calculated", t)
+    t = re.sub(r"\bperformed\b", "actual", t)
+    t = re.sub(r"\b[Aa]ccrued\b", "billed", t)
+    t = re.sub(r"\b[Aa]ccruals?\b", "MR paid", t)
+    t = t.replace("Event_Costs", "Event Costs").replace("Event_History", "Event History") \
+        .replace("Rate_History", "Rate history").replace("MR_Opening_Balances", "Entered balances")
+    t = re.sub(r"(?<![\d,.])-?\d{4,}\.\d{2}(?!\d)", _thousands, t)
+    t = re.sub(r"\b(\d{4})-(\d{2})-(\d{2})\b",
+               lambda m: f"{int(m.group(3))} {_MON[int(m.group(2)) - 1]} {m.group(1)}"
+               if 1 <= int(m.group(2)) <= 12 else m.group(0), t)
+    return t
 
 
 def _totals(lines: list[dict]) -> list[dict]:
@@ -735,65 +949,195 @@ def export_csv(result: dict) -> str:
     return buf.getvalue()
 
 
+MODE_LABEL = {"performed": "Actual", "projection": "Projected", "combined": "Actual & projected"}
+SOURCE_LABEL = {"invoiced": "Approved", "estimate": "Estimate", "projected": "Projected", "actual_visit": "Recorded visit"}
+TYPE_LABEL = {"RENT": "Rent", "RENT_REDUCTION": "Rent reduction", "MR_ACCRUAL": "MR paid", "GAP": "Gap",
+              "MR_BALANCE": "MR balance", "MR_CLAIM": "Claim", "LESSOR_CONTRIBUTION": "Lessor contribution",
+              "EVENT_COST": "Event cost", "ADJ_DEBIT": "Adjustment", "ADJ_CREDIT": "Adjustment",
+              "EOL_COMP": "End of lease", "MR_PAYMENT": "MR payment", "MR_REIMBURSEMENT": "Reimbursement"}
+FLAG_LABEL = {"no_utilisation": "No utilisation reported", "ratio_undefined": "No cycles: previous FH/FC ratio used",
+              "in_shop": "In the shop part of the month", "part_month": "Part month",
+              "invoice_difference": "Invoice differs from our estimate", "gap_unknown": "Gap unknown (no TSN/CSN reading)",
+              "gap_negative": "Status below the reported flying (not credited)",
+              "status_date_differs": "Status date not in the status month", "balance_entered": "Entered balance",
+              "claimed_at_redelivery": "Back after redelivery: claimed at redelivery",
+              "cap_binding": "Claim limited by the cap", "above_cap_forfeited": "Balance above the cap forfeited",
+              "cost_currency_differs": "Event cost in another currency", "no_event_cost": "No event cost found",
+              "opening_from_history": "Opening balance from the actual history",
+              "no_opening_balance": "No opening balance: starts at 0", "own_share_negative": "Claim above the cost"}
+LINE_HEADERS = {"month": "Month", "asset": "Asset", "lease_id": "Lease", "period_no": "Period", "unit_id": "Unit",
+                "serial": "Serial", "event_id": "Event", "rate_label": "Rate", "line_type": "Line",
+                "quantity": "Quantity", "quantity_unit": "Per", "rate": "Rate per unit", "amount": "Amount",
+                "currency": "Currency", "balance_after": "Balance after", "source": "Source",
+                "estimate_amount": "Our estimate", "in_shop_days": "In-shop days", "visit_id": "Shop visit",
+                "flags": "Flags", "note": "Note"}
+_UNIT_WORD = {"FH": "FH", "FC": "FC", "APUH": "APU h", "MONTH": "months"}
+_MONEY = "#,##0.00"
+_MR = ("MR_ACCRUAL", "GAP", "ADJ_DEBIT", "ADJ_CREDIT")
+_CLAIM = ("MR_CLAIM", "LESSOR_CONTRIBUTION")
+
+
+def _flag_words(flags) -> str:
+    return "; ".join(FLAG_LABEL.get(f, f.replace("_", " ")) for f in (flags or []))
+
+
+def _source_word(x: dict) -> str:
+    if x["line_type"] == "GAP":
+        return "Gap"
+    return SOURCE_LABEL.get(x.get("source") or "", x.get("source") or "")
+
+
+def _xdate(v):
+    return None if not v else pd.Timestamp(v).to_pydatetime()
+
+
 def export_xlsx(result: dict) -> bytes:
-    """Sheet "Cash flow": one row per month, a column group per rate (as on screen) and the month
-    totals per currency; sheet "Lines": every line."""
+    """Sheet "Cash flow": one row per month, a column group per rate as on screen (MR paid only in the
+    MR column; event cost and claim in their own columns) and the month totals per currency (every
+    rate, also hidden ones); sheets "Visits", "End of lease" and "Lines" (every line). Screen words
+    and #,##0.00 number formats (review P1-6, P1-7, P3-8)."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font
 
+    bold, ital = Font(bold=True), Font(italic=True)
     wb = Workbook()
     ws = wb.active
     ws.title = "Cash flow"
     lines = result.get("lines", [])
     labels = [r["rate_label"] for r in result.get("rates", []) if any(x["rate_label"] == r["rate_label"] for x in lines)]
-    fields = [("Quantity", "quantity"), ("Rate", "rate"), ("Amount", "amount"), ("Balance", "balance_after"),
-              ("Source", "source")]
     curs = sorted({t["currency"] or "" for t in result.get("totals", [])})
-    tot_fields = [("Rent", "rent"), ("Reserves", "mr"), ("EOL", "eol"), ("Event costs", "event_costs"),
-                  ("Claims", "claims"), ("Own share", "own_share"), ("Total", "total")]
-    ws.cell(1, 1, f"{result.get('asset')} — {result.get('mode')}").font = Font(bold=True)
-    ws.cell(3, 1, "Month").font = Font(bold=True)
+    tot_fields = [("Rent", "rent"), ("MR paid", "mr"), ("End of lease", "eol"), ("Event costs", "event_costs"),
+                  ("Claims", "claims"), ("Shop net (cost − claims)", "own_share"), ("Total", "total")]
+    ws.cell(1, 1, f"{result.get('asset')} — {MODE_LABEL.get(result.get('mode'), result.get('mode'))}").font = bold
+    hidden = result.get("hidden_rates") or []
+    if hidden:
+        ws.cell(1, 4, f"Hidden rates: {', '.join(hidden)}. Month totals still include every rate.").font = ital
+    ws.cell(3, 1, "Month").font = bold
+
+    def fields_of(lab: str) -> list[tuple[str, str]]:
+        if lab == "Rent":
+            return [("Rate", "rate"), ("Rent", "rent"), ("Source", "source")]
+        mine = [x for x in lines if x["rate_label"] == lab]
+        unit = next((x["quantity_unit"] for x in mine if x["line_type"] == "MR_ACCRUAL" and x["quantity_unit"]), None)
+        out = [(f"Quantity ({_UNIT_WORD.get(unit, unit)})" if unit else "Quantity", "quantity"), ("Rate", "rate"),
+               ("MR paid", "mr")]
+        if any(x["line_type"] == "EOL_COMP" for x in mine):
+            out.append(("End of lease", "eol"))
+        return out + [("Event cost", "cost"), ("Claim", "claim"), ("Balance", "balance"), ("Source", "source")]
+
+    groups = []
     col = 2
     for lab in labels:
-        ws.cell(2, col, lab).font = Font(bold=True)
-        ws.merge_cells(start_row=2, start_column=col, end_row=2, end_column=col + len(fields) - 1)
+        f = fields_of(lab)
+        ws.cell(2, col, lab).font = bold
+        ws.merge_cells(start_row=2, start_column=col, end_row=2, end_column=col + len(f) - 1)
         ws.cell(2, col).alignment = Alignment(horizontal="center")
-        for j, (h, _k) in enumerate(fields):
-            ws.cell(3, col + j, h).font = Font(bold=True)
-        col += len(fields)
+        for j, (h, _k) in enumerate(f):
+            ws.cell(3, col + j, h).font = bold
+        groups.append((lab, col, f))
+        col += len(f)
+    tot_col = col
     for c in curs:
-        ws.cell(2, col, f"Month total {c}".strip()).font = Font(bold=True)
+        ws.cell(2, col, f"Month total {c}".strip()).font = bold
         ws.merge_cells(start_row=2, start_column=col, end_row=2, end_column=col + len(tot_fields) - 1)
+        ws.cell(2, col).alignment = Alignment(horizontal="center")
         for j, (h, _k) in enumerate(tot_fields):
-            ws.cell(3, col + j, h).font = Font(bold=True)
+            ws.cell(3, col + j, h).font = bold
         col += len(tot_fields)
     months = sorted({x["month"] for x in lines} | {t["month"] for t in result.get("totals", [])})
     for i, m in enumerate(months):
         r = 4 + i
-        ws.cell(r, 1, m[:7])
-        col = 2
-        for lab in labels:
+        ws.cell(r, 1, _xdate(m)).number_format = "mmm yyyy"
+        for lab, c0, f in groups:
             sel = [x for x in lines if x["month"] == m and x["rate_label"] == lab]
-            if sel:
-                money = [x for x in sel if x["line_type"] not in ("MR_BALANCE", "MR_PAYMENT", "MR_REIMBURSEMENT")]
-                main = next((x for x in sel if x["line_type"] in ("MR_ACCRUAL", "RENT")), sel[0])
-                bal = [x["balance_after"] for x in sel if x["balance_after"] is not None]
-                vals = {"quantity": main.get("quantity"), "rate": main.get("rate"),
-                        "amount": fe.r2(sum(x["amount"] for x in money)) if money else None,
-                        "balance_after": bal[-1] if bal else None, "source": main.get("source")}
-                for j, (_h, k) in enumerate(fields):
-                    ws.cell(r, col + j, vals[k])
-            col += len(fields)
+            if not sel:
+                continue
+            main = next((x for x in sel if x["line_type"] in ("MR_ACCRUAL", "RENT")), sel[0])
+            bal = [x["balance_after"] for x in sel if x["balance_after"] is not None]
+            qty = [x["quantity"] for x in sel if x["line_type"] in ("MR_ACCRUAL", "GAP") and x["quantity"] is not None]
+
+            def total(types):
+                got = [x["amount"] for x in sel if x["line_type"] in types]
+                return fe.r2(sum(got)) if got else None
+            src = _source_word(main)
+            if src == "Estimate":
+                src = "Estimate · not checked yet"
+            vals = {"rate": main.get("rate"), "rent": total(("RENT", "RENT_REDUCTION")),
+                    "quantity": round(sum(qty), 6) if qty else None, "mr": total(_MR), "eol": total(("EOL_COMP",)),
+                    "cost": total(("EVENT_COST",)), "claim": total(_CLAIM), "balance": bal[-1] if bal else None,
+                    "source": src}
+            for j, (_h, key) in enumerate(f):
+                cell = ws.cell(r, c0 + j, vals[key])
+                if key != "source":
+                    cell.number_format = _MONEY
+        c0 = tot_col
         for c in curs:
             t = next((t for t in result.get("totals", []) if t["month"] == m and (t["currency"] or "") == c), None)
-            for j, (_h, k) in enumerate(tot_fields):
-                ws.cell(r, col + j, t[k] if t else None)
-            col += len(tot_fields)
+            for j, (_h, key) in enumerate(tot_fields):
+                ws.cell(r, c0 + j, t[key] if t else None).number_format = _MONEY
+            c0 += len(tot_fields)
     ws.freeze_panes = "B4"
+    ws.column_dimensions["A"].width = 11
+
+    # ── Visits ──
+    wv = wb.create_sheet("Visits")
+    vh = ["Shop visit", "Serial", "Events", "Start", "TAT days", "Return", "Claim month", "Claim date", "Event cost",
+          "Claim", "Lessor contribution", "Own share", "Currency", "Source", "Flags"]
+    wv.append(vh)
+    for c in range(1, len(vh) + 1):
+        wv.cell(1, c).font = bold
+    for v in result.get("visits", []):
+        wv.append([v["visit_id"], v["serial"], ", ".join(v["event_ids"]), _xdate(v["start"]), v["tat_days"],
+                   _xdate(v["return"]), _xdate(v["claim_month"]), _xdate(v.get("claim_date")), v["cost"],
+                   v["claim"], v["lessor_contribution"], v["own_share"], v["currency"],
+                   SOURCE_LABEL.get(v["source"], v["source"]), _flag_words(v["flags"])])
+        r = wv.max_row
+        for c, fmt in ((4, "d mmm yyyy"), (6, "d mmm yyyy"), (7, "mmm yyyy"), (8, "d mmm yyyy"), (9, _MONEY),
+                       (10, _MONEY), (11, _MONEY), (12, _MONEY)):
+            wv.cell(r, c).number_format = fmt
+
+    # ── End of lease ──
+    we = wb.create_sheet("End of lease")
+    eh = ["Lease", "Rate", "Serial", "Redelivery", "MR paid", "Claims paid", "Balance at redelivery",
+          "Retained by lessor", "End of lease", "Currency"]
+    we.append(eh)
+    for c in range(1, len(eh) + 1):
+        we.cell(1, c).font = bold
+    for a in result.get("end_of_lease", []):
+        we.append([a["lease_id"], a["rate_label"], a["serial"], _xdate(a["redelivery"]), a["mr_paid"], a["claims_paid"],
+                   a["balance_at_redelivery"], a["retained_by_lessor"], a["eol"], a["currency"]])
+        r = we.max_row
+        we.cell(r, 4).number_format = "d mmm yyyy"
+        for c in range(5, 10):
+            we.cell(r, c).number_format = _MONEY
+
+    # ── Lines ──
     wl = wb.create_sheet("Lines")
-    wl.append(LINE_KEYS)
+    wl.append([LINE_HEADERS[k] for k in LINE_KEYS])
+    for c in range(1, len(LINE_KEYS) + 1):
+        wl.cell(1, c).font = bold
+    money_cols = {LINE_KEYS.index(k) + 1 for k in ("quantity", "rate", "amount", "balance_after", "estimate_amount")}
     for x in lines:
-        wl.append([";".join(x[k]) if k == "flags" else x.get(k) for k in LINE_KEYS])
+        row = []
+        for k in LINE_KEYS:
+            v = x.get(k)
+            if k == "month":
+                v = _xdate(v)
+            elif k == "flags":
+                v = _flag_words(v)
+            elif k == "line_type":
+                v = TYPE_LABEL.get(v, v)
+            elif k == "source":
+                v = _source_word(x)
+            elif k == "quantity_unit":
+                v = _UNIT_WORD.get(v, v) if v else None
+            row.append(v)
+        wl.append(row)
+        r = wl.max_row
+        wl.cell(r, 1).number_format = "mmm yyyy"
+        for c in money_cols:
+            wl.cell(r, c).number_format = _MONEY
+    wl.freeze_panes = "A2"
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()

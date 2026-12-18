@@ -46,6 +46,7 @@ def db_key_column(k: str) -> str:
 SHEETS: tuple[SheetSpec, ...] = (
     # 5.2 current status (existing sheets, unchanged layouts)
     SheetSpec("Config", ("Setting",), "status"),
+    SheetSpec("Accounting_Calendar", ("Month",), "status"),
     SheetSpec("Unit_Types", ("Unit_Kind", "Unit_Type"), "status"),
     SheetSpec("Events", ("Unit_Kind", "Unit_Type", "Event_ID"), "status"),
     SheetSpec("Event_Costs", ("Unit_Kind", "Unit_Type", "Event_ID", "Active_From_Year"), "status"),
@@ -94,13 +95,18 @@ IGNORED_SHEETS = {"Instructions", "Financial_Scenarios", "Financial_Rules", "MR_
 INVOICE_LINE_COLUMNS = ["Doc_ID", "Invoice_No", "Line_No", "Lease_ID", "Event_ID", "Unit_ID",
                         "Year", "Month", "Line_Type", "Quantity", "Quantity_Unit", "Rate",
                         "Amount", "Currency", "Notes", "Asset_Ref", "Reported_FH", "Reported_FC",
-                        "Allocation_Confidence", "Allocation", "Approved"]
+                        "Allocation_Confidence", "Allocation", "Approved",
+                        # Invoice Controlling: printed wording + the lease rate the line is matched to
+                        "Description", "Rate_Label",
+                        # several documents for one item and period (plan §8): the document's type, the
+                        # invoice it refers to, the line's category, approved as an additional charge
+                        "Doc_Type", "Refers_To", "Category", "Additional"]
 DOCUMENT_STATUSES = ("uploaded", "read", "pending_approval", "approved", "approved_with_difference",
                      "rejected")
 APPROVED_STATUSES = ("approved", "approved_with_difference")
 NOTIFICATION_KINDS = ("off_lease_gap", "escalation_due", "adjustment_due", "redelivery_due",
                       "period_ending", "invoice_pending_approval", "invoice_difference",
-                      "consistency_error")
+                      "consistency_error", "invoice_not_received", "month_close_due")
 INVOICE_LINE_TYPES = ("Rent", "MR", "EOL", "Adjustment", "Other")
 
 
@@ -110,7 +116,8 @@ LATER_TABLES = {"Unit_Movements": "supabase/migrations/20261213000100_provisions
                 "Lease_Provisions": "supabase/migrations/20261213000100_provisions.sql",
                 "LLP_Catalog": "supabase/migrations/20261215000100_llp_catalog.sql",
                 "Thrust_Map": "supabase/migrations/20261215000100_llp_catalog.sql",
-                "Event_Costs": "supabase/migrations/20261217000100_event_costs.sql"}
+                "Event_Costs": "supabase/migrations/20261217000100_event_costs.sql",
+                "Accounting_Calendar": "supabase/migrations/20261217000200_accounting_calendar.sql"}
 
 
 def spec(sheet: str) -> SheetSpec | None:
@@ -123,6 +130,8 @@ def spec(sheet: str) -> SheetSpec | None:
 # finance loader (track A) at call time so the two never drift apart.
 _STATUS_COLUMNS: dict[str, list[str]] = {
     "Config": ["Setting", "Value", "Notes"],
+    # month close dates that differ from working day Close_Working_Day (Config) of the next month
+    "Accounting_Calendar": ["Month", "Close_Date", "Notes"],
     "Unit_Types": ["Unit_Kind", "Unit_Type", "LLP_Driver", "LLP_Link_To_Event", "LLP_Soft_Threshold_Years",
                    "Notes"],
     "Events": ["Unit_Kind", "Unit_Type", "Event_ID", "Event_Name", "Driver", "Hard_Limit",

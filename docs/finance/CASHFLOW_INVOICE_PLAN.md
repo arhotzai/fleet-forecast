@@ -111,3 +111,33 @@ difference flag > max(0.5 %, 1 currency unit) · old Cash Flows page rebuilt in 
    ("PRSV claims for SX-DVS in the first half of 2026") and Claude turns it into the filters (shown as chips
    the user can edit) — never a free-form database query.
 6. Later (not now): forwarding email address that drops invoices into the review list.
+
+## 6. Accounting close (user, 2026-12-17)
+- Settings (Config): `Close_Working_Day` (close of month M = working day N of month M+1, default 5),
+  `Close_Reminder_Working_Days` (default 3), weekends Sat/Sun; optional per-month override table
+  `Accounting_Calendar` (Month YYYY-MM, Close_Date, Notes) — an override wins for that month.
+- Bell: from N working days before the close date: "Month close <Mon YYYY> on <date>: X invoices not received"
+  (and "Y invoices to review"), linking to Invoice Controlling filtered to that month.
+- Month-end estimate list: Invoice Controlling → "Estimates for close" (month picker, default the month
+  closing next) lists every rent / maintenance reserve / claim line of that month without an approved invoice:
+  lease, asset, serial, category, line (rate label), quantity + unit, rate, estimate amount, currency,
+  status (Not received / To review / Approved with difference → difference), basis note. Export to Excel/CSV.
+- UI words: "Estimate", "Not received", "To review" — never "accrual".
+
+## 7. Placement (user, 2026-12-17)
+"Find invoices" lives inside Lease Manager → Invoice Controlling (a sub-view next to the monthly board and
+"Estimates for close"), not on a separate page. It opens filtered to the asset chosen in Lease Manager, with a
+one-click "All assets" switch. The global "Upload invoice" button stays in the header; after reading, it opens
+the review inside Lease Manager → Invoice Controlling of the detected asset.
+
+## 8. Several invoices for the same item and period; Documents tabs (user, 2026-12-17)
+- Claude also reads the document type: invoice | credit_note | debit_note (and the invoice number it refers to,
+  if printed). Credit notes carry negative amounts.
+- Same lease + line (rate / rent / claim) + period covered by more than one document:
+  - credit / debit note → nets against the original: Invoiced = invoice + notes; the cell shows the parts.
+  - another invoice with the same sign → flagged "Possible duplicate" (same invoice number, or same amount,
+    or same period and lessor); never added twice until the user decides (Approve as additional / Reject as duplicate).
+  - an invoice that replaces an earlier one (states it, or earlier one rejected) → the later one counts.
+- Approved invoices (and credit notes) are stored in Lease Manager → Documents, which gets two tabs:
+  **Contracts** and **Invoices**. Invoices tab: filter by invoice number (search), plus type
+  (invoice / credit note / debit note), category, month range, status; open the PDF.

@@ -35,15 +35,20 @@ _LINE = {
         "Line_Type": {"type": "string", "enum": list(schema.INVOICE_LINE_TYPES)},
         "Quantity": _NUM, "Quantity_Unit": _STR,
         "Rate": _NUM, "Amount": _NUM, "Currency": _STR, "Notes": _STR,
+        "Description": _STR, "Rate_Label": _STR,
     },
     "required": ["Invoice_No", "Line_No", "Lease_ID", "Event_ID", "Unit_ID", "Year", "Month",
-                 "Line_Type", "Quantity", "Quantity_Unit", "Rate", "Amount", "Currency", "Notes"],
+                 "Line_Type", "Quantity", "Quantity_Unit", "Rate", "Amount", "Currency", "Notes",
+                 "Description", "Rate_Label"],
 }
 SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {"invoice_no": _STR, "invoice_date": _STR, "issuer": _STR, "currency": _STR,
+                   "asset_ref": _STR, "lease_id": _STR, "category": _STR, "doc_type": _STR,
+                   "refers_to_invoice_no": _STR,
                    "lines": {"type": "array", "items": _LINE}, "warnings": {"type": "array", "items": {"type": "string"}}},
-    "required": ["invoice_no", "invoice_date", "issuer", "currency", "lines", "warnings"],
+    "required": ["invoice_no", "invoice_date", "issuer", "currency", "asset_ref", "lease_id", "category",
+                 "doc_type", "refers_to_invoice_no", "lines", "warnings"],
 }
 
 _SYSTEM = (
@@ -54,11 +59,25 @@ _SYSTEM = (
     "Rate = the unit rate; Amount = the line amount as printed (credits negative). Map lines to "
     "the provided Lease_ID / Event_ID / Unit_ID only when the invoice clearly identifies them "
     "(serial numbers, MSN, event names); otherwise leave them null. Never invent numbers: use "
-    "null when a value is not printed. Put anything uncertain in 'warnings'.")
+    "null when a value is not printed. Put anything uncertain in 'warnings'. Description = the "
+    "line's wording exactly as printed. Rate_Label = the rate_label of the ONE candidate rate "
+    "(when candidates are given) the line charges — names may differ (e.g. 'Eng #2 Perf. "
+    "Restoration' = the PRSV rate of the engine in position 2 / RH); 'Rent' for rent; null when "
+    "unsure, when several candidates fit, or for interest, fees and other charges. Header: issuer = the "
+    "lessor; asset_ref = the aircraft tail / MSN or engine ESN / APU S/N the invoice is for; lease_id = "
+    "the candidate's lease_id when the candidates name it, else null; category = 'rent', "
+    "'maintenance' (maintenance reserve contributions) or 'claims' (reimbursement of a shop visit "
+    "from the reserves), null when unclear. doc_type = 'invoice', 'credit_note' or 'debit_note'; "
+    "refers_to_invoice_no = the earlier invoice number the document refers to or replaces, when printed. "
+    "Credit notes: amounts negative.")
 
 
 def extract_invoice_lines(data: bytes, content_type: str, file_name: str = "",
-                          hints: dict | None = None, client=None) -> dict:
+                          hints: dict | None = None, client=None, candidates: list | None = None) -> dict:
+    """``candidates`` (Invoice Controlling): the lease's rates for the invoice month
+    [{candidate_id = rate_label, event_id, event_name, unit_id, serial, position, basis,
+    rate_in_force, currency, …}]; the model names the one each line charges in Rate_Label (the
+    app re-checks it — financial/invoice_control.match_lines)."""
     key = os.environ.get("ANTHROPIC_API_KEY")
     if client is None and not key:
         raise ExtractionUnavailable(
@@ -77,6 +96,31 @@ def extract_invoice_lines(data: bytes, content_type: str, file_name: str = "",
     if hints:
         prompt += ("\n\nKnown identifiers in this user's database (use them to map lines):\n"
                    + json.dumps(hints, separators=(",", ":"), default=str)[:20000])
+    if candidates:
+        prompt += ("\n\nCandidate rates of this lease (set Rate_Label to one rate_label, or 'Rent', "
+                   "or null):\n" + json.dumps(candidates, separators=(",", ":"), default=str)[:20000])
+    msg, out = _ask(client, key, _SYSTEM, [block, {"type": "text", "text": prompt}], SCHEMA, 16000,
+                    "The invoice is too long to read in one go.")
+    lines = []
+    for i, ln in enumerate(out.get("lines") or [], start=1):
+        row = {c: ln.get(c) for c in schema.INVOICE_LINE_COLUMNS if c != "Doc_ID"}
+        row["Invoice_No"] = row.get("Invoice_No") or out.get("invoice_no")
+        row["Currency"] = row.get("Currency") or out.get("currency")
+        row["Line_No"] = row.get("Line_No") or i
+        lines.append(row)
+    cat = str(out.get("category") or "").strip().lower()
+    dt = str(out.get("doc_type") or "").strip().lower().replace(" ", "_")
+    return {"model": getattr(msg, "model", MODEL), "invoice_no": out.get("invoice_no"),
+            "invoice_date": out.get("invoice_date"), "issuer": out.get("issuer"),
+            "currency": out.get("currency"), "asset_ref": out.get("asset_ref"), "lease_id": out.get("lease_id"),
+            "category": cat if cat in ("rent", "maintenance", "claims") else None,
+            "doc_type": dt if dt in ("invoice", "credit_note", "debit_note") else "invoice",
+            "refers_to_invoice_no": str(out.get("refers_to_invoice_no") or "").strip() or None,
+            "lines": lines, "warnings": out.get("warnings") or [], "saved": False}
+
+
+def _ask(client, key, system: str, content: list, schema: dict, max_tokens: int, too_long: str):
+    """One structured-output call (model MODEL) → (message, parsed JSON). Errors → ExtractionFailed."""
     import anthropic
     if client is None:
         try:          # identity encoding: Anaconda's decompressor is broken for this SDK (see main.py)
@@ -87,9 +131,9 @@ def extract_invoice_lines(data: bytes, content_type: str, file_name: str = "",
             client = anthropic.Anthropic(api_key=key, timeout=300)
     try:
         msg = client.messages.create(
-            model=MODEL, max_tokens=16000, system=_SYSTEM,
-            output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
-            messages=[{"role": "user", "content": [block, {"type": "text", "text": prompt}]}])
+            model=MODEL, max_tokens=max_tokens, system=system,
+            output_config={"format": {"type": "json_schema", "schema": schema}},
+            messages=[{"role": "user", "content": content}])
     except anthropic.RateLimitError:
         raise ExtractionFailed("The AI service is rate-limited right now — try again in a minute.")
     except anthropic.APIStatusError as e:
@@ -99,20 +143,76 @@ def extract_invoice_lines(data: bytes, content_type: str, file_name: str = "",
     if getattr(msg, "stop_reason", None) == "refusal":
         raise ExtractionFailed("The AI declined to read this document.")
     if getattr(msg, "stop_reason", None) == "max_tokens":
-        raise ExtractionFailed("The invoice is too long to read in one go.")
+        raise ExtractionFailed(too_long)
     text = next((b.text for b in msg.content if getattr(b, "type", "") == "text"), "")
     try:
-        out = json.loads(text)
+        return msg, json.loads(text)
     except ValueError:
         raise ExtractionFailed("The AI returned an unreadable answer — try again.")
-    lines = []
-    for i, ln in enumerate(out.get("lines") or [], start=1):
-        row = {c: ln.get(c) for c in schema.INVOICE_LINE_COLUMNS if c != "Doc_ID"}
-        row["Invoice_No"] = row.get("Invoice_No") or out.get("invoice_no")
-        row["Currency"] = row.get("Currency") or out.get("currency")
-        row["Line_No"] = row.get("Line_No") or i
-        lines.append(row)
-    return {"model": getattr(msg, "model", MODEL), "invoice_no": out.get("invoice_no"),
-            "invoice_date": out.get("invoice_date"), "issuer": out.get("issuer"),
-            "currency": out.get("currency"), "lines": lines, "warnings": out.get("warnings") or [],
-            "saved": False}
+
+
+# ───────────── Invoice Controlling search: description → filters (never a free-form query) ─────────────
+SEARCH_KEYS = ("category", "lease_id", "asset", "lessor", "from", "to", "status", "min_amount", "max_amount",
+               "invoice_no", "text")
+SEARCH_CATEGORIES = ("rent", "maintenance", "claims")
+SEARCH_STATUSES = ("awaiting_invoice", "to_review", "approved", "approved_with_difference", "rejected")
+SEARCH_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "properties": {"category": _STR, "lease_id": _STR, "asset": _STR, "lessor": _STR, "from": _STR, "to": _STR,
+                   "status": _STR, "min_amount": _NUM, "max_amount": _NUM, "invoice_no": _STR, "text": _STR},
+    "required": list(SEARCH_KEYS),
+}
+_SEARCH_SYSTEM = (
+    "You turn a user's description of the lease invoices they are looking for into search filters. "
+    "Fill only what the description says; null otherwise. category: rent | maintenance (maintenance "
+    "reserve contributions) | claims (maintenance claims: reimbursements after a shop visit). "
+    "status: awaiting_invoice | to_review | approved | approved_with_difference | rejected. from / to: "
+    "months as YYYY-MM (e.g. 'first half of 2026' = 2026-01 to 2026-06). asset: an aircraft tail / MSN or "
+    "engine / APU serial; lease_id only when a lease id is named. text: other words to look for in "
+    "the invoice lines (event names such as PRSV, LLP). Amounts as plain numbers.")
+
+
+def validate_search(f: dict | None) -> dict:
+    """Keep only the known keys with valid values (invalid ones dropped)."""
+    import re
+    out = {k: None for k in SEARCH_KEYS}
+    for k, v in (f or {}).items():
+        if k not in out or v in (None, ""):
+            continue
+        if k in ("min_amount", "max_amount"):
+            try:
+                x = float(v)
+            except (TypeError, ValueError):
+                continue
+            out[k] = x if x == x else None
+            continue
+        v = str(v).strip()[:120]
+        if k == "category":
+            v = v.lower()
+            v = {"maintenance reserves": "maintenance", "mr": "maintenance", "claim": "claims"}.get(v, v)
+            out[k] = v if v in SEARCH_CATEGORIES else None
+        elif k == "status":
+            v = v.lower().replace(" ", "_")
+            out[k] = v if v in SEARCH_STATUSES else None
+        elif k in ("from", "to"):
+            m = re.fullmatch(r"(\d{4})-(\d{1,2})(?:-\d{1,2})?", v)
+            out[k] = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}" if m and 1 <= int(m.group(2)) <= 12 else None
+        else:
+            out[k] = v or None
+    return out
+
+
+def parse_invoice_search(text: str, context: dict | None = None, today: str | None = None, client=None) -> dict:
+    """{filters, model}: the description turned into SEARCH_KEYS (structured output, validated)."""
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if client is None and not key:
+        raise ExtractionUnavailable(
+            "AI search is not configured on the server (no ANTHROPIC_API_KEY). Use the filters instead.")
+    prompt = f"Today is {today or ''}.\nDescription: {str(text or '')[:1000]}"
+    if context:
+        prompt += ("\nKnown leases / assets / lessors:\n"
+                   + json.dumps(context, separators=(",", ":"), default=str)[:8000])
+    msg, out = _ask(client, key, _SEARCH_SYSTEM, [{"type": "text", "text": prompt}], SEARCH_SCHEMA, 1000,
+                    "The description is too long.")
+    return {"filters": validate_search(out if isinstance(out, dict) else {}),
+            "model": getattr(msg, "model", MODEL)}

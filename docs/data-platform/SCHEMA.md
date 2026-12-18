@@ -1,6 +1,6 @@
 # FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
 
-Version: v1.11 (2026-12-17). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+Version: v1.12 (2026-12-18). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
 downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 added the TAT
 round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
 overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
@@ -40,9 +40,13 @@ Actual / Actual & projected / Projected, From / To with quick picks, Event / Ass
 and rate chips, KPI strip with "Checked: X of Y months", the cash, reserve-balance and utilisation
 charts, the Monthly table with Approved / Estimate · not checked yet / Projected markers, Shop
 visits, Notes, the filtered Lines table, Excel / CSV export, the Cash Flows hover texts (§B7.6) and
-the on-screen wording rule (§B9).
+the on-screen wording rule (§B9); v1.12 adds the Lease Manager tabs Overview, Rates, Engines & APU,
+Reserves & claims, Terms (was "Special provisions"), Documents, the "Replace engine / APU" form on
+the Overview (`ReplaceUnit.tsx`, frontend 06a770d, §B7.5, §B7.6) and the planned Invoice
+Controlling additions of plan §5–§8 (accounting close, credit notes and duplicates, Documents
+Contracts / Invoices tabs, Find invoices placement; §B12, not built).
 It covers both repositories up to backend `e82fdb1` (`~/fleet-erp`, 2026-10-20 → 2026-12-17) and
-frontend `964445f` (`~/fleet-forecast-ui`). Uncommitted working-tree edits are not described.
+frontend `06a770d` (`~/fleet-forecast-ui`, 2026-12-18). Uncommitted working-tree edits are not described.
 
 How this document is built:
 - **Part A** is the approved data-platform schema v0.2 of 2026-12-07, kept word for word. It holds
@@ -448,6 +452,11 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   `EditDetails`, `RentSchedule`, `useRentPeriods` and `rentOn` (§B7.5).
   `src/components/db/SheetParts.tsx` holds `SheetParts` (sub-tabs over SheetEditors) and
   `PART_NOTE` (§B7.4).
+  `src/components/db/SpecialProvisions.tsx` holds `SpecialProvisions` (the Terms tab) and
+  `EnginesApu` (the Engines & APU tab, wrapping the `Installations` panel);
+  `src/components/db/ReplaceUnit.tsx` holds `ReplaceUnit` (the Overview's "Replace engine / APU"
+  form) and the helpers `dayBefore`, `posLabel`, `clashOf`, `replaceProblem` (frontend 06a770d,
+  §B7.5). `src/routes/_authenticated/data-editor.tsx` exports `ASSET_TABS` and `AssetView`.
 - `src/components/cashflow/` (frontend 964445f): the Cash Flows page — `AssetCashFlow.tsx` (page,
   filter bar, KPI strip, missing status, Notes), `CashFlowCharts.tsx` (cash, reserve-balance and
   utilisation charts), `CashFlowTable.tsx` (Monthly table, Shop visits, source markers),
@@ -506,6 +515,23 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   `dbAddRow` with `{sheet: "MR_Opening_Balances", row: {Event_ID: "PRSV", As_Of_Date:
   "2026-12-01", Balance: 410000}}`),
   `src/components/db/LlpRegistry.test.ts` (hover lookup),
+  `src/components/db/ReplaceUnit.test.tsx` (frontend 06a770d, 9 tests, fake data, today fixed at
+  2026-12-18: `dayBefore("2027-03-01")` = "2027-02-28", `dayBefore("2028-01-01")` =
+  "2027-12-31", `posLabel` LH / RHENG / apu → LHENG / RHENG / APU; position options "LHENG ·
+  ESN-A1", "RHENG · ESN-A2", "APU · APU-A3"; on 2027-03-01 the suggestions are only ESN-S1
+  (ESN-S2 is on TEST-02 until 2027-06-30, APU-S9 is not an engine); RHENG → ESN-S1 on 2027-03-01
+  with notes "Lessor replacement" closes ESN-A2 with Removed_Date "2027-02-28" first, then adds
+  the ESN-S1 row, no Fleet update, and shows "Fleet shows the new unit from …"; on 2026-06-01 it
+  closes with "2026-05-31" and updates Fleet `{Tail: "TEST-01", RHENG_ESN: "ESN-S1"}`; with no
+  installation rows the Fleet serials are offered ("LHENG · ESN-F1", "APU · APU-F1") and APU-S9 on
+  2026-03-01 only adds the row and updates Fleet `APU_SN`; a typed serial not in Components
+  (APU-NEW7) is accepted; the three refusals of §B7.5),
+  `src/components/db/SpecialProvisions.test.tsx` (Terms heading without the installations panel;
+  `EnginesApu` shows "Engine & APU installations · SX-DVS", "Upload file", "Add installation";
+  removal date of a spare saved from the Engines & APU tab),
+  `src/test/lease-manager-tabs.test.tsx` (frontend 06a770d, 4 tests: tab labels in order, the
+  Engines & APU tab shows the installations panel, Terms does not, the Overview has the
+  "Replace engine / APU" button with its ⓘ and opens the form),
   `src/components/cashflow/AssetCashFlow.test.tsx` (frontend 964445f, 13 tests: the Cash Flows
   page and its helpers, §B7.7),
   `src/components/db/SheetParts.test.tsx` (Events sub-tabs: opens on "Events", "Event costs"
@@ -589,7 +615,7 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 | Historic_Utilization (wb_historic_utilization) | Tail, Year, Month | Tail, Month, Year, FHs, FCs, Unit_Kind, Period_From, Period_To, TSN, CSN | Actual FH/FC per month. `Tail` = aircraft tail or unit serial. TSN/CSN are at the end of the reported period. |
 | Event_History (wb_event_history) | Unit_ID, Event_ID, Event_Date | Unit_ID, Event_ID, Event_Date, TSN_At_Event, CSN_At_Event, Workscope, Shop, Cost, Currency, Notes | Past shop visits. `Cost` is the actual cost, used for lesser-of-cost and LLP claims. |
 | Derate (wb_derate) | Unit_ID, Year, Month | Unit_ID, Year, Month, Derate_Pct, Assumed_Derate_Pct | Engine derate % per month (actual, or assumed). |
-| Unit_Movements (wb_unit_movements) — migration 20261213000100 | Unit_ID, Installed_Date | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes, Part_No, Installed_TSN, Installed_CSN, Removed_TSN, Removed_CSN | On-wing periods of engines / APUs. `Position` is LH / RH / APU (1/L/Left → LH, 2/R/Right → RH). A blank `Removed_Date` means still on wing. |
+| Unit_Movements (wb_unit_movements) — migration 20261213000100 | Unit_ID, Installed_Date | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes, Part_No, Installed_TSN, Installed_CSN, Removed_TSN, Removed_CSN | On-wing periods of engines / APUs. `Position` is LH / RH / APU (1/L/Left → LH, 2/R/Right → RH). A blank `Removed_Date` means still on wing. Edited on the Lease Manager Engines & APU tab and written by "Replace engine / APU" (§B7.5). |
 
 ### B3.4 Contract sheets
 
@@ -602,7 +628,7 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 | Rate_Tables (wb_rate_tables) | Rate_Table_ID, Ratio, Derate | Rate_Table_ID, Ratio, Derate, Derate_To, Rate | Rate matrices. `Ratio` = FH/FC. `Derate` % (and `Derate_To` for bands). Table IDs written by the app: `<Lease_ID>-<Event_ID>[-<Unit_ID>]-<year>`. |
 | MR_Opening_Balances (wb_mr_opening_balances) | Lease_ID, Event_ID, Unit_ID, As_Of_Date | Lease_ID, Event_ID, Unit_ID, As_Of_Date, Balance, Currency, Notes | Reserve balance at the close of a date (e.g. a lessor statement). Every row resets the running balance from its date, also rows dated after Config As_Of_Date; older rows stay in force for their own date (§B5.4, backend e82fdb1). A row dated before delivery stands at delivery; a row dated after redelivery is not used; a row in another currency than the reserve's is left out (C11). Rows entered with a rate carry Notes "Entered with the rate". |
 | MR_Ledger (wb_mr_ledger) | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference, Amount, Currency, Notes | `Type` Accrual / Payment / Claim / Reimbursement / Adjustment. Each row replaces the computed line of its own month and reserve only, in any month (§B5.4, backend e82fdb1). Claims entered on Reserves & claims are `Claim` rows with a positive `Amount`, `Reference` (typed, else `CLAIM-<date>`) and `Currency` = the form's Currency field upper-cased (blank = null = the lease currency; frontend 1051b48). |
-| Lease_Provisions (wb_lease_provisions) — migration 20261213000100 | Lease_ID, Provision_ID | Lease_ID, Provision_ID, Type, Start_Date, End_Date, Params, Notes | `Type` RENT_REDUCTION ("Rent reduction — spare engine / APU installed") / OTHER ("Other provision"). `Provision_ID` = `RR-` or `SP-` + a base-36 time stamp. `Params`: §B3.7. |
+| Lease_Provisions (wb_lease_provisions) — migration 20261213000100 | Lease_ID, Provision_ID | Lease_ID, Provision_ID, Type, Start_Date, End_Date, Params, Notes | `Type` RENT_REDUCTION ("Rent reduction — spare engine / APU installed") / OTHER ("Other provision"). `Provision_ID` = `RR-` or `SP-` + a base-36 time stamp. `Params`: §B3.7. Shown and edited on the Lease Manager Terms tab (§B7.5). |
 
 ### B3.5 Documents, invoices, notifications, workspace
 - **Invoice_Lines (table `invoice_lines`):**
@@ -2169,8 +2195,13 @@ has an in-memory session bucket.
   - "Upload a contract" / "Upload a contract or amendment": "Read a contract with Claude" →
     amendment checkbox → review the proposal → apply. The document is kept as kind Contract.
 - **Empty text:** "Choose an aircraft, spare engine or APU above…".
-- **Tabs:** Overview, Rates, Reserves & claims, Special provisions, Documents (Files + Invoice
-  reconciliation).
+- **Tabs** (`ASSET_TABS` in `data-editor.tsx`, id = URL `?tab=` → label; frontend 06a770d):
+  `overview` Overview, `rates` Rates, `engines` Engines & APU, `claims` Reserves & claims,
+  `provisions` Terms (renamed from "Special provisions"; the id stays `provisions`), `documents`
+  Documents (Files + Invoice reconciliation). Any other or missing `?tab=` opens Overview;
+  changing tab clears `?sheet=`. Rates, Engines & APU, Reserves & claims and Terms show, when the
+  asset has no lease, "No lease on <asset> yet. Upload its contract or add one in Tables →
+  Leases." ("Upload its contract" is a link button opening the contract upload).
 - **Footer:** a link to My Database.
 
 **Overview** (panel "Lease overview"; order: Edit details form when open, header, Engines & APU
@@ -2241,7 +2272,66 @@ table, Rent schedule, Maintenance compensation).
     else the text.
   - The same label with the same value from both rows is shown once; the same label with a
     different Fleet value is added as "<label> (fleet)".
-- "Engines & APU on this asset" table: Position, Kind, Serial, Type, TSN, CSN, and the as-of date.
+- "Engines & APU on this asset": a heading row (micro label) and the table: Position, Kind,
+  Serial, Type, TSN, CSN, and the as-of date.
+- **"Replace engine / APU"** (frontend 06a770d; `ReplaceUnit.tsx`). On the heading row, right
+  aligned, when the asset kind is Aircraft or unknown and the form is closed: an outline button
+  (lucide `Repeat` icon) "Replace engine / APU" followed by an ⓘ with `REPLACE_UNIT_HINT`: "A
+  replacement arrived? Pick the position, the new serial and the date. The old unit is removed the
+  day before, the new one installed on that date. Forecasts and cash flows follow at once." The
+  button opens the form between the heading and the table; Cancel / Close / a successful save
+  closes it.
+  - **Data read:** the Unit_Movements and Components tables (`useEditorTable`), and the asset's
+    Fleet row.
+  - **Positions on wing** (the "Position" select, aria-label "Replace position", options
+    "<position> · <serial>" in the order LHENG, RHENG, APU; default the first): for each open
+    Unit_Movements row of this tail (Unit_ID filled, Removed_Date blank), sorted by Installed_Date,
+    the latest one per position. Position mapping (`posLabel`, upper-cased): starts "LH" → LHENG,
+    starts "RH" → RHENG, contains "APU" → APU, else the value itself. Fleet column of each
+    position and the Position written in a new row when there is no row to copy: LHENG →
+    `LHENG_ESN` / "LH", RHENG → `RHENG_ESN` / "RH", APU → `APU_SN` / "APU". **Fleet-serial
+    fallback:** a position with no open row but a serial in its Fleet column counts as on wing
+    with that serial (no Installed_Date, no row to close).
+  - **No positions at all:** instead of the form, "No installations on <tail> yet. Add them in
+    Engines & APU." with a ghost "Close" button.
+  - **Fields** (label → control): "Position" (select above; changing it clears New unit); "New
+    unit" (text input, aria-label "New unit", placeholder "Serial", with a suggestions list);
+    "Date" (date input, aria-label "Replacement date"); "Notes" (text input, aria-label
+    "Replacement notes"); buttons "Save" (spinner while saving; disabled while there is a
+    problem or a save runs) and ghost "Cancel".
+  - **Suggestions** (datalist): Components rows whose `Unit_Kind` (upper case) contains "APU"
+    for the APU position, else contains "ENG"; their `Component_ID`, without the unit now at
+    that position and, once the date is a full `YYYY-MM-DD`, without any unit fitted elsewhere
+    on that date (clash below). A serial not in Components can be typed.
+  - **Clash** (`clashOf`): a Unit_Movements row of the same Unit_ID (case-insensitive) whose
+    Removed_Date is blank or on / after the date.
+  - **Validation** (`replaceProblem`, first problem wins; messages verbatim):
+    1. no position → "Pick a position"
+    2. blank serial → "Pick or type the new serial"
+    3. date not `YYYY-MM-DD` → "Pick the date"
+    4. same serial as now (case-insensitive) → "<serial> is already fitted there"
+    5. date on or before the current row's Installed_Date (when it has one) → "Date must be after
+       <serial> was installed (<dd Mon yyyy>)"
+    6. clash → "<serial> is on <tail, or "another aircraft"> (<LHENG|RHENG|APU>) on that date"
+       (the bracket is left out when the clash row has no Position).
+    The message shows in amber (`role="alert"`) once New unit or Date is filled.
+  - **Lines under the form:** when valid, "<old serial> off <dd Mon yyyy of date − 1> · <new
+    serial> on <dd Mon yyyy>" (the first part only when there is a row to close); when the date is
+    after today, "Fleet shows the new unit from <dd Mon yyyy>". Dates `en-GB` (e.g. "01 Mar 2027").
+  - **Save, in this order:**
+    1. When the current position has an open row: `dbUpdateRow({sheet: "Unit_Movements", key:
+       {Unit_ID, Installed_Date}, row: {…the row without "_" columns, Unit_ID, Tail, Installed_Date,
+       Removed_Date: date − 1 day}})` (`dayBefore`, calendar day in UTC, e.g. 2027-03-01 →
+       2027-02-28).
+    2. `dbAddRow({sheet: "Unit_Movements", row: {Unit_ID: new serial (trimmed), Tail, Position:
+       the current row's Position, else "LH" / "RH" / "APU", Installed_Date: date, Removed_Date:
+       null, Notes: notes trimmed or null}})`.
+    3. Only when date ≤ today (ISO, UTC): `dbUpdateRow({sheet: "Fleet", key: {Tail}, row: {Tail,
+       <LHENG_ESN|RHENG_ESN|APU_SN>: new serial}})`. A later date leaves Fleet unchanged (the
+       "Fleet shows the new unit from …" note).
+    A result with `ok: false` stops the save with its report messages joined " · " (else "Not
+    saved") as an error toast. On success: `queryClient.invalidateQueries()` (every query, so
+    forecasts and cash flows reload), toast "<serial> installed on <tail>", form closes.
 - **Rent schedule** (`RentSchedule`, frontend cb0d8f9; hidden when the asset has no lease):
   - Heading "Rent schedule" with ⓘ: "Each line is the rent from one date to another. A change
     from a date (amendment, step-up, reduced rent until a date) adds a line and keeps the older
@@ -2466,7 +2556,27 @@ new rates from a date (the older rate is kept)"). Field labels with a `RATE_HINT
   - Toast: "Claim saved — reserve balance recalculated".
 - **Empty state:** "No maintenance-reserve rates on this asset yet. Add a rate first (Rates tab)."
 
-**Special provisions.**
+**Engines & APU** (`?tab=engines`, `EnginesApu` in `SpecialProvisions.tsx`, frontend 06a770d).
+Reads `GET /db/provisions/{lease}` (query key `["db", "provisions", leaseId]`); "Loading…" with a
+spinner, an error in red, then the panel "Engine & APU installations · <tail>" (moved here from
+the Terms tab):
+- **Panel actions:** `ExportMenu` (compact; file `installations_<tail>`, columns Unit, Position,
+  Installed, Removed), "Upload file" (`.xlsx,.xls,.csv`, aria-label "Installations file",
+  `POST /db/movements/read` → preview "<n> installation(s) read" with Unit / Aircraft / Position /
+  Installed / Removed (first 50 rows, up to 5 issues in amber "(+n)"), "Save all" / "Cancel" →
+  `POST /db/movements/save`, toast "Installations saved"), "Add installation".
+- **Form** (Add / Edit): "Unit (ESN / APU S/N) *" (suggestions = the lease's spares), "Position"
+  (LH engine / RH engine / APU; default LH), "Installed *", "Removed", Save / Cancel. Save needs a
+  unit, a full Installed date and Removed blank or ≥ Installed; an edit that changes the unit or
+  installed date deletes the old row first; toast "Installation saved".
+- **Table** (newest Installed first): Unit (with a "spare" tag for the lease's spares), Position
+  ("—" when blank), Installed, Removed ("On wing" when blank), Edit and a trash button (title
+  "Remove", toast "Installation removed").
+- **Empty state:** "No installations recorded on <tail> yet."
+
+**Terms** (`?tab=provisions`; component `SpecialProvisions`; data still the Lease_Provisions
+sheet, unchanged; renamed from "Special provisions" in frontend 06a770d — panel title "Terms",
+the installations panel moved to Engines & APU).
 - **"Add a provision"**, with the types "Rent reduction (spare engine / APU installed)" and Other.
 - **Fields:**
   - Applies from, until.
@@ -2480,9 +2590,9 @@ new rates from a date (the older rate is kept)"). Field labels with a `RATE_HINT
   - "Add a period (amendment)".
   - Contract excerpt (paste a screenshot or upload an image / PDF; it is kept in Documents).
   - Notes.
-- **Panels:** Rent reductions ("Saved to date"); Replaced engines; "Engine & APU installations ·
-  <tail>" ("Add installation", file upload).
-- **Empty state:** "No special provisions on this lease yet."
+- **Panels:** Terms (the provisions list); Rent reductions ("Saved to date"); Replaced engines.
+  The "Engine & APU installations · <tail>" panel is no longer here (Engines & APU tab).
+- **Empty state:** "No terms on this lease yet."
 
 **Documents.**
 - Files by kind.
@@ -2605,15 +2715,15 @@ USD" → "Maximum…", "Nothing" → none):
 - Labels with no hover: "Paste the table from Excel *", "Reconciliation date", "First-year FH/FC
   (optional)", "Rate running now · <ccy>", "Took effect on *" / "As of".
 
-**`PROVISION_HINTS`** (`src/lib/hints.ts`; Special provisions `Field` labels look up the label text
+**`PROVISION_HINTS`** (`src/lib/hints.ts`; Terms tab (was "Special provisions", frontend 06a770d) `Field` labels look up the label text
 exactly; Reserves & claims "Balance as of", "Invoice total", "Max claimable"):
 
 | Label | Where | Hover text |
 |---|---|---|
-| Provision | Special provisions, provision type field (key fixed from "Type", frontend e43ae4c) | Rent reduction = lower rent while your own spare engine or APU is fitted to the leased aircraft. |
-| Starts | Special provisions, rent reduction | From the installation date, or a set number of days after it. Example: 30 days after installation. |
-| Settled | Special provisions, rent reduction | Monthly = deducted on each rent invoice; End of lease = built up and paid at redelivery. |
-| Replacement engine by lessor | Special provisions | The lessor provides an engine instead of a shop visit; no claim is made in that window. |
+| Provision | Terms, provision type field (key fixed from "Type", frontend e43ae4c) | Rent reduction = lower rent while your own spare engine or APU is fitted to the leased aircraft. |
+| Starts | Terms, rent reduction | From the installation date, or a set number of days after it. Example: 30 days after installation. |
+| Settled | Terms, rent reduction | Monthly = deducted on each rent invoice; End of lease = built up and paid at redelivery. |
+| Replacement engine by lessor | Terms | The lessor provides an engine instead of a shop visit; no claim is made in that window. |
 | Max claimable | Reserves & claims, Add a claim check box | The most you can claim now: the smallest of the reserve on the claim date, the cap left and the invoice less the lessor contribution. The limit that binds is named. |
 | Invoice total | Reserves & claims, Add a claim | Optional. The shop-visit invoice; the claim cannot be more than this less any lessor contribution. Example: 2,900,000 − 600,000 = 2,300,000. |
 | Balance as of | Reserves & claims | Show balances today, at the last invoice entered, or on any date you choose. |
@@ -2646,6 +2756,10 @@ The flag badges of the Monthly table have their own hover texts (`FLAG_TEXT`, §
 - **Sub-tab notes** (`PART_NOTE`, `SheetParts.tsx`; a plain line, not a hover): Event_Costs →
   "Cost of one shop visit. Used in Cash Flows at each projected visit, escalated to the visit
   year."
+- **`REPLACE_UNIT_HINT`** (frontend 06a770d): ⓘ after the "Replace engine / APU" button on the
+  Lease overview (§B7.5): "A replacement arrived? Pick the position, the new serial and the date.
+  The old unit is removed the day before, the new one installed on that date. Forecasts and cash
+  flows follow at once."
 - **Other hover texts:** event tables "Back in service" header (§B7.2); Lease overview "Rent
   schedule" ⓘ (text inline in `LeaseDetails.tsx`, §B7.5); button titles on the rate cards
   ("Edit this rate", "Amend: new rates from a date (the older rate is kept for history)", "Copy
@@ -3020,7 +3134,7 @@ aliases. Each tab offers a sample file with 2–3 example rows.
 | LLP catalogue | Engine type, P/N, Thrust, Description, Life limit, Price, Currency, Price year, year columns ("2025", "Price 2026") | One row per engine type + P/N + thrust. Year columns become Price_History. Save merges years with the saved ones; Price_Year / Catalog_Price = the latest year. Engine type can be given on screen. | V2500-A5 PN-0001: 2026 520,000, 2027 548,600; PW1100G-JM PN-0101 33K 690,000 |
 | LLP registry | Engine_SN, LLP_PN, LLP_SN, Description, CSN, Life_Limit, Cycles_Remaining (aliases) | CSN = limit − to-go, or to-go = limit − CSN. Rows get Unit_Kind ENGINE and Counter FC; SLSV = CSN (or 0). Replace (default on) removes that unit's parts not in the file → `removed`. | 3 rows |
 | Thrust map | Aircraft_Type, Engine_Type, Thrust, Notes | Thrust normalised (27,000 → 27K) | A320neo PW1100G-JM 27K; A321neo 33K; A320ceo V2500-A5 27K |
-| Installations (provisions) | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes (aliases) | Positions normalised to LH / RH / APU | — |
+| Installations (Lease Manager → Engines & APU, "Upload file") | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes (aliases) | Positions normalised to LH / RH / APU | — |
 | Full workbook | All sheets of §B3 | Excel upload (session) → optional save to the database with preview and conflict resolutions | Guide & Templates: template and test database |
 | Event_Costs (sheet of the full workbook; no own upload tab) | Unit_Kind, Unit_Type, Event_ID, Cost, Currency, Cost_Year, Escalation_Pct, Active_From_Year, Notes (exact names; the lookup trims column names) | Merged by key (Unit_Kind, Unit_Type, Event_ID, Active_From_Year); a new price = a new row with a later Active_From_Year. Also typed row by row in My Database → Events → Event costs. Saving needs migration 20261217000100 on Supabase | Test database rows and template tab: §B5.14 (in the scripts; the committed `.xlsx` files are not rebuilt yet) |
 
@@ -3066,6 +3180,47 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   Active_From_Year, and older rows stay as history (§B5.14).
 
 ## B10. Change log (newest first)
+
+### 2026-12-18 — v1.12 (Lease Manager: Engines & APU tab, Terms, Replace engine / APU)
+- **Lease Manager tabs** (§B7.5). Why: installations get their own tab next to Rates, and
+  "Special provisions" becomes the shorter "Terms". Frontend 06a770d:
+  - `src/routes/_authenticated/data-editor.tsx`: new exported `ASSET_TABS` — Overview, Rates,
+    Engines & APU (`?tab=engines`), Reserves & claims, Terms (`?tab=provisions`, id unchanged),
+    Documents; the valid `?tab=` values come from it; `AssetView` exported; the Overview heading
+    row "Engines & APU on this asset" gets the "Replace engine / APU" button with its ⓘ.
+  - `src/components/db/SpecialProvisions.tsx`: panel title "Terms", empty text "No terms on this
+    lease yet."; the installations panel removed from it; new `EnginesApu` (loads
+    `GET /db/provisions/{lease}` and shows the `Installations` panel); `ExportMenu` added to the
+    installations panel (`installations_<tail>`, Unit / Position / Installed / Removed). The
+    Lease_Provisions sheet is unchanged.
+- **Replace engine / APU** on the Overview (§B7.5). Why: a replacement unit is entered in one
+  step — the old installation closes the day before, the new one starts on the date, and Fleet
+  names the new serial once the date has come. New `src/components/db/ReplaceUnit.tsx`
+  (`ReplaceUnit`, `dayBefore`, `posLabel`, `clashOf`, `replaceProblem`): position from the open
+  Unit_Movements rows or the Fleet serial, suggestions from Components free on that date, six
+  validation messages, writes Unit_Movements (update, then add) and Fleet (only when date ≤
+  today), then invalidates every query.
+- `src/lib/hints.ts`: `REPLACE_UNIT_HINT` (§B7.6); the `PROVISION_HINTS` comment now says Terms.
+- Tests: `src/components/db/ReplaceUnit.test.tsx` (new, 9), `src/test/lease-manager-tabs.test.tsx`
+  (new, 4), `src/components/db/SpecialProvisions.test.tsx` (Terms without installations;
+  `EnginesApu`) (§B2).
+- **Backend:** unchanged (e82fdb1). Uncommitted backend work is not described.
+- **Plan additions** (backend `docs/finance/CASHFLOW_INVOICE_PLAN.md` §5–§8, user 2026-12-17;
+  not built): Invoice Controlling decisions, accounting close, Find invoices placement, credit
+  notes / duplicates and the Documents Contracts / Invoices tabs — recorded in §B12.
+- **This document:** version v1.12; header; §B2 files and tests; §B3 Lease_Provisions and
+  Unit_Movements notes; §B7.5 tabs, Overview "Replace engine / APU", new Engines & APU section,
+  Terms section; §B7.6 `PROVISION_HINTS` places and `REPLACE_UNIT_HINT`; §B8 installations
+  upload place; §B12 plan §5–§8.
+- **Differences noted** (code described):
+  - Replace engine / APU is offered on any asset whose kind is Aircraft or unknown; when it has
+    no installation row and no Fleet serial it shows only "No installations on <tail> yet. Add
+    them in Engines & APU."
+  - The Fleet column is not updated later by itself: a future replacement leaves Fleet on the old
+    serial until someone edits it (the note says "Fleet shows the new unit from <date>").
+  - A Unit_Movements row whose Position is not LH / RH / APU-like appears under its own value and
+    has no Fleet column, so Fleet is not updated for it.
+  - The Terms tab keeps the URL id `provisions` and the component name `SpecialProvisions`.
 
 ### 2026-12-17 — v1.11 (Cash Flows page rebuilt: frontend)
 - **Cash Flows page rebuilt per asset** (§B7.7). Why: the approved plan
@@ -3590,7 +3745,8 @@ flow by asset (backend e82fdb1): modes, visits, EVENT_COST / GAP lines, sources,
 balances from their date, ledger per month, claim timing with TAT for projected and recorded
 visits, approved invoice amounts replacing the estimate, asset picker, xlsx / csv export and the
 §10 consistency test — described in §B5.1, §B5.4, §B5.15 and §B6.2; and the **frontend Cash
-Flows page** (frontend 964445f, §B7.7). **Still in progress (not built):** Invoice Controlling.
+Flows page** (frontend 964445f, §B7.7). **Still in progress (not built):** Invoice Controlling
+(items 2–6 below: plan §3, §5–§8).
 
 **1. Cash Flows page rebuilt in place** (`/cashflows`, not in Lease Manager) — **built** (frontend
 964445f); the specification is §B7.7. Built as planned (asset kind → asset; From / To with the four
@@ -3620,6 +3776,68 @@ rate).
   / pending keep the estimate.
 - Planned route `GET /invoice-control/{lease_id}?tab=rent|maintenance&from&to`; planned tests
   `tests/finance/test_invoice_control.py` (I1).
+
+**3. Invoice Controlling — user decisions** (plan §5, 2026-12-17, approved "yes to all"; not
+built):
+- **Upload anywhere:** a global "Upload invoice" button in the app header and one in the Invoice
+  Controlling tab. The user does not pick the aircraft: Claude reads the PDF and detects lessor,
+  asset (tail / ESN / APU SN), lease, month(s) and category; if unsure, the user picks from a
+  short candidate list.
+- **Review screen** opens at once: PDF on the side; table: invoice line as written → matched
+  rate, Estimate, Invoiced, Difference (flag), Why (explanation). Approve / Reject per line or
+  whole invoice; unmatched lines assigned with one click.
+- **Monthly board** (Lease Manager → Invoice Controlling): the estimate shows before any invoice
+  arrives; status per month + line: Awaiting invoice / To review / Approved / Approved with
+  difference / Rejected; click a month to open its review; upload there with lease + month
+  prefilled.
+- **Bell reminders:** "Invoice not received" (month closed, estimate exists, no invoice) and
+  "Invoice to review" (pending decision).
+- **Find invoices:** a searchable list of all invoices with filters (category, lease / asset,
+  lessor, month range, status, amount, invoice no.) and the categories **Rent**, **Maintenance
+  reserves**, **Maintenance claims** (claims = reimbursements requested from the lessor after a
+  shop visit). A free-text box: the user describes what they want (e.g. "PRSV claims for <tail>
+  in the first half of 2026") and Claude turns it into filters shown as editable chips — never a
+  free-form database query.
+- Later (not now): a forwarding e-mail address that drops invoices into the review list.
+
+**4. Accounting close** (plan §6, user 2026-12-17; not built):
+- Settings (Config): `Close_Working_Day` (close of month M = working day N of month M+1, default
+  5), `Close_Reminder_Working_Days` (default 3), weekends Saturday / Sunday; optional per-month
+  override table `Accounting_Calendar` (Month `YYYY-MM`, Close_Date, Notes) — an override wins for
+  that month. (No migration or sheet exists yet.)
+- Bell: from N working days before the close date: "Month close <Mon YYYY> on <date>: X invoices
+  not received" (and "Y invoices to review"), linking to Invoice Controlling filtered to that
+  month.
+- **"Estimates for close"** (Invoice Controlling; month picker, default the month closing next):
+  every rent / maintenance reserve / claim line of that month without an approved invoice —
+  lease, asset, serial, category, line (rate label), quantity + unit, rate, estimate amount,
+  currency, status (Not received / To review / Approved with difference → difference), basis
+  note. Export to Excel / CSV.
+- On-screen words: "Estimate", "Not received", "To review" — never "accrual" (§B9).
+
+**5. Placement** (plan §7, user 2026-12-17; not built): "Find invoices" lives inside Lease
+Manager → Invoice Controlling (a sub-view next to the monthly board and "Estimates for close"),
+not on a separate page. It opens filtered to the asset chosen in Lease Manager, with a one-click
+"All assets" switch. The global "Upload invoice" button stays in the header; after reading, it
+opens the review inside Lease Manager → Invoice Controlling of the detected asset.
+
+**6. Several invoices for the same item and period; Documents tabs** (plan §8, user 2026-12-17;
+not built):
+- Claude also reads the document type: invoice | credit_note | debit_note (and the invoice number
+  it refers to, if printed). Credit notes carry negative amounts.
+- Same lease + line (rate / rent / claim) + period covered by more than one document:
+  - credit / debit note → nets against the original: Invoiced = invoice + notes; the cell shows
+    the parts.
+  - another invoice with the same sign → flagged "Possible duplicate" (same invoice number, or
+    same amount, or same period and lessor); never added twice until the user decides ("Approve
+    as additional" / "Reject as duplicate").
+  - an invoice that replaces an earlier one (it says so, or the earlier one was rejected) → the
+    later one counts.
+- Approved invoices (and credit notes) are stored in Lease Manager → Documents, which gets two
+  tabs: **Contracts** and **Invoices**. Invoices tab: search by invoice number, plus filters type
+  (invoice / credit note / debit note), category, month range, status; open the PDF. (Today
+  Documents shows Files + Invoice reconciliation, §B7.5.)
+- Note: plan §6–§8 are in the backend working tree, not yet committed (plan §5 is committed).
 
 **Decisions** (plan §4 and spec §13a, 2026-12-17): negative gap flagged only; positive gap one
 line in the status month; claim in the return month; difference flag > max(0.5 %, 1 currency

@@ -203,7 +203,11 @@ def approval_ledger_rows(lines: list[dict], wb: dict, cashflows=None) -> list[di
     """MR_Ledger rows an approval posts: ONLY the invoiced MR amounts (SCHEMA §7.1 step 6;
     utilisation is never changed). Uses track A's ``approved_invoice_effects`` and keeps
     the rows that come from MR lines (Accrual, and Claim for a negative MR line)."""
+    # a credit note against a maintenance claim (Category claims, MR > 0) gives money back to the
+    # reserve: posted as an Adjustment (a Claim row is always a reduction), never as an Accrual
     lines = [dict(ln, Approved=True) for ln in lines]
+    adj = {_ref(ln) for ln in lines if _claim_credit(ln)}
+    lines = [dict(ln, Line_Type="Adjustment") if _claim_credit(ln) else ln for ln in lines]
     try:
         from fleet_erp.financial.reconcile import approved_invoice_effects
         res = approved_invoice_effects(pd.DataFrame(lines), cashflows)
@@ -212,7 +216,50 @@ def approval_ledger_rows(lines: list[dict], wb: dict, cashflows=None) -> list[di
         ledger = next((p for p in parts if isinstance(p, list) and p and "Type" in p[0]), [])
     except ImportError:
         ledger = _local_ledger(lines)
-    return [dict(r) for r in ledger if _s(r.get("Type")) in ("Accrual", "Claim")]
+    # a credit note against maintenance reserves (MR < 0, not a claim) lowers the invoiced reserve of
+    # its month: a negative Accrual (netted with the invoice), not a Claim
+    neg = {_ref(ln) for ln in lines if _mr_credit(ln)}
+    out = []
+    for r in ledger:
+        t = _s(r.get("Type"))
+        if t == "Claim" and _s(r.get("Reference")) in neg:
+            out.append({**r, "Type": "Accrual", "Amount": -abs(float(r.get("Amount") or 0.0))})
+        elif t in ("Accrual", "Claim") or (t == "Adjustment" and _s(r.get("Reference")) in adj):
+            out.append(dict(r))
+    return out
+
+
+def _mr_credit(ln: dict) -> bool:
+    try:
+        amt = float(ln.get("Amount"))
+    except (TypeError, ValueError):
+        return False
+    return (_s(ln.get("Line_Type")) == "MR" and amt < 0 and _s(ln.get("Category")).lower() != "claims"
+            and (_s(ln.get("Doc_Type")).lower() == "credit_note" or _s(ln.get("Category")).lower() == "maintenance"))
+
+
+def _ref(ln: dict) -> str:
+    return f"{_s(ln.get('Invoice_No')) or _s(ln.get('Doc_ID'))}/{line_no(ln)}"
+
+
+def _claim_credit(ln: dict) -> bool:
+    try:
+        amt = float(ln.get("Amount"))
+    except (TypeError, ValueError):
+        return False
+    return (_s(ln.get("Line_Type")) == "MR" and _s(ln.get("Category")).lower() == "claims" and amt > 0)
+
+
+def reversal_rows(rows: list[dict], by: str) -> list[dict]:
+    """MR_Ledger rows that take back ``rows`` (posted for an invoice that a later one replaces):
+    Accrual / Adjustment → the same type with the opposite amount; Claim → an Adjustment giving the
+    amount back. Reference "<ref> replaced"."""
+    out = []
+    for r in rows:
+        t, amt = _s(r.get("Type")), float(r.get("Amount") or 0.0)
+        out.append({**r, "Type": "Adjustment" if t == "Claim" else t, "Amount": abs(amt) if t == "Claim" else -amt,
+                    "Reference": f"{_s(r.get('Reference'))} replaced", "Notes": f"replaced by {by}"})
+    return out
 
 
 _SIGN = {"accrual": 1, "adjustment": 1, "claim": -1, "reimbursement": -1, "payment": 0}
@@ -311,3 +358,56 @@ def balance_changes(ledger_rows: list[dict]) -> list[dict]:
         a["change"] = round(a["change"] + float(r.get("Amount") or 0), 2)
         a["rows"] += 1
     return list(acc.values())
+
+
+# ───────────── Invoice Controlling: per-line decisions (cashflow_by_asset.md §9.5) ─────────────
+REJECTED_PREFIX = "Rejected:"
+
+
+def _yes(v) -> bool:
+    return v is True or _s(v).lower() in ("true", "yes", "y", "1", "1.0")
+
+
+def line_no(ln: dict) -> str:
+    return _s(ln.get("Line_No"))
+
+
+def line_state(ln: dict) -> str:
+    """pending | approved | rejected (Approved = Yes; Notes "Rejected: <reason>"; else pending)."""
+    if _yes(ln.get("Approved")):
+        return "approved"
+    if _s(ln.get("Notes")).lower().startswith(REJECTED_PREFIX.lower()):
+        return "rejected"
+    return "pending"
+
+
+def needs_decision(ln: dict) -> bool:
+    """Every line except type Other (interest, fees …) is approved or rejected."""
+    return (_s(ln.get("Line_Type")) or "Other") != "Other"
+
+
+def is_assigned(ln: dict) -> bool:
+    """Assigned to a lease (and, for MR, to one rate): may be approved."""
+    if not needs_decision(ln) or not _s(ln.get("Lease_ID")) or _s(ln.get("Allocation")) == "unallocated":
+        return False
+    return _s(ln.get("Line_Type")) == "Rent" or bool(_s(ln.get("Event_ID")))
+
+
+def doc_status(lines: list[dict], flagged: set | None = None) -> str:
+    """Invoice status from its line decisions (§9.5): pending_approval while any assigned line is
+    pending; rejected when every decided line is rejected; approved_with_difference when an
+    approved line is flagged (``flagged`` = its Line_No values) or any line is rejected; else
+    approved."""
+    flagged = {str(x) for x in (flagged or ())}
+    dec = [ln for ln in lines if needs_decision(ln)]
+    if any(line_state(ln) == "pending" for ln in dec if is_assigned(ln)):
+        return "pending_approval"
+    decided = [ln for ln in dec if line_state(ln) != "pending"]
+    if not decided:
+        return "pending_approval"
+    states = [line_state(ln) for ln in decided]
+    if all(s == "rejected" for s in states):
+        return "rejected"
+    if "rejected" in states or any(line_state(ln) == "approved" and line_no(ln) in flagged for ln in decided):
+        return "approved_with_difference"
+    return "approved"

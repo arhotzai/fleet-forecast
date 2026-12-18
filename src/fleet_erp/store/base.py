@@ -925,6 +925,14 @@ class Store(ABC):
         return [{c: plain_cell(v) for c, v in r["data"].items()} for r in rows
                 if canon(r["data"].get("Doc_ID")) == d["doc_id"]]
 
+    def all_invoice_lines(self, ctx) -> list[dict]:
+        """Every Invoice_Lines row of the tenant (pending, approved and rejected) — Invoice Controlling."""
+        t = self.tenant(ctx)
+        if not t or not t.get("last_updated_at"):
+            return []
+        rows = sorted(self._fetch_rows(ctx, t["id"], "Invoice_Lines"), key=lambda r: r["row_no"])
+        return [{c: plain_cell(v) for c, v in r["data"].items()} for r in rows]
+
     def save_invoice_lines(self, ctx, doc_id: str, lines: list[dict], header: dict | None = None) -> dict:
         """Replace the Invoice_Lines of one document (Approved = FALSE) and move it to
         pending_approval. Unapproved lines only feed the reconciliation — never the
@@ -934,6 +942,9 @@ class Store(ABC):
             raise Conflict("This invoice is already approved.")
         if not isinstance(lines, list) or not all(isinstance(x, dict) for x in lines):
             raise BadRequest("lines must be a list of objects.")
+        from fleet_erp.store import invoices as _inv
+        if any(_inv.line_state(x) == "approved" for x in self.invoice_lines(ctx, doc_id)):
+            raise Conflict("Lines of this invoice are already approved.")      # Invoice Controlling (per line)
         t = self._db_tenant(ctx)
 
         def mutate(sp_, rows, cols):
@@ -1044,6 +1055,161 @@ class Store(ABC):
         self._resolve_pending(ctx, d)
         self._audit(ctx, t["id"], "invoice_rejected", json.dumps({"doc_id": d["doc_id"], "reason": reason}))
         return {"ok": True, "status": "rejected", "doc_id": d["doc_id"]}
+
+    # ---------- Invoice Controlling: per-line changes and decisions (cashflow_by_asset.md §9.5) ----------
+    def _lines_by_no(self, ctx, doc_id: str) -> tuple[dict, list[dict], dict]:
+        from fleet_erp.store import invoices
+        d = self.doc_get(ctx, doc_id)
+        lines = self.invoice_lines(ctx, doc_id)
+        return d, lines, {invoices.line_no(ln): ln for ln in lines}
+
+    def _set_doc_status(self, ctx, d: dict, lines: list[dict], flagged, reason: str = "") -> str:
+        from fleet_erp.store import invoices
+        status = invoices.doc_status(lines, flagged)
+        fields = {"status": status}
+        if status in schema.APPROVED_STATUSES:
+            fields.update({"approved_by": ctx.user_id, "approved_at": _now()})
+        if reason:
+            fields["reject_reason"] = reason
+        t = self._db_tenant(ctx)
+        self._doc_update(ctx, t["id"], d["doc_id"], fields)
+        if status != "pending_approval":
+            self._resolve_pending(ctx, d)
+        return status
+
+    def update_invoice_lines(self, ctx, doc_id: str, changes: list[dict], flagged=None) -> dict:
+        """Change some lines of one invoice (by Line_No; the others untouched), e.g. the user assigns
+        an unmatched line to a rate. Approved lines cannot change. The invoice status is re-derived."""
+        from fleet_erp.store import invoices
+        d, lines, by_no = self._lines_by_no(ctx, doc_id)
+        upd = []
+        for ch in changes:
+            n = invoices.line_no(ch)
+            ln = by_no.get(n)
+            if ln is None:
+                raise NotFound(f"Line {n} not found on this invoice.")
+            if invoices.line_state(ln) == "approved":
+                raise Conflict(f"Line {n} is already approved.")
+            upd.append({**ln, **ch})
+        if not upd:
+            raise BadRequest("No lines to change.")
+        self.upsert_records(ctx, {"Invoice_Lines": upd}, action="invoice_lines_assigned")
+        new = {invoices.line_no(u): u for u in upd}
+        lines = [new.get(invoices.line_no(ln), ln) for ln in lines]
+        status = self._set_doc_status(ctx, d, lines, flagged)
+        return {"ok": True, "doc_id": d["doc_id"], "status": status, "lines": upd}
+
+    def decide_invoice_lines(self, ctx, doc_id: str, line_nos, decision: str, reason: str = "",
+                             flagged=None, apply: bool = True, duplicates: dict | None = None,
+                             replaces: dict | None = None) -> dict:
+        """Approve / reject some lines (``line_nos``) or the whole invoice (``"all"``: every pending
+        assigned line on approve, every pending line on reject). Approve: Approved = TRUE and the MR
+        lines posted to MR_Ledger exactly as ``approve_invoice`` does (utilisation is NEVER changed).
+        Reject: Approved = FALSE, Notes "Rejected: <reason>", nothing posted. ``flagged`` = Line_No
+        values whose grid cell is flagged (status approved_with_difference).
+
+        Several documents for one item and period (plan §8): ``duplicates`` = {Line_No: "why"} of this
+        invoice's lines flagged as a possible duplicate — they are decided only with approve_additional
+        (counted as well, Additional = TRUE) or reject_duplicate (Rejected: duplicate …); a plain approve
+        refuses them (409) and "all" leaves them pending. ``replaces`` = {Line_No: [(doc_id, line_no)]}:
+        approving the line rejects the earlier invoice line(s) it replaces ("Rejected: replaced by …")
+        and, if they were approved, posts the MR_Ledger rows that take theirs back."""
+        from fleet_erp.store import invoices
+        decision = str(decision or "").strip().lower()
+        if decision not in ("approve", "reject", "approve_additional", "reject_duplicate"):
+            raise BadRequest("decision must be approve, reject, approve_additional or reject_duplicate.")
+        dups = {invoices._s(k): v for k, v in (duplicates or {}).items()}
+        dup_mode = decision in ("approve_additional", "reject_duplicate")
+        reason = str(reason or "").strip()
+        if decision == "reject_duplicate" and not reason:
+            reason = "duplicate"
+        if decision == "reject" and not reason:
+            raise BadRequest("A reason is required to reject.")
+        d, lines, by_no = self._lines_by_no(ctx, doc_id)
+        if not lines:
+            raise Invalid("The invoice has no lines: read it or enter its lines first.")
+        if line_nos is None or (isinstance(line_nos, str) and line_nos.strip().lower() == "all"):
+            sel = [ln for ln in lines if invoices.needs_decision(ln) and invoices.line_state(ln) == "pending"
+                   and (decision == "reject" or invoices.is_assigned(ln))
+                   and (decision == "reject" or (invoices.line_no(ln) in dups) == dup_mode)]
+        else:
+            if not isinstance(line_nos, list) or not line_nos:
+                raise BadRequest('line_nos must be a list of line numbers or "all".')
+            sel = []
+            for n in line_nos:
+                ln = by_no.get(invoices._s(n))
+                if ln is None:
+                    raise NotFound(f"Line {n} not found on this invoice.")
+                if invoices.line_state(ln) == "approved":
+                    raise Conflict(f"Line {n} is already approved.")
+                if decision in ("approve", "approve_additional") and not invoices.is_assigned(ln):
+                    raise Invalid(f"Line {n} is not assigned to a rate: assign it first.", line_no=n)
+                if decision == "approve" and invoices._s(n) in dups:
+                    raise Conflict(f"Line {n} is a possible duplicate ({dups[invoices._s(n)]}): approve it as "
+                                   "additional or reject it as a duplicate.", line_no=n)
+                if dup_mode and invoices._s(n) not in dups:
+                    raise Invalid(f"Line {n} is not flagged as a possible duplicate.", line_no=n)
+                if ln not in sel:
+                    sel.append(ln)
+        if not sel:
+            raise Invalid("No pending lines to decide.")
+        wb = self.load_workbook(ctx)
+        approve = decision in ("approve", "approve_additional")
+        other: dict[str, list] = {}                       # replaced lines of earlier invoices, by doc
+        if approve:
+            upd = [{**ln, "Approved": True, **({"Additional": True} if decision == "approve_additional" else {}),
+                    "Notes": None if invoices.line_state(ln) == "rejected" else ln.get("Notes")} for ln in sel]
+            ledger = invoices.approval_ledger_rows(upd, wb)
+            by = invoices._s(d.get("invoice_no")) or d["doc_id"]
+            for u in upd:
+                for odid, ono in (replaces or {}).get(invoices.line_no(u), []):
+                    if odid == d["doc_id"]:
+                        continue
+                    if odid not in other:
+                        other[odid] = self._lines_by_no(ctx, odid)
+                    old = other[odid][2].get(invoices._s(ono))
+                    if old is None or invoices.line_state(old) == "rejected":
+                        continue
+                    if invoices.line_state(old) == "approved":
+                        ledger += invoices.reversal_rows(invoices.approval_ledger_rows([old], wb), by)
+                    other[odid][2][invoices._s(ono)] = {**old, "Approved": False,
+                                                        "Notes": f"{invoices.REJECTED_PREFIX} replaced by {by}"}
+        else:
+            why = {n: dups.get(invoices.line_no(ln)) for ln in sel for n in [invoices.line_no(ln)]}
+            upd = [{**ln, "Approved": False,
+                    "Notes": f"{invoices.REJECTED_PREFIX} {reason}"
+                             + (f" ({why[invoices.line_no(ln)]})" if decision == "reject_duplicate"
+                                and why.get(invoices.line_no(ln)) else "")} for ln in sel]
+            ledger = []
+        replaced = [ln for _d, _l, by_no in other.values() for ln in by_no.values()
+                    if invoices._s(ln.get("Notes")).startswith(f"{invoices.REJECTED_PREFIX} replaced by")
+                    and ln not in _l]
+        records = {"Invoice_Lines": upd + replaced}
+        if ledger:
+            records["MR_Ledger"] = ledger
+        base_out = {"doc_id": d["doc_id"], "decision": decision,
+                    "replaced": [{"doc_id": ln.get("Doc_ID"), "line_no": invoices.line_no(ln)} for ln in replaced],
+                    "line_nos": [invoices.line_no(u) for u in upd], "ledger": invoices.ledger_view(ledger),
+                    "ledger_rows": ledger, "balances": invoices.balances(ledger, wb)}
+        if not apply:
+            res = self.upsert_records(ctx, records, dry_run=True)
+            return {**base_out, "changes": res["changes"], "applied": False}
+        res = self.upsert_records(ctx, records, action="invoice_lines_" + ("approved" if approve else "rejected"))
+        new = {invoices.line_no(u): u for u in upd}
+        lines = [new.get(invoices.line_no(ln), ln) for ln in lines]
+        status = self._set_doc_status(ctx, d, lines, flagged, reason if not approve else "")
+        for odid, (od, _l, by_no) in other.items():
+            self._set_doc_status(ctx, od, list(by_no.values()), None, "")
+        flagged_ok = [invoices.line_no(ln) for ln in lines if invoices.line_state(ln) == "approved"
+                      and invoices.line_no(ln) in {str(x) for x in (flagged or ())}]
+        if approve and flagged_ok:      # stays flagged permanently — never auto-cleared
+            self.notify(ctx, {"id": f"invoice_difference:{d['doc_id']}", "kind": "invoice_difference",
+                              "severity": "warning", "lease_id": d.get("lease_id"),
+                              "asset_id": d.get("asset_id"), "doc_id": d["doc_id"],
+                              "title": f"Invoice {d.get('invoice_no') or d.get('file_name')} approved "
+                                       f"with {len(flagged_ok)} difference(s)",
+                              "message": "Flagged line(s): " + ", ".join(flagged_ok)})
+        return {**base_out, "changes": res["changes"], "applied": True, "status": status}
 
     # ---------- notifications ----------
     def notifications(self, ctx) -> list[dict]:

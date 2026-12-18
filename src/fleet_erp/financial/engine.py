@@ -43,8 +43,16 @@ Conventions and assumptions (phase 1 — specs in docs/finance/*.md)
   left at redelivery is retained by the lessor (noted on the last MR_BALANCE).
 * Lease_Events without Unit_ID on an AIRCRAFT lease apply to every unit on that tail
   that carries the event in the projection (e.g. both engines), each with its own reserve.
-* APU_HR basis = the APU's own FH; when the APU only inherits its tail's FH, ×
-  Params ``apu_hr_per_fh`` (default 1.0).
+* APU_HR basis = the APU's running hours (``_Ctx.apu_hours``): past months its own
+  Historic_Utilization row as reported, or the tail's FH × Params ``apu_hr_per_fh`` (else the
+  Utilization hours per FH of the APU / the tail, else 1.0); later months the technical
+  projection's APU hours (Annual_APU_Hours / APU_Hours_Per_FH, the tail's when inherited — the
+  same hours its shop visits are projected on).
+* Shop share: an inherited (tail) or projected month of a unit in the shop is reduced by the share
+  of the month it was off — recorded visits (Event_History + TAT) up to the status month, the
+  projection's visits after it. A unit's own Historic_Utilization row is taken as reported.
+* A FLAT rate or an APU_HR rate gets no per-month "ratio undefined" note (one INFO issue for an
+  APU_HR reserve instead).
 * EOL_COMP in the redelivery month: used = projected SLSV of the event at the
   redelivery month-end (after any redelivery-condition shop visit the projection adds)
   − Delivery_Condition, × rate at the ratio/derate of max(delivery, last SV)…redelivery,
@@ -241,12 +249,31 @@ class _Ctx:
 
         # projected utilisation, keyed by month start
         self.proj_util: dict[str, dict[pd.Timestamp, tuple[float, float]]] = {}
+        self.proj_apuh: dict[str, dict[pd.Timestamp, float]] = {}
         if proj is not None and getattr(proj, "dates", None):
             as_of_me = (self.as_of + pd.offsets.MonthEnd(0)).normalize()
             umap = tech._build_utilisation(ds, list(proj.dates), as_of_me)
             for uid, u in umap.items():
                 self.proj_util[uid] = {_ms(dt): (float(fh), float(fc))
                                        for dt, fh, fc in zip(u.dates, u.fh, u.fc)}
+                self.proj_apuh[uid] = {_ms(dt): float(h) for dt, h in zip(u.dates, u.apuh)}
+        # APU hours per FH of a Utilization row (APU_Hours_Per_FH, else Annual_APU_Hours ÷ Annual_FH);
+        # rows with an own APU figure (the technical projection then counts those hours, not FH)
+        self.apu_ratio: dict[str, float] = {}
+        self.apu_own: set[str] = set()
+        if ut is not None and not ut.empty and "Unit_ID" in ut.columns:
+            for rec in ut.to_dict("records"):
+                u_ = str(rec.get("Unit_ID") or "").strip()
+                k_, h_, f_ = _f(rec.get("APU_Hours_Per_FH")), _f(rec.get("Annual_APU_Hours")), _f(rec.get("Annual_FH"))
+                if not u_:
+                    continue
+                if h_ is not None and h_ > 0:
+                    self.apu_own.add(u_)
+                    if f_ is not None and f_ > 0:
+                        self.apu_ratio[u_] = h_ / f_
+                elif k_ is not None and k_ > 0:
+                    self.apu_own.add(u_)
+                    self.apu_ratio[u_] = k_
 
         # historical utilisation
         self.hist: dict[str, dict[pd.Timestamp, tuple[float, float]]] = {}
@@ -313,21 +340,43 @@ class _Ctx:
         tail = self.tail_of.get(uid) or uid
         return tech.off_union(m, m + pd.offsets.MonthBegin(1), self._off.get(uid, []) + self._off.get("TAIL:" + tail, []))
 
+    def hist_off_share(self, uid: str, m: pd.Timestamp) -> float:
+        """Share of a month up to the status month the unit spent in the shop: its own recorded visits
+        (Event_History date + TAT, overlaps once)."""
+        if not hasattr(self, "_hist_off"):
+            self._hist_off = {}
+            for v in self.visits():
+                if v["source"] == "actual_visit" and v["return"] > v["start"]:
+                    self._hist_off.setdefault(v["unit_id"], []).append((v["start"], v["return"]))
+        iv = self._hist_off.get(uid)
+        if not iv:
+            return 0.0
+        from fleet_erp.technical import engine as tech
+        return tech.off_union(m, m + pd.offsets.MonthBegin(1), iv)
+
     def util(self, uid: str, m: pd.Timestamp):
         """(fh, fc, source, inherited) for one unit/month, or None when no data. With
-        ``strict_history`` a month ≤ As_Of uses Historic_Utilization only (no projected fallback)."""
+        ``strict_history`` a month ≤ As_Of uses Historic_Utilization only (no projected fallback).
+        A unit without its own figures flies with the aircraft it is installed on; in a month it
+        spent in the shop the inherited (or projected) flying is reduced by the shop share — past
+        months by its recorded visits, later months by the projection's. A unit's own reported
+        history is taken as reported."""
         tail = self.tail_of.get(uid)
         if m <= self.as_of_month:
             for k in (uid, tail):
                 if k and m in self.hist.get(k, {}):
                     fh, fc = self.hist[k][m]
+                    if k != uid:
+                        off = self.hist_off_share(uid, m)
+                        if off:
+                            fh, fc = fh * (1 - off), fc * (1 - off)
                     return fh, fc, "HISTORICAL", k != uid
             if self.strict:
                 return None
         for k in (uid, tail):
             if k and m in self.proj_util.get(k, {}):
                 fh, fc = self.proj_util[k][m]
-                off = self.off_share(uid, m) if m > self.as_of_month else 0.0
+                off = self.off_share(uid, m) if m > self.as_of_month else self.hist_off_share(uid, m)
                 if off:                                   # in the shop: no flying, no flight-based MR
                     fh, fc = fh * (1 - off), fc * (1 - off)
                 if m <= self.as_of_month and self.hist and (uid, m) not in self._warned_missing:
@@ -335,6 +384,33 @@ class _Ctx:
                     self.issues.append(("WARNING", f"{uid}: missing history {m:%Y-%m} — projected "
                                                    "utilisation used."))
                 return fh, fc, "PROJECTED", k != uid
+        return None
+
+    def apu_hours(self, uid: str, m: pd.Timestamp, k_param: float | None = None):
+        """APU running hours of one unit/month (APU_HR basis), or None when no data.
+        Past months: the unit's own Historic_Utilization row = its hours as reported; a row inherited
+        from the aircraft = its FH × Params ``apu_hr_per_fh``, else × the APU's (else the aircraft's)
+        Utilization hours per FH, else × 1. Later months: the technical projection's APU hours (own
+        Annual_APU_Hours / APU_Hours_Per_FH, the aircraft's when inherited) — the same hours its APU
+        shop visits are projected on; inherited with ``apu_hr_per_fh`` → the aircraft's FH × it.
+        Shop share as ``util``."""
+        tail = self.tail_of.get(uid)
+        if m <= self.as_of_month:
+            u = self.util(uid, m)
+            if u is None:
+                return None
+            fh, _fc, src, inh = u
+            if src == "HISTORICAL" and not inh:
+                return fh
+            k = k_param or self.apu_ratio.get(uid) or (self.apu_ratio.get(tail) if tail else None) or 1.0
+            return fh * k
+        for k in (uid, tail):
+            if k and m in self.proj_apuh.get(k, {}):
+                h = self.proj_apuh[k][m]
+                if k != uid and k_param:
+                    h = self.proj_util[k][m][0] * k_param
+                off = self.off_share(uid, m)
+                return h * (1 - off) if off else h
         return None
 
     def llp_parts(self) -> dict:
@@ -1058,7 +1134,10 @@ def _rows_for(rows, lev_unit, uid, n_units):
 def _month_rows(lev, lease, uid, ctx, low, issues, start=None, only=None, slices=None):
     """Per lease month (or per given slice): utilisation, ratio, derate, units, escalation factor."""
     rows, prev_ratio, missing = [], None, 0
-    apu_k = _f((lev["params"] or {}).get("apu_hr_per_fh")) or 1.0
+    apu_k = _f((lev["params"] or {}).get("apu_hr_per_fh"))
+    # a flat rate or a per-APU-hour rate never uses the FH/FC ratio: no "ratio undefined" note on its months
+    ratio_free = lev["basis"] == "APU_HR" or str(lev.get("method") or "").upper() == "FLAT"
+    undefined = 0
     # no accrual before the rate applies (Rate_Start_Date); none either in months without utilisation
     rs = lev.get("rate_start")
     first = _ms(rs) if rs is not None else None
@@ -1091,14 +1170,18 @@ def _month_rows(lev, lease, uid, ctx, low, issues, start=None, only=None, slices
         else:
             ratio = prev_ratio if prev_ratio is not None else low
             if fh > 0:
-                note = "ratio undefined (FC = 0)"
+                if ratio_free:
+                    undefined += 1
+                else:
+                    note = "ratio undefined (FC = 0)"
         prev_ratio = ratio
         if lev["basis"] == "MONTH":
             units = frac
         elif lev["basis"] == "FC":
             units = fc * frac
-        elif lev["basis"] == "APU_HR" and inherited:
-            units = fh * apu_k * frac
+        elif lev["basis"] == "APU_HR":
+            h = ctx.apu_hours(uid, m, apu_k) if u is not None else None
+            units = (fh if h is None else h) * frac
         else:
             units = fh * frac
         rows.append({"month": m, "fh": fh * frac, "fc": fc * frac, "ratio": ratio,
@@ -1108,6 +1191,13 @@ def _month_rows(lev, lease, uid, ctx, low, issues, start=None, only=None, slices
     if missing:
         issues.append(("WARNING", f"Lease {lease['lease_id']} {lev['event_id']} {uid}: no utilisation "
                                   f"for {missing} lease month(s) — no MR accrued there."))
+    if undefined and lev["basis"] == "APU_HR":
+        ctx_key = ("ratio_undefined", lease["lease_id"], lev["event_id"], uid)
+        if ctx_key not in ctx._warned_missing:
+            ctx._warned_missing.add(ctx_key)
+            issues.append(("INFO", f"Lease {lease['lease_id']} {lev['event_id']} {uid}: no cycles (FC = 0) in "
+                                   f"{undefined} month(s) — the FH/FC ratio is undefined there; this per-APU-hour "
+                                   "rate does not use it."))
     return rows
 
 

@@ -172,6 +172,16 @@ def _build_utilisation(ds: Dataset, dates, as_of) -> dict[str, Utilisation]:
     return result
 
 
+def unit_utilisation(util_map: dict, uid: str, tail: str | None):
+    """Utilisation of an installed unit: its own Utilization row, else the host aircraft's (an engine,
+    APU or propeller flies with the aircraft). The finance engine applies the same rule
+    (``financial.engine._Ctx.util``), so MR and shop visits run on the same flying."""
+    u = util_map.get(uid)
+    if u is None and tail:
+        u = util_map.get(tail)
+    return u
+
+
 # ─────────────────────────────────────────────────────────────
 # Event definitions
 # ─────────────────────────────────────────────────────────────
@@ -946,8 +956,9 @@ def run(ds: Dataset) -> Projection:
                 installed.add(uid)
                 ut = unit_type.get(uid, "")
                 kind = unit_kind.get(uid) or ("APU" if pos == "APU" else "ENGINE")
+                # no own Utilization row → the host aircraft's (the finance side uses the same rule)
                 _project_unit(uid, ut, kind, tail, pos,
-                              events_by_type.get((ut, kind), []), util_map.get(uid),
+                              events_by_type.get((ut, kind), []), unit_utilisation(util_map, uid, tail),
                               init_status, llp_by_unit.get(uid, []),
                               links_by_type.get(ut, []), llp_rules.get(ut),
                               dates, out_events, out_status, out_series,
@@ -965,7 +976,7 @@ def run(ds: Dataset) -> Projection:
             installed.add(uid)
             ut = str(r.get("Unit_Type") or "")
             _project_unit(uid, ut, "PROPELLER", tail, str(r.get("Position") or ""),
-                          events_by_type.get((ut, "PROPELLER"), []), util_map.get(uid),
+                          events_by_type.get((ut, "PROPELLER"), []), unit_utilisation(util_map, uid, tail),
                           init_status, [], links_by_type.get(ut, []), None,
                           dates, out_events, out_status, out_series,
                           redeliv_date=redeliv_by_unit.get(uid, redeliv_by_unit.get(tail)))

@@ -63,3 +63,113 @@ threshold helper, filters, engine selection / missing status, Performed with a r
 owned asset, export, §10 on a built fixture and on the sample workbook, API routes);
 `tests/finance/test_event_costs.py` (E1 a–e, E2, claim priced in the visit year);
 `tests/store/test_db_routes.py::test_cashflow_by_asset_in_database_mode`.
+
+## Invoice Controlling (Lease Manager tab, database mode) — plan §5, §6, §8
+
+Code: `src/fleet_erp/financial/invoice_control.py` (grid, matching, roles of several documents, invoice
+list, lease resolution), `src/fleet_erp/financial/accounting_close.py` (close date, reminders, estimates
+for close + export), routes in `api/db_routes.py` (`/db/invoice-control/...`, filters on `GET /documents`),
+store additions in `src/fleet_erp/store/base.py` (`decide_invoice_lines`, `update_invoice_lines`,
+`all_invoice_lines`) and `src/fleet_erp/store/invoices.py`. The existing pipeline is reused (extract →
+`_process_invoice` → Invoice_Lines → `approval_ledger_rows` → MR_Ledger); no second pipeline.
+
+- Estimate = Combined / Performed per-asset cash flow on a copy of the workbook without Invoice_Lines and
+  MR_Ledger: the invoiced value is never the estimate. Utilisation never changes on approval.
+- Flag rule: `flag_difference` (|difference| > max(0.5 %, 1.00)).
+- Matching post-check after the model: serial, then position (#1 / Eng 1 / LH / Left → LH; 2 → RH), then
+  quantity unit (EFH/FH → FH; CYC/FC → FC; APU HRS → APUH; plain HRS accepted as FH or APUH — lenient on
+  purpose). Ambiguous or failed check → the line stays unassigned for the user.
+- Board statuses: awaiting_invoice | to_review | approved | approved_with_difference | rejected
+  (document status from the line decisions: pending_approval while a line is pending; rejected when every
+  decided line is rejected; approved_with_difference when an approved line's cell is flagged or a line is
+  rejected; else approved).
+- Claims sign convention: a claims invoice is money back to the lessee, so its MR lines are stored
+  NEGATIVE (posted as MR_Ledger Claim). A claim line lands on the latest visit of that reserve started on
+  or before the line month; its cell month is the visit's claim month; estimate = |computed MR_CLAIM|.
+- Several documents for one item and period (§8): credit / debit notes net against the original
+  (cell `parts`: invoices, debit_notes, credit_notes, not_counted). A later same-sign invoice is a
+  possible_duplicate (same invoice number, same amount, or same period and lessor), not counted until
+  decide `approve_additional` (Additional = TRUE, counted, posted) or `reject_duplicate`. An invoice that
+  refers to an earlier one replaces it: approving it rejects the earlier line ("Rejected: replaced by …")
+  and, if that line was approved, posts rows taking its MR_Ledger rows back (Accrual → negative Accrual;
+  Claim → Adjustment; reference "<ref> replaced"). Arrival order = document upload time.
+  Ledger postings: maintenance credit note → negative Accrual (the engine nets it in the month); a
+  credit note against a claim → Adjustment (a Claim row always reduces the reserve).
+- Document type / refers-to are stored in the document Notes ("Invoice Controlling (<category>) ·
+  credit_note · refers to INV-…") and on each Invoice_Line (Doc_Type, Refers_To, Category, Additional —
+  jsonb data, no migration).
+- Accounting close: Config `Close_Working_Day` (default 5), `Close_Reminder_Working_Days` (default 3);
+  optional sheet `Accounting_Calendar` (Month, Close_Date, Notes) overrides the close date. Weekends only
+  are non-working days. Reminders: `invoice_not_received` (per lease + category + month, after the month
+  ended) and `month_close_due` (from N working days before the close until the close date).
+- MIGRATION TO RUN: `supabase/migrations/20261217000200_accounting_calendar.sql` (table
+  `wb_accounting_calendar`, notification kinds invoice_not_received and month_close_due, erase_tenant).
+- The export "Estimates for close" uses user-facing labels (Rent, Maintenance reserves, Maintenance
+  claims; Not received, To review, Approved with difference).
+
+Tests: `tests/finance/test_invoice_control.py`, `tests/finance/test_accounting_close.py`,
+`tests/store/test_invoice_control_api.py` (sqlite + fake Supabase; extraction always stubbed).
+
+## Product review 2026-12-17 follow-up (backend, 2026-12-18)
+Source: `docs/qa/PRODUCT_REVIEW_CASHFLOWS_20261217_1657.md` and `FIX_QUEUE.md` (backend items).
+All test data fictional.
+
+### Engine behaviour (every run, also the old /finance/cashflows)
+| # | Before | Now |
+|---|---|---|
+| P1-1 | Technical projection: an installed engine / APU / propeller without its own Utilization row had no flying (no shop visit projected) while finance billed MR on the tail's flying | `technical.engine.unit_utilisation`: its own row, else the host aircraft's — in the projection the same rule as `_Ctx.util`. Spares unchanged; a unit with no row anywhere still gets nothing in both |
+| P1-2 | APU_HR months after the status month = the APU row's Annual_FH | `_Ctx.apu_hours`: the projection's APU hours (Annual_APU_Hours / APU_Hours_Per_FH; the tail's when inherited; inherited + Params `apu_hr_per_fh` → tail FH × it). Past months: own Historic_Utilization row as reported; inherited tail row → FH × `apu_hr_per_fh`, else the APU's (else the tail's) Utilization hours per FH, else × 1 |
+| P1-3 | Months ≤ status month never reduced for shop time | An inherited (tail) row, or a projected fallback, in a month the unit was in the shop (recorded visit: Event_Date + TAT) is reduced by the off share (`_Ctx.hist_off_share`). A unit's own reported rows stay as reported |
+| P2-11 | "ratio undefined (FC = 0)" note + flag on every FC = 0 month | Not on FLAT or APU_HR rates; an APU_HR reserve gets one INFO issue ("no cycles (FC = 0) in N month(s) …") |
+
+### Per-asset cash flow (`financial/cashflow_asset.py`)
+- **P1-4** every event with an MR reserve on the unit is checked (`_reserves`, combined rates left out). A
+  `missing_status` entry is one per unit: `text` = the sentences joined, new key `details` =
+  `[{event_ids, reason: no_status | no_llp_list | not_in_events, text}]`. Texts: "ESN u: no current
+  status for E — shop visits not projected.", "ESN u: no LLP list — LLP replacements not projected.",
+  "ESN u: E not in the Events sheet for <type> — shop visits not projected."
+- **P1-7** `totals` are computed after the window, **before** the rates filter (hiding a rate never
+  changes them); new key `hidden_rates` (labels hidden by `rates`). `lease_ids` also before the filter.
+- **P1-8** new key `utilisation`: per month of the window (contiguous) `{month, fh, fc, apu_hours,
+  in_shop_days_by_unit}`. Aircraft = the tail's FH / FC (reported ≤ S, projected after, reduced in
+  airframe checks only) and its APU's hours; engine / APU = the unit's own flying (inherited, off in
+  the shop). `in_shop_days_by_unit` lists units with > 0 days. Not affected by `rates`.
+- **P2-1** new key `end_of_lease`: per reserve (and EOL) of a lease whose redelivery month lies in the
+  mode: `{lease_id, rate_label, unit_id, serial, event_id, currency, redelivery, mr_paid, claims_paid
+  (positive), balance_at_redelivery, retained_by_lessor (= max(balance, 0)), eol}`. Whole lease (the
+  mode's months), not affected by window or rates.
+- **P3** lines carry `period_no` (LINE_KEYS: after `lease_id`; EVENT_COST = the period of the visit
+  start; approved rent = the replaced rent's). Visits carry `claim_date` (return date, or the
+  redelivery date when claimed at redelivery). MONTH-basis MR lines no longer carry `in_shop` (the
+  `in_shop_days` stay). Notes and issue messages in screen words (`_words`): "Approved invoice
+  INV-QA-2610 line 2", "entered 1,200,000.00 on 30 Jun 2026; our figure 415,338.00; difference …",
+  "Flat rate per FH", "MR ledger: MR paid", numbers with thousands separators, dates "30 Jun 2026";
+  no engine-internal words (computed, performed, accrual). Month totals: total = rent + mr + eol +
+  event_costs + claims (tested on every month).
+- **FIX_QUEUE** EVENT_COST of an event covered by a combined rate uses that rate's `event_cost` (the
+  claim's cost), once per (lease, combined rate, claim month); Event_Costs fallback looks up like the
+  pooled claim. LLP part without a catalogue price list: projected EVENT_COST = part price × the LLP
+  rate's escalation factor at the visit start month (as the claim).
+- **P1-6 / P3-8 export** xlsx sheets "Cash flow", "Visits", "End of lease", "Lines". Cash flow: A1
+  "<asset> — Actual | Projected | Actual & projected"; D1 "Hidden rates: … Month totals still include
+  every rate." when filtered; Rent group = Rate, Rent, Source; reserve group = Quantity (FH|FC|APU
+  h|months) (MR + Gap), Rate, MR paid (MR + Gap + adjustments only), [End of lease], Event cost, Claim,
+  Balance, Source ("Approved", "Estimate · not checked yet", "Projected", "Recorded visit", "Gap");
+  month totals per currency = Rent, MR paid, End of lease, Event costs, Claims, Shop net (cost −
+  claims), Total. Months as dates "mmm yyyy", money `#,##0.00`. Lines sheet: user headers
+  (`LINE_HEADERS`), type / source / flag words. CSV unchanged (LINE_KEYS, codes; notes in screen
+  words).
+
+### Also fixed
+- `fleet_erp/financial/__init__.py`: method discovery runs at package import, so `fin.methods()` stays
+  the function (before: after the first finance run the sub-package `methods` replaced it and
+  `GET /finance/methods` raised — seen as an order-dependent failure of `test_api`).
+
+### Tests
+- Changed: `test_performed_mode_uses_recorded_visits_claimed_at_their_return` (claim −225,160.00:
+  Jun 19/30 × 310 FH, Jul 0, Aug 13/31 × 310 FH), window / hidden-rates totals, missing_status shape,
+  entered-balance and approved-invoice notes, T1 visit `claim_date`, export sheets / headers, API keys.
+- Added (`tests/finance/test_cashflow_by_asset.py`): P1-1 §10 with units inheriting the aircraft's
+  utilisation, P1-2, P1-3, P1-4, P1-6/P1-7 export, P1-8, P2 end of lease, P3 (period, claim date,
+  words, totals, MONTH shop flag), FIX_QUEUE combined cost, FIX_QUEUE LLP escalation;
+  `tests/technical/test_inherit_utilisation.py` (3).

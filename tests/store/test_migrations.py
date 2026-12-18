@@ -56,5 +56,7 @@ def test_documents_and_notifications_columns():
               "approved_at", "reject_reason", "'approved_with_difference'"):
         assert c in doc, c
     notif = _create("notifications")
+    # kinds added later widen the check constraint in their own migration
+    later = "\n".join(re.findall(r"add constraint notifications_kind_check\s+check \(kind in \((.*?)\)\);", SQL, re.S))
     for c in schema.NOTIFICATION_KINDS:
-        assert f"'{c}'" in notif
+        assert f"'{c}'" in notif or f"'{c}'" in later, c

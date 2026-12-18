@@ -461,15 +461,18 @@ def test_notifications_computed_merge_and_dedupe(api, monkeypatch):
     nid = ns[0]["id"]
     assert api.post(f"/notifications/{nid}/read", headers=as_("A")).json()["read_at"]
     assert api.post("/notifications/nope/read", headers=as_("A")).status_code == 404
-    # database mode: marking a computed one stores it; stored + computed deduped
+    # database mode: marking a computed one stores it; stored + computed deduped (the invoice reminders
+    # of the lease — test_invoice_control_api — left aside here)
+    def lease_kinds(ns):
+        return [n for n in ns if n["kind"] not in ("invoice_not_received", "month_close_due")]
     _db_with_lease(api)
-    ns = api.get("/notifications", headers=as_("A")).json()
+    ns = lease_kinds(api.get("/notifications", headers=as_("A")).json())
     assert len(ns) == 2
     r = api.post(f"/notifications/{ns[0]['id']}/dismiss", headers=as_("A"))
     assert r.status_code == 200 and r.json()["dismissed_at"]
-    ns2 = api.get("/notifications?include_dismissed=true", headers=as_("A")).json()
+    ns2 = lease_kinds(api.get("/notifications?include_dismissed=true", headers=as_("A")).json())
     assert len(ns2) == 2 and sum(1 for n in ns2 if n["stored"]) == 1
-    assert len(api.get("/notifications", headers=as_("A")).json()) == 1
+    assert len(lease_kinds(api.get("/notifications", headers=as_("A")).json())) == 1
     assert api.get("/notifications", headers=as_("B")).json() == []
 
 
