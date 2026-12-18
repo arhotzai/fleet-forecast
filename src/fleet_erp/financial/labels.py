@@ -57,8 +57,10 @@ def rate_label(event_id, unit_id=None, positions: dict | None = None, covered=No
     return f"{eid}{SEP}{unit_part(uid, positions)}"
 
 
-def positions(fleet_rows=(), component_rows=()) -> dict:
-    """Serial → position (LH / RH / APU) from Fleet LHENG_ESN / RHENG_ESN / APU_SN, then Components."""
+def positions(fleet_rows=(), component_rows=(), movement_rows=()) -> dict:
+    """Serial → position (LH / RH / APU) from Fleet LHENG_ESN / RHENG_ESN / APU_SN, then Components, then the
+    unit's latest installation (Unit_Movements) — a removed engine keeps the position it was charged on, so
+    its rate reads "PRSV · LH E1" everywhere (Rates, Reserves, Cash Flows, invoice checks)."""
     out: dict = {}
     for r in fleet_rows or ():
         for col in ("LHENG_ESN", "RHENG_ESN", "APU_SN"):
@@ -67,6 +69,11 @@ def positions(fleet_rows=(), component_rows=()) -> dict:
                 out.setdefault(u, POSITION[col])
     for r in component_rows or ():
         u = _s(r.get("Component_ID")) or _s(r.get("Unit_ID"))
+        p = POSITION.get(_s(r.get("Position")).upper())
+        if u and p:
+            out.setdefault(u, p)
+    for r in sorted(movement_rows or (), key=lambda r: _s(r.get("Installed_Date")), reverse=True):
+        u = _s(r.get("Unit_ID"))
         p = POSITION.get(_s(r.get("Position")).upper())
         if u and p:
             out.setdefault(u, p)

@@ -72,7 +72,7 @@ def _one(p, sheet, **k):
 def test_new_lease_every_row_in_one_plan_and_summary():
     p = plan_contract(copy.deepcopy(LEASE), copy.deepcopy(CATALOGUE), doc_id="DOC-1", today=TODAY)
     assert p["summary"]["text"] == ("will create lease DVS, aircraft SX-DVS, 2 engines + APU, 3 rates, 2 rate tables, "
-                                   "2 rent periods, 1 opening balance, 3 installations, 4 status rows")
+                                   "2 rent periods, 1 opening balance, 3 installations")
     c = p["summary"]["counts"]
     assert (c["lease"], c["asset"], c["engines"], c["apu"], c["rates"], c["rate_tables"], c["rent_periods"]) == \
         ("create", "create", 2, 1, 3, 2, 2)
@@ -104,10 +104,13 @@ def test_new_lease_every_row_in_one_plan_and_summary():
     # opening balance dated on Record_From
     ob = _rows(p, "MR_Opening_Balances")
     assert [(r["Event_ID"], r["Unit_ID"], r["As_Of_Date"], r["Balance"]) for r in ob] == [("PRSV", None, "2025-03-15", 50000.0)]
-    # status stated in the contract → Unit_Status rows of the unit's catalogue events
-    st = {(r["Unit_ID"], r["Event_ID"]): r for r in _rows(p, "Unit_Status")}
-    assert set(st) == {("E1", "PRSV"), ("E1", "LLP"), ("E2", "PRSV"), ("E2", "LLP")}
-    assert (st[("E2", "LLP")]["TSN"], st[("E2", "LLP")]["CSN"], st[("E2", "LLP")]["TSN_CSN_As_Of"]) == (2000, 900, "2025-03-15")
+    # status stated in the contract: never Unit_Status rows (projections start only with the user's status);
+    # kept on Components and asked for in "still needed"
+    assert _rows(p, "Unit_Status") == []
+    assert (comp["E2"]["TSN"], comp["E2"]["CSN"], comp["E2"]["TSN_CSN_As_Of"]) == (2000, 900, "2025-03-15")
+    assert any(x["code"] == "status" and x["unit"] == "E2"
+               and x["text"] == "Enter current status for E2 (contract states TSN 2,000 / CSN 900 as of 15 Mar 2025)."
+               for x in p["still_needed"])
     # every row linked to the document (rate table rows are part of their rate)
     assert all(r.get("Source_Doc") == "DOC-1" for sh, rs in p["upserts"].items() if sh != "Rate_Tables" for r in rs)
     # A1 states no status → still needed
@@ -170,11 +173,11 @@ def test_existing_aircraft_today_vs_contract_items():
     assert d[("Leases", "Monthly_Rent")]["today"] == 245000.0 and d[("Leases", "Monthly_Rent")]["contract"] == 250000.0
     assert all(x["default"] == "keep" and x["choice"] == "keep" for x in p["diffs"] if x["sheet"] != "Unit_Status")
     assert _one(p, "Fleet", Tail="SX-DVS").get("Operator") is None                     # kept by default
-    # contract TSN stated 2025-03-15: newer than the PRSV row (2025-01-01) → taken; older than LLP (2026-01-01) → item
+    # contract TSN stated 2025-03-15: existing Unit_Status rows are never changed — information items only
     st = {(x["key"]["Event_ID"], x["field"]): x for x in p["diffs"] if x["sheet"] == "Unit_Status"}
-    assert st[("PRSV", "TSN")]["default"] == "contract" and st[("LLP", "TSN")]["default"] == "keep"
-    e1 = {r["Event_ID"]: r for r in _rows(p, "Unit_Status") if r["Unit_ID"] == "E1"}
-    assert e1["PRSV"]["TSN"] == 1000 and "TSN" not in e1.get("LLP", {})
+    assert st[("PRSV", "TSN")]["info"] is True and st[("PRSV", "TSN")]["today"] == 900 and st[("PRSV", "TSN")]["contract"] == 1000
+    assert all(x["choice"] == "keep" for x in st.values())
+    assert _rows(p, "Unit_Status") == []
     # the user picks the contract's values
     ids = {x["id"]: "contract" for x in p["diffs"] if x["field"] in ("Operator", "Monthly_Rent")}
     p2 = plan_contract(_lease_only_prsv(), _existing(), choices=ids, today=TODAY)

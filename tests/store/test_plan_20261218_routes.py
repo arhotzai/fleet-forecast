@@ -62,13 +62,13 @@ def test_replace_same_rate_carry_dry_run_then_one_change(api):  # noqa: F811
     assert (s["position"], s["old_unit"], s["new_unit"], s["removal_date"], s["date"]) == ("LH", "E1", "E2", "2026-03-14", "2026-03-15")
     assert s["rate_mode"] == "same" and s["installed_tsn"] == 12000
     # E1: 2025 12 × 31,000.00 + Jan–Feb 2026 2 × 31,930.00 + 1–14 Mar 14,420.00 = 450,280.00
-    assert s["carry"] == [{"event_id": "PRSV", "amount": 450280.00, "from_unit": "E1", "to_unit": "E2", "date": "2026-03-15",
-                           "text": "450,280.00 from E1 → E2 on 15 Mar 2026"}]
+    assert s["carry"] == [{"event_id": "PRSV", "amount": 450280.00, "balance": 450280.00, "stays": 0.00, "from_unit": "E1",
+                           "to_unit": "E2", "date": "2026-03-15", "text": "450,280.00 from E1 → E2 on 15 Mar 2026"}]
     assert s["texts"][0] == "E1 off SX-RPL LH on 14 Mar 2026; E2 on from 15 Mar 2026."
     assert "PRSV · LH E1: rate ends 14 Mar 2026." in s["texts"]
     assert "PRSV · LH E2: same rate as E1 from 15 Mar 2026." in s["texts"]
     assert "Balance carried: 450,280.00 from E1 → E2 on 15 Mar 2026." in s["texts"]
-    assert len(_sheet(c, "Lease_Events")) == 1 and _sheet(c, "MR_Opening_Balances") == []          # nothing written
+    assert len(_sheet(c, "Lease_Events")) == 1 and _sheet(c, "MR_Ledger") == []                    # nothing written
 
     n_audit = len(c.get("/db/audit", headers=A).json())
     r = _post(c, f"/db/leases/{LID}/replace-unit", {**REPLACE, "carry_balance": True})
@@ -83,8 +83,11 @@ def test_replace_same_rate_carry_dry_run_then_one_change(api):  # noqa: F811
     assert _sheet(c, "Fleet")[0]["LHENG_ESN"] == "E2"
     comp = {x["Component_ID"]: x for x in _sheet(c, "Components")}
     assert comp["E2"]["Installed_On_Tail"] == "SX-RPL" and comp["E2"]["Position"] == "LH"
-    ob = {(x["Unit_ID"], x["As_Of_Date"][:10]): x["Balance"] for x in _sheet(c, "MR_Opening_Balances")}
-    assert ob == {("E1", "2026-03-14"): 0, ("E2", "2026-03-14"): 450280.00}
+    # a Transfer pair in MR_Ledger (no fixed opening balances)
+    assert _sheet(c, "MR_Opening_Balances") == []
+    led = {(x["Unit_ID"], x["Date"][:10], x["Type"], x["Reference"]): x["Amount"] for x in _sheet(c, "MR_Ledger")}
+    assert led == {("E1", "2026-03-14", "Transfer", "CARRY-E1-E2-2026-03-14"): -450280.00,
+                   ("E2", "2026-03-14", "Transfer", "CARRY-E1-E2-2026-03-14"): 450280.00}
     # the forecast: E2 = 450,280.00 + 17,510.00 (15–31 Mar) + 31,930.00 (Apr) = 499,720.00
     v = c.get(f"/db/reserves/{LID}?as_of=2026-04-30", headers=A).json()
     it = {i["unit_id"]: i for i in v["items"]}
@@ -109,12 +112,14 @@ def test_replace_default_balance_stays_then_carry_later(api):  # noqa: F811
     assert d.status_code == 200, d.text
     # E2 at 30 Apr: 17,510.00 + 31,930.00 = 49,440.00 → 499,720.00 after the carry
     assert d.json()["summary"] == {"event_id": "PRSV", "from_unit": "E1", "to_unit": "E2", "date": "2026-04-30",
-                                   "amount": 450280.00, "to_balance_before": 49440.00, "to_balance_after": 499720.00,
+                                   "amount": 450280.00, "from_balance_before": 450280.00, "from_balance_after": 0.00,
+                                   "to_balance_before": 49440.00, "to_balance_after": 499720.00,
+                                   "reference": "CARRY-E1-E2-2026-04-30",
                                    "text": "450,280.00 from E1 → E2 on 30 Apr 2026"}
-    assert _sheet(c, "MR_Opening_Balances") == []
+    assert _sheet(c, "MR_Ledger") == []
     assert _post(c, f"/db/reserves/{LID}/carry", body).status_code == 200
-    ob = {(x["Unit_ID"], x["As_Of_Date"][:10]): x["Balance"] for x in _sheet(c, "MR_Opening_Balances")}
-    assert ob == {("E1", "2026-04-30"): 0, ("E2", "2026-04-30"): 499720.00}
+    led = {(x["Unit_ID"], x["Type"]): x["Amount"] for x in _sheet(c, "MR_Ledger")}
+    assert led == {("E1", "Transfer"): -450280.00, ("E2", "Transfer"): 450280.00}
     bad = _post(c, f"/db/reserves/{LID}/carry", {**body, "to_unit": "NOPE"})
     assert bad.status_code == 400 and "NOPE is not a rate of lease L-RPL" in bad.json()["detail"]
     zero = _post(c, f"/db/reserves/{LID}/carry", {**body, "date": "2026-05-31"})
@@ -135,17 +140,18 @@ def test_replace_all_units_rate_new_rate_close_and_opening(api):  # noqa: F811
     t = r.json()["summary"]["texts"]
     assert "The all-units PRSV rate is now one rate per unit (E1, E9)." in t
     assert "PRSV · LH E2: new rate 120.00 per FH from 15 Mar 2026." in t
-    assert "E1 PRSV balance closed: 450,280.00 paid on 14 Mar 2026; 0 after." in t
+    assert "E1 PRSV balance closed: Lessor pays airline 450,280.00 on 14 Mar 2026." in t
     assert "E2 PRSV starts at 1,000.00 on 14 Mar 2026." in t
     le = {x["Unit_ID"]: x for x in _sheet(c, "Lease_Events")}
     assert set(le) == {"E1", "E2", "E9"}                                   # the all-units row became one per unit
     assert le["E1"]["Rate_End_Date"][:10] == "2026-03-14" and not le["E9"].get("Rate_End_Date")
     assert le["E2"]["Rate"] == 120 and le["E2"]["Rate_Start_Date"][:10] == "2026-03-15"
     led = _sheet(c, "MR_Ledger")
-    assert [(x["Unit_ID"], x["Type"], x["Reference"], x["Amount"]) for x in led] == [("E1", "Claim", "CLOSE-E1-2026-03-14", 450280.00)]
+    assert [(x["Unit_ID"], x["Type"], x["Reference"], x["Amount"]) for x in led] == [("E1", "Close paid", "CLOSE-E1-2026-03-14", 450280.00)]
     cf = c.get(f"/finance/cashflows?lease_id={LID}", headers=A).json()
     get = lambda typ, unit, m: [x["amount"] for x in cf if x["type"] == typ and x["unit_id"] == unit and x["month"][:7] == m]  # noqa: E731
-    assert get("MR_CLAIM", "E1", "2026-03") == [-450280.00]                  # the one cash line
+    assert get("BALANCE_CLOSED", "E1", "2026-03") == [-450280.00]            # the one cash line (not a claim)
+    assert get("MR_CLAIM", "E1", "2026-03") == []
     assert get("MR_BALANCE", "E1", "2026-03") == [0.00]
     assert get("MR_ACCRUAL", "E2", "2026-03") == [20400.00]                  # 120.00 × 170 FH
     assert get("MR_BALANCE", "E2", "2026-03") == [21400.00]                  # 1,000.00 + 20,400.00
@@ -195,7 +201,7 @@ def test_balances_and_claims_only_on_a_rate_of_the_lease(api):  # noqa: F811
     bad = _post(c, "/db/table/MR_Opening_Balances/row", {"row": {**ok, "Unit_ID": "E77"}})
     assert bad.status_code == 400
     assert bad.json()["detail"] == ("PRSV E77 is not a rate of lease L-RPL. Pick one of its rates: "
-                                    "PRSV · LH E1, RH E9, PRSV · LH E1, PRSV · RH E9.")
+                                    "PRSV · LH E1, PRSV · RH E9.")
     cl = {"Lease_ID": LID, "Event_ID": "LLP", "Unit_ID": "E1", "Date": "2026-06-15", "Type": "Claim", "Reference": "C-1", "Amount": 5}
     r = _post(c, "/db/table/MR_Ledger/row", {"row": cl})
     assert r.status_code == 400 and r.json()["detail"].startswith("LLP E1 is not a rate of lease L-RPL.")
@@ -217,7 +223,8 @@ def test_rent_periods_add_edit_delete_with_checks(api):  # noqa: F811
     r = c.put(f"{url}/1", json={"end": "2026-12-31"}, headers=A)
     assert r.status_code == 200, r.text
     r = _post(c, url, {"start": "2028-01-01", "end": "2028-06-30", "rent": 1})
-    assert r.status_code == 400 and r.json()["detail"] == "The period must be inside the lease (1 Jan 2025 to 31 Dec 2027)."
+    assert r.status_code == 400 and r.json()["detail"] == ("The period ends after redelivery (31 Dec 2027). For an extension, "
+                                                           "send move_redelivery: true — redelivery then moves to 30 Jun 2028.")
     r = _post(c, url, {"start": "2027-01-01", "end": "2027-12-31", "rent": 260000, "esc_pct": 2, "esc_date": "2027-07-01"})
     assert r.status_code == 200 and r.json()["period_no"] == 2, r.text
     per = sorted(_sheet(c, "Lease_Periods"), key=lambda x: int(x["Period_No"]))

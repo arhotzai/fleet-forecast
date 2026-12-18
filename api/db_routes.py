@@ -349,9 +349,10 @@ def db_rates(lease_id: str):
     ctx = _ctx()
     st = get_store()
     rows = {s: _run(st.table_get, ctx, s)["rows"] for s in ("Leases", "Lease_Events", "Rate_Tables", "Rate_History",
-                                                            "Fleet", "Components", "Events")}
+                                                            "Fleet", "Components", "Events", "Unit_Movements")}
     out = rates_view(lease_id, rows["Leases"], rows["Lease_Events"], rows["Rate_Tables"], rows["Rate_History"],
-                     fleet=rows["Fleet"], components=rows["Components"], events=rows["Events"])
+                     fleet=rows["Fleet"], components=rows["Components"], events=rows["Events"],
+                     movements=rows["Unit_Movements"])
     # the rate RUNNING now (this month, per unit) as the forecast computes it — only when the
     # database is what the session shows (an Excel file viewed instead holds other numbers)
     for c in out["cards"]:
@@ -375,7 +376,8 @@ _EVENT_EDITABLE = {"Payment_Type", "Method", "Basis", "Rate", "Rate_Start_Date",
 _PARAM_EDITABLE = {"reimbursement", "event_cost", "event_cost_escalation_pct", "event_cost_date", "lessor_contribution",
                    "lessor_contribution_escalated", "ratio_lookup", "initial_ratio",
                    "running_rate", "running_rate_date", "llp_source", "llp_reserve", "stub_pct", "llp_escalation",
-                   "type_change_date", "type_change_to", "eol_to_reserve", "eol_paid_amount", "eol_paid_date"}
+                   "type_change_date", "type_change_to", "eol_to_reserve", "eol_paid_amount", "eol_paid_date",
+                   "mr_balance_at_eol"}
 
 
 def _txt_id(v) -> str:
@@ -403,6 +405,9 @@ def db_rates_event(lease_id: str, body: dict = Body(...), reload: bool = True):
     evs = [r for r in _run(st.table_get, ctx, "Lease_Events")["rows"] if _same_rate(r, lease_id, body)]
     if not evs:
         raise HTTPException(404, "No such rate.")
+    mb = str(body.get("mr_balance_at_eol") or "offset_against_eol").strip().lower()
+    if "mr_balance_at_eol" in body and mb not in ("offset_against_eol", "retained_by_lessor"):
+        raise HTTPException(400, 'mr_balance_at_eol must be "offset_against_eol" or "retained_by_lessor".')
     links = []
     for r in evs:
         try:
@@ -674,17 +679,87 @@ def _maybe_sync(ctx, sheet: str, out: dict) -> dict:
 @router.post("/db/table/{sheet}/row")
 def db_row_insert(sheet: str, body: dict = Body(...), reload: bool = True):
     ctx = _ctx()
-    _check_balance_row(ctx, sheet, body.get("row"))
+    warn = _check_balance_row(ctx, sheet, body.get("row"))
+    _check_movement_row(ctx, sheet, body.get("row"))
     out = _run(get_store().table_insert, ctx, sheet, body.get("row"))
+    if warn:
+        out["warnings"] = warn
     return _after_edit(ctx, _maybe_sync(ctx, sheet, out), reload)
 
 
 @router.put("/db/table/{sheet}/row")
 def db_row_update(sheet: str, body: dict = Body(...), reload: bool = True):
+    """Edit one row ({key, row, dry_run?}). A Lease_Events row whose Event_ID or Unit_ID changes takes its
+    balances and ledger rows (MR_Opening_Balances, MR_Ledger, Rate_History) with it in the same change;
+    dry_run returns that preview (``rekey``) and writes nothing."""
     ctx = _ctx()
-    _check_balance_row(ctx, sheet, body.get("row"))
+    warn = _check_balance_row(ctx, sheet, body.get("row"))
+    _check_movement_row(ctx, sheet, body.get("row"), body.get("key"))
+    if str(sheet).strip().lower() == "lease_events":
+        rk = _lease_event_rekey(ctx, body.get("key"), body.get("row"))
+        if rk is not None:
+            dry = bool(body.get("dry_run"))
+            out = _run(get_store().apply_rows, ctx, rk["upserts"], rk["deletes"], "rate moved", dry)
+            res = {"ok": True, "dry_run": dry, "rekey": rk["summary"], "changes": out.get("changes", []),
+                   "report": out.get("report", [])}
+            return res if dry else _after_edit(ctx, res, reload)
+    if body.get("dry_run"):
+        return {"ok": True, "dry_run": True, "rekey": None}
     out = _run(get_store().table_update, ctx, sheet, body.get("row"), body.get("key"))
+    if warn:
+        out["warnings"] = warn
     return _after_edit(ctx, _maybe_sync(ctx, sheet, out), reload)
+
+
+def _lease_event_rekey(ctx, key, row) -> dict | None:
+    """When a Lease_Events edit changes Event_ID / Unit_ID: the rows ONE change writes (the rate row re-keyed;
+    its MR_Opening_Balances / MR_Ledger / Rate_History rows re-keyed too, unless another rate row keeps the old
+    key). None when the key does not change."""
+    if not isinstance(key, dict) or not isinstance(row, dict):
+        return None
+    if "Event_ID" not in row and "Unit_ID" not in row:
+        return None
+    from fleet_erp.financial import labels as L
+    lid = _txt_id(key.get("Lease_ID"))
+    oe, ou = _txt_id(key.get("Event_ID")), _txt_id(key.get("Unit_ID"))
+    ne = _txt_id(row.get("Event_ID")) if "Event_ID" in row else oe
+    nu = _txt_id(row.get("Unit_ID")) if "Unit_ID" in row else ou
+    if (oe, ou) == (ne, nu):
+        return None
+    if not ne:
+        raise HTTPException(400, "Event_ID cannot be blank.")
+    t = _tables(ctx, ("Lease_Events", "MR_Opening_Balances", "MR_Ledger", "Rate_History", "Fleet", "Components",
+                      "Unit_Movements"))
+    pn = lambda v: str(int(float(v))) if _txt_id(v) and _num_ok(v) else _txt_id(v)  # noqa: E731
+    kp = pn(key.get("Period_No"))
+    same = lambda r, e, u: _txt_id(r.get("Lease_ID")) == lid and _txt_id(r.get("Event_ID")) == e and _txt_id(r.get("Unit_ID")) == u  # noqa: E731
+    cur = next((r for r in t["Lease_Events"] if same(r, oe, ou) and pn(r.get("Period_No")) == kp), None)
+    if cur is None:
+        raise HTTPException(404, "No such rate row.")
+    if any(same(r, ne, nu) and pn(r.get("Period_No")) == kp for r in t["Lease_Events"]):
+        raise HTTPException(409, f"Lease {lid} already has a rate {ne}{' ' + nu if nu else ''} — change that one instead.")
+    clean = lambda r: {k: v for k, v in r.items() if not str(k).startswith("_")}  # noqa: E731
+    ups: dict = {"Lease_Events": [{**clean(cur), **{k: v for k, v in row.items() if k != "_key"},
+                                   "Event_ID": ne, "Unit_ID": nu or None}]}
+    dels: dict = {"Lease_Events": [clean(cur)]}
+    others = [r for r in t["Lease_Events"] if same(r, oe, ou) and r is not cur]
+    moved = {}
+    if not others:
+        for sheet in ("MR_Opening_Balances", "MR_Ledger", "Rate_History"):
+            mine = [r for r in t[sheet] if same(r, oe, ou)]
+            if mine:
+                dels[sheet] = [clean(r) for r in mine]
+                ups[sheet] = [{**clean(r), "Event_ID": ne, "Unit_ID": nu or None} for r in mine]
+                moved[sheet] = len(mine)
+    pos = L.positions(t["Fleet"], t["Components"], t["Unit_Movements"])
+    a, b = L.rate_label(oe, ou or None, pos), L.rate_label(ne, nu or None, pos)
+    n_bal, n_led = moved.get("MR_Opening_Balances", 0), moved.get("MR_Ledger", 0)
+    text = f"{a} becomes {b}" + (f"; {n_bal} balance(s) and {n_led} ledger row(s) move with it." if n_bal or n_led else ".")
+    return {"upserts": ups, "deletes": dels,
+            "summary": {"from": {"event_id": oe, "unit_id": ou or None, "label": a},
+                        "to": {"event_id": ne, "unit_id": nu or None, "label": b},
+                        "balances": n_bal, "ledger": n_led, "rate_history": moved.get("Rate_History", 0),
+                        "kept": bool(others), "text": text}}
 
 
 @router.post("/db/components/sync")
@@ -2210,7 +2285,7 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
     ctx = _ctx()
     st = get_store()
     t = {s: _run(st.table_get, ctx, s)["rows"] for s in ("Lease_Events", "MR_Opening_Balances", "MR_Ledger", "Leases",
-                                                         "Fleet", "Components", "Events")}
+                                                         "Fleet", "Components", "Events", "Unit_Movements")}
 
     def has_reserve(r) -> bool:
         """An MR rate, or an EOL rate that changes to MR / whose EOL payment goes to the reserve."""
@@ -2221,7 +2296,7 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
     same = lambda r: _txt_id(r.get("Lease_ID")) == _txt_id(lease_id)
     keyof = lambda r: (_txt_id(r.get("Event_ID")), _txt_id(r.get("Unit_ID")))
     lease = next((r for r in t["Leases"] if same(r)), None)
-    pos = L.positions(t["Fleet"], t["Components"])
+    pos = L.positions(t["Fleet"], t["Components"], t["Unit_Movements"])
     items: dict = {}
     for r in t["Lease_Events"]:
         if same(r) and has_reserve(r):
@@ -2234,7 +2309,8 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
                                         # the one label rule (financial/labels.py): same text as Rates / Cash Flows
                                         "label": L.label_for_row(r, lease, t["Lease_Events"], t["Fleet"], t["Components"],
                                                                  t["Events"], pos),
-                                        "opening": [], "claims": [], "balance_now": [], "projected_claims": []})
+                                        "opening": [], "claims": [], "transfers": [], "closed": [],
+                                        "balance_now": [], "projected_claims": []})
     # a balance / claim of a unit belongs to that unit's rate, else to the all-units rate when that rate
     # covers the unit now; anything else has no rate (an orphan — listed apart, never mixed in)
     covered = {}
@@ -2253,7 +2329,8 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
 
     def orphan(k):
         return orphans.setdefault(k, {"event_id": k[0], "unit_id": k[1] or None,
-                                      "label": L.rate_label(k[0], k[1] or None, pos), "opening": [], "claims": []})
+                                      "label": L.rate_label(k[0], k[1] or None, pos), "opening": [], "claims": [],
+                                      "transfers": [], "closed": [], "entries": []})
     for r in t["MR_Opening_Balances"]:
         if not same(r):
             continue
@@ -2261,12 +2338,24 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
         row = {"as_of": str(r.get("As_Of_Date") or "")[:10], "balance": r.get("Balance"), "currency": r.get("Currency"),
                "notes": r.get("Notes"), **({"unit_id": k[1]} if k[1] else {})}
         (target(k) or orphan(k))["opening"].append(row)
+    from fleet_erp.financial.loader import ledger_type
     for r in t["MR_Ledger"]:
-        if same(r) and str(r.get("Type") or "").lower() == "claim":
-            k = keyof(r)
-            (target(k) or orphan(k))["claims"].append({"date": str(r.get("Date") or "")[:10], "amount": r.get("Amount"),
-                                                       "reference": r.get("Reference") or "", "currency": r.get("Currency"),
-                                                       "notes": r.get("Notes"), **({"unit_id": k[1]} if k[1] else {})})
+        if not same(r):
+            continue
+        k = keyof(r)
+        typ = ledger_type(r.get("Type"))
+        row = {"date": str(r.get("Date") or "")[:10], "amount": r.get("Amount"), "reference": r.get("Reference") or "",
+               "currency": r.get("Currency"), "notes": r.get("Notes"), "type": r.get("Type"),
+               **({"unit_id": k[1]} if k[1] else {})}
+        it = target(k)
+        if typ == "CLAIM":
+            (it or orphan(k))["claims"].append({c: v for c, v in row.items() if c != "type"})
+        elif typ in ("TRANSFER", "CLOSE_PAID", "CLOSE_KEPT"):
+            key = "transfers" if typ == "TRANSFER" else "closed"
+            (it or orphan(k)).setdefault(key, []).append(
+                {**row, "kind": None if typ == "TRANSFER" else ("paid" if typ == "CLOSE_PAID" else "kept")})
+        elif it is None:
+            orphan(k).setdefault("entries", []).append(row)          # any other ledger row with no rate
     try:
         res = _H["finance"]() if _H.get("finance") and _active(_bucket(ctx)) == "database" else None
         lines = getattr(res, "lines", None)
@@ -2300,7 +2389,9 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
         pass
     for it in list(items.values()) + list(orphans.values()):
         it["opening"].sort(key=lambda x: x["as_of"])
-        it["claims"].sort(key=lambda x: x["date"])
+        for k in ("claims", "transfers", "closed", "entries"):
+            if k in it:
+                it[k].sort(key=lambda x: x["date"])
     order = lambda x: (x["event_id"], x["unit_id"] or "")      # noqa: E731
     rf = str((lease or {}).get("Record_From") or "")[:10] or None
     return {"lease_id": lease_id, "record_from": rf, "items": sorted(items.values(), key=order),
@@ -2309,14 +2400,60 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
 
 @router.post("/db/reserves/{lease_id}/orphans/move")
 def db_reserves_orphan_move(lease_id: str, body: dict = Body(...), reload: bool = True):
-    """{event_id, unit_id, as_of, to_event_id, to_unit_id} → an entered balance with no matching rate
-    (MR_Opening_Balances) moves to a rate of the lease, in one change. Remove = the usual row delete."""
+    """Move to rate. A balance: {event_id, unit_id, as_of, to_event_id, to_unit_id, dry_run?}
+    (MR_Opening_Balances). A claim / ledger row: {sheet: "MR_Ledger", event_id, unit_id, date, type?,
+    reference?, to_event_id, to_unit_id, dry_run?} (all rows of that reserve on that date with that type /
+    reference). One change either way. Remove = the usual row delete."""
     ctx = _ctx()
+    if str(body.get("sheet") or "").strip().lower() == "mr_ledger":
+        return _move_ledger(ctx, lease_id, body, reload)
     if not body.get("as_of"):
         raise HTTPException(400, "as_of is required (the balance date).")
     out = _run(get_store().move_opening_balance, ctx, lease_id, body.get("event_id"), body.get("unit_id"),
                body.get("as_of"), body.get("to_event_id"), body.get("to_unit_id"), bool(body.get("dry_run")))
     return out if body.get("dry_run") else _after_edit(ctx, out, reload)
+
+
+def _move_ledger(ctx, lease_id: str, body: dict, reload: bool):
+    from fleet_erp.financial import replacement as R
+    from fleet_erp.financial.loader import ledger_type
+    e, u = _txt_id(body.get("event_id")), _txt_id(body.get("unit_id"))
+    te, tu = _txt_id(body.get("to_event_id")), _txt_id(body.get("to_unit_id"))
+    d = _iso(body.get("date"))
+    if d is None:
+        raise HTTPException(400, "date is required (the date of the claim / ledger row).")
+    if not te:
+        raise HTTPException(400, "to_event_id is required.")
+    if (te, tu) == (e, u):
+        raise HTTPException(400, "The row is already on that rate.")
+    t = _tables(ctx, ("Leases", "Lease_Events", "Fleet", "Components", "Events", "Unit_Movements", "MR_Ledger"))
+    if R.lease_row(t, lease_id) is None:
+        raise HTTPException(404, f"Lease {lease_id} not found.")
+    typ = ledger_type(body.get("type")) if body.get("type") not in (None, "") else None
+    ref = _txt_id(body.get("reference")) if body.get("reference") not in (None,) else None
+    src = [r for r in t["MR_Ledger"] if _txt_id(r.get("Lease_ID")) == _txt_id(lease_id) and _txt_id(r.get("Event_ID")) == e
+           and _txt_id(r.get("Unit_ID")) == u and _iso(r.get("Date")) == d
+           and (typ is None or ledger_type(r.get("Type")) == typ) and (ref is None or _txt_id(r.get("Reference")) == ref)]
+    if not src:
+        raise HTTPException(404, f"No ledger row {e}{' ' + u if u else ''} on {d} for lease {lease_id}.")
+    err = R.check_rate_key(lease_id, te, tu, t, "claim")
+    if err:
+        raise HTTPException(400, err)
+    for r in src:
+        if ledger_type(r.get("Type")) in ("CLAIM", "CLOSE_PAID", "CLOSE_KEPT"):
+            err = R.check_window(lease_id, te, tu, d, t, "claim")
+            if err:
+                raise HTTPException(400, err)
+    clean = lambda r: {k: v for k, v in r.items() if not str(k).startswith("_")}  # noqa: E731
+    moved_from = f"{e}{' ' + u if u else ''}"
+    ups = [{**clean(r), "Event_ID": te, "Unit_ID": tu or None,
+            "Notes": "; ".join(x for x in (_txt_id(r.get("Notes")), f"moved from {moved_from}") if x)} for r in src]
+    dry = bool(body.get("dry_run"))
+    out = _run(get_store().apply_rows, ctx, {"MR_Ledger": ups}, {"MR_Ledger": [clean(r) for r in src]}, "move claim", dry)
+    res = {**out, "ok": True, "dry_run": dry, "moved": {"from": {"event_id": e, "unit_id": u or None, "date": d},
+                                                       "to": {"event_id": te, "unit_id": tu or None, "date": d},
+                                                       "rows": len(src)}}
+    return res if dry else _after_edit(ctx, res, reload)
 
 
 class RentStep(BaseModel):
@@ -2472,11 +2609,40 @@ class Period(BaseModel):
     esc_freq: str | None = None
     reason: str | None = None
     notes: str | None = None
+    move_redelivery: bool | None = None
+
+
+def _rent_gaps(lease: dict, per: list[dict], redelivery: str | None = None) -> list[dict]:
+    """Days of the lease with no rent period: [{from, to, text "No rent from … to …"}]."""
+    from fleet_erp.financial.replacement import nice
+    dl, rl = _iso(lease.get("Delivery_Date")), redelivery or _iso(lease.get("Redelivery_Date"))
+    rf = _iso(lease.get("Record_From"))
+    if rf and dl and rf > dl:
+        dl = rf
+    if not dl or not rl:
+        return []
+    spans = sorted((a, b) for a, b in ((_iso(p.get("Period_Start")), _iso(p.get("Period_End"))) for p in per) if a and b)
+    out, cur = [], pd.Timestamp(dl)
+    end = pd.Timestamp(rl)
+    for a, b in spans:
+        a, b = pd.Timestamp(a), pd.Timestamp(b)
+        if a > cur:
+            g1 = min(a - pd.Timedelta(days=1), end)
+            if g1 >= cur:
+                out.append((cur, g1))
+        cur = max(cur, b + pd.Timedelta(days=1))
+        if cur > end:
+            break
+    if cur <= end:
+        out.append((cur, end))
+    return [{"from": x.strftime("%Y-%m-%d"), "to": y.strftime("%Y-%m-%d"), "text": f"No rent from {nice(x)} to {nice(y)}"}
+            for x, y in out]
 
 
 def _period_row(lease_id: str, p: Period, base: dict | None = None) -> dict:
     row = dict(base or {"Lease_ID": lease_id})
     sent = p.model_dump(exclude_unset=True) if hasattr(p, "model_dump") else p.dict(exclude_unset=True)
+    sent.pop("move_redelivery", None)
     m = {"start": "Period_Start", "end": "Period_End", "rent": "Monthly_Rent", "currency": "Currency",
          "esc_pct": "Rent_Escalation_Pct", "esc_date": "Rent_Escalation_Date", "esc_freq": "Escalation_Frequency",
          "reason": "Reason", "notes": "Notes"}
@@ -2492,8 +2658,9 @@ def _period_row(lease_id: str, p: Period, base: dict | None = None) -> dict:
     return row
 
 
-def _check_periods(lease: dict, per: list[dict], idx: int) -> None:
-    """The period at ``idx`` (in start order): start ≤ end, inside the lease, no overlap, rent ≥ 0."""
+def _check_periods(lease: dict, per: list[dict], idx: int, redelivery: str | None = None) -> None:
+    """The period at ``idx`` (in start order): start ≤ end, inside the lease (``redelivery`` = a moved
+    redelivery), no overlap, rent ≥ 0, the escalation date inside the period."""
     from fleet_erp.financial.replacement import nice
     p = per[idx]
     a, b = _iso(p.get("Period_Start")), _iso(p.get("Period_End"))
@@ -2504,8 +2671,14 @@ def _check_periods(lease: dict, per: list[dict], idx: int) -> None:
     rent = p.get("Monthly_Rent")
     if rent not in (None, "") and _num_ok(rent) and float(rent) < 0:
         raise HTTPException(400, "The rent cannot be negative.")
-    dl, rl = _iso(lease.get("Delivery_Date")), _iso(lease.get("Redelivery_Date"))
+    ed = _iso(p.get("Rent_Escalation_Date"))
+    if ed and not a <= ed <= b:
+        raise HTTPException(400, f"The escalation date ({nice(ed)}) must be inside the period ({nice(a)} to {nice(b)}).")
+    dl, rl = _iso(lease.get("Delivery_Date")), redelivery or _iso(lease.get("Redelivery_Date"))
     if (dl and a < dl) or (rl and b > rl):
+        if rl and b > rl and not redelivery and str(p.get("Reason") or "").strip().lower() == "extension" and (not dl or a >= dl):
+            raise HTTPException(400, f"The period ends after redelivery ({nice(rl)}). For an extension, send "
+                                     f"move_redelivery: true — redelivery then moves to {nice(b)}.")
         raise HTTPException(400, f"The period must be inside the lease ({nice(dl) if dl else '?'} to {nice(rl) if rl else '?'}).")
     for j, q in enumerate(per):
         if j == idx:
@@ -2530,14 +2703,41 @@ def db_period_add(lease_id: str, body: Period, reload: bool = True):
     new.setdefault("Reason", "Extension")
     if new.get("Monthly_Rent") is None:
         raise HTTPException(400, "Enter the monthly rent of the period.")
+    if not new.get("Currency"):
+        new["Currency"] = lease.get("Currency") or None             # the lease currency unless another is sent
     per.append(new)
     per.sort(key=lambda r: _iso(r.get("Period_Start")) or "")
     idx = per.index(new)
-    _check_periods(lease, per, idx)
+    rl = _iso(lease.get("Redelivery_Date"))
+    end = _iso(new.get("Period_End"))
+    move = bool(body.move_redelivery) and str(new.get("Reason") or "").lower() == "extension" and rl and end and end > rl
+    if body.move_redelivery and not move:
+        raise HTTPException(400, "move_redelivery is for an Extension period that ends after redelivery.")
+    _check_periods(lease, per, idx, redelivery=end if move else None)
     for r in per:
         r.pop("_no", None)
-    out = _write_periods(ctx, st, lease_id, per, idx, 1, reload)
+    gaps = _rent_gaps(lease, per, end if move else None)
+    if move:
+        if idx != len(per) - 1:
+            raise HTTPException(400, "An extension after redelivery must be the last period.")
+        # ONE change: the periods, Leases.Redelivery_Date and the Fleet record's redelivery
+        for i, r in enumerate(per, start=1):
+            r["Period_No"] = i
+        old = [r for r in _run(st.table_get, ctx, "Lease_Periods")["rows"] if str(r.get("Lease_ID") or "") == lease_id]
+        ups = {"Lease_Periods": per,
+               "Leases": [{**{k: v for k, v in lease.items() if not k.startswith("_")}, "Redelivery_Date": end}]}
+        tail = _txt_id(lease.get("Asset_ID"))
+        fl = next((r for r in _run(st.table_get, ctx, "Fleet")["rows"] if _txt_id(r.get("Tail")) == tail), None)
+        if fl is not None:
+            ups["Fleet"] = [{"Tail": fl.get("Tail"), "Redelivery_Date": end}]
+        dels = {"Lease_Periods": [{"Lease_ID": r.get("Lease_ID"), "Period_No": r.get("Period_No")} for r in old]}
+        out = _after_edit(ctx, _run(st.apply_rows, ctx, ups, dels, "rent-schedule"), reload)
+        out["redelivery"] = {"from": rl, "to": end, "fleet_updated": fl is not None}
+    else:
+        out = _write_periods(ctx, st, lease_id, per, idx, 1, reload)
     out["period_no"] = idx + 1
+    out["gaps"] = gaps
+    out["warnings"] = [g["text"] for g in gaps]
     return out
 
 
@@ -2560,20 +2760,42 @@ def db_period_edit(lease_id: str, period_no: int, body: Period, reload: bool = T
     _check_periods(lease, per, period_no - 1)
     for r in per:
         r.pop("_no", None)
-    return _write_periods(ctx, st, lease_id, per, None, 0, reload)
+    gaps = _rent_gaps(lease, per)
+    out = _write_periods(ctx, st, lease_id, per, None, 0, reload)
+    out["gaps"] = gaps
+    out["warnings"] = [g["text"] for g in gaps]
+    return out
 
 
 @router.delete("/db/leases/{lease_id}/periods/{period_no}")
-def db_period_delete(lease_id: str, period_no: int, dry_run: bool = False, reload: bool = True):
-    """Delete a rent period. The rates set for that period only (Lease_Events / Rate_History rows with its
-    Period_No) go with it; later periods are renumbered. dry_run lists what goes."""
+def db_period_delete(lease_id: str, period_no: int, dry_run: bool = False, reload: bool = True,
+                     join: str | None = None):
+    """Delete a rent period. ``join``: "previous" (default when there is one: the period before runs on to the
+    deleted one's end), "next" (the next period starts on the deleted one's start) or "none" (the days are
+    left without rent). The rates set for that period only (Lease_Events / Rate_History rows with its
+    Period_No) go with it; later periods are renumbered. dry_run lists what goes and every month left with no
+    rent (``gaps`` "No rent from … to …")."""
     ctx = _ctx()
     st = get_store()
-    _lease, per = _lease_periods(ctx, st, lease_id)
+    lease, per = _lease_periods(ctx, st, lease_id)
     if not 1 <= period_no <= len(per):
         raise HTTPException(404, f"Lease {lease_id} has no Period {period_no}.")
     if len(per) == 1:
         raise HTTPException(400, "A lease keeps at least one rent period.")
+    j = (join or ("previous" if period_no > 1 else "next")).strip().lower()
+    if j not in ("previous", "next", "none"):
+        raise HTTPException(400, 'join must be "previous", "next" or "none".')
+    if j == "previous" and period_no == 1:
+        raise HTTPException(400, "Period 1 has no period before it: join next or none.")
+    if j == "next" and period_no == len(per):
+        raise HTTPException(400, f"Period {period_no} has no period after it: join previous or none.")
+    gone_p = per[period_no - 1]
+    rest = [dict(r) for i, r in enumerate(per) if i != period_no - 1]
+    if j == "previous":
+        rest[period_no - 2]["Period_End"] = gone_p.get("Period_End")
+    elif j == "next":
+        rest[period_no - 1]["Period_Start"] = gone_p.get("Period_Start")
+    gaps = _rent_gaps(lease, rest)
     mine = lambda r: str(r.get("Lease_ID") or "") == lease_id and _pno(r) == period_no      # noqa: E731
     gone = {sh: [{"event_id": r.get("Event_ID"), "unit_id": r.get("Unit_ID") or None,
                   **({"effective_from": str(r.get("Effective_From") or "")[:10]} if sh == "Rate_History" else {})}
@@ -2583,24 +2805,30 @@ def db_period_delete(lease_id: str, period_no: int, dry_run: bool = False, reloa
                           "end": _iso(per[period_no - 1].get("Period_End"))},
                "rates": gone["Lease_Events"], "rate_history": gone["Rate_History"]}
     if dry_run:
-        return {"ok": True, "dry_run": True, "removed": removed}
+        return {"ok": True, "dry_run": True, "removed": removed, "join": j, "gaps": gaps,
+                "warnings": [g["text"] for g in gaps]}
     for sh in ("Lease_Events", "Rate_History"):
         if gone[sh]:
             _run(st.table_delete_where, ctx, sh, mine)
-    per.pop(period_no - 1)
-    out = _write_periods(ctx, st, lease_id, per, period_no, -1, reload)
-    out["removed"] = removed
+    out = _write_periods(ctx, st, lease_id, rest, period_no, -1, reload)
+    out.update(removed=removed, join=j, gaps=gaps, warnings=[g["text"] for g in gaps])
     return out
 
 
 @router.post("/db/leases/{lease_id}/record-from")
 def db_record_from(lease_id: str, body: dict = Body(...), reload: bool = True):
-    """{date: "YYYY-MM-DD" | null} → Leases.Record_From: nothing (rent, MR, balances, claims, invoice checks,
-    Cash Flows) is recorded before it; a balance dated on or before it is the opening balance."""
+    """{date: "YYYY-MM-DD" | null, use_as_opening?: bool, dry_run?: bool} → Leases.Record_From: nothing (rent,
+    MR, balances, claims, invoice checks, Cash Flows) is recorded before it; a balance dated on or before it is
+    the opening balance. ``balances`` = per rate, the balance at the start of that date as the forecast has it
+    now — it becomes 0 unless entered: ``use_as_opening`` writes them as opening balances on the date (same
+    change). ``balances_before`` = entered balances dated before the date."""
+    from fleet_erp.financial import labels as L
+    from fleet_erp.financial import replacement as R
     from fleet_erp.financial.replacement import nice
     ctx = _ctx()
     st = get_store()
-    lease = next((r for r in _run(st.table_get, ctx, "Leases")["rows"] if _txt_id(r.get("Lease_ID")) == _txt_id(lease_id)), None)
+    t = _tables(ctx, ("Leases", "MR_Opening_Balances", "MR_Ledger", "Fleet", "Components", "Unit_Movements"))
+    lease = next((r for r in t["Leases"] if _txt_id(r.get("Lease_ID")) == _txt_id(lease_id)), None)
     if lease is None:
         raise HTTPException(404, f"Lease {lease_id} not found.")
     raw = body.get("date")
@@ -2610,16 +2838,44 @@ def db_record_from(lease_id: str, body: dict = Body(...), reload: bool = True):
     dl, rl = _iso(lease.get("Delivery_Date")), _iso(lease.get("Redelivery_Date"))
     if d and ((dl and d < dl) or (rl and d > rl)):
         raise HTTPException(400, f"Record from must be inside the lease ({nice(dl) if dl else '?'} to {nice(rl) if rl else '?'}).")
-    key = {"Lease_ID": lease.get("Lease_ID")}
-    out = _run(st.table_update, ctx, "Leases", {**{k: v for k, v in lease.items() if not k.startswith("_")},
-                                                "Record_From": d}, key)
+    mine = [r for r in t["MR_Opening_Balances"] if _txt_id(r.get("Lease_ID")) == _txt_id(lease_id)]
     before = [{"event_id": r.get("Event_ID"), "unit_id": r.get("Unit_ID") or None, "as_of": str(r.get("As_Of_Date") or "")[:10],
-               "balance": r.get("Balance")}
-              for r in _run(st.table_get, ctx, "MR_Opening_Balances")["rows"]
-              if d and _txt_id(r.get("Lease_ID")) == _txt_id(lease_id) and str(r.get("As_Of_Date") or "")[:10] < d]
-    out.update({"record_from": d, "balances_before": before,
-                "text": f"Recorded from {nice(d)}" if d else "Recorded from delivery"})
-    return _after_edit(ctx, out, reload)
+               "balance": r.get("Balance")} for r in mine if d and str(r.get("As_Of_Date") or "")[:10] < d]
+    balances = []
+    if d:
+        lines = _forecast_lines(ctx)
+        pos = L.positions(t["Fleet"], t["Components"], t["Unit_Movements"])
+        if lines is not None and not lines.empty:
+            ll = lines[(lines["lease_id"].astype(str) == str(lease_id)) & (lines["type"] == "MR_BALANCE")]
+            prev = (pd.Timestamp(d) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+            keys = sorted({(str(e), "" if u is None or str(u) in ("nan", "None") else str(u))
+                           for e, u in zip(ll["event_id"], ll["unit_id"])})
+            for e, u in keys:
+                b = R.balance_at(lines, lease_id, e, u, prev, t["MR_Ledger"])
+                if b is None:
+                    continue
+                entered = any(_txt_id(r.get("Event_ID")) == e and _txt_id(r.get("Unit_ID")) in (u, "")
+                              and str(r.get("As_Of_Date") or "")[:10] <= d for r in mine)
+                balances.append({"event_id": e, "unit_id": u or None, "label": L.rate_label(e, u or None, pos), "date": d,
+                                 "balance": round(b, 2), "entered": entered,
+                                 "text": (f"{L.rate_label(e, u or None, pos)}: {R.money(b)} on {nice(d)}"
+                                          + ("" if entered or abs(b) < 0.005 else " — becomes 0 unless entered"))})
+    use = body.get("use_as_opening") in (True, "true", "yes", 1)
+    ups = {"Leases": [{**{k: v for k, v in lease.items() if not k.startswith("_")}, "Record_From": d}]}
+    written = []
+    if use and d:
+        cur = lease.get("Currency")
+        for b in balances:
+            if not b["entered"] and abs(b["balance"]) >= 0.005:
+                ups.setdefault("MR_Opening_Balances", []).append(
+                    {"Lease_ID": lease.get("Lease_ID"), "Event_ID": b["event_id"], "Unit_ID": b["unit_id"], "As_Of_Date": d,
+                     "Balance": b["balance"], "Currency": cur, "Notes": f"Balance at Record from {nice(d)}"})
+                written.append(b)
+    dry = bool(body.get("dry_run"))
+    out = _run(st.apply_rows, ctx, ups, None, "record from", dry)
+    res = {**out, "ok": True, "dry_run": dry, "record_from": d, "balances": balances, "balances_before": before,
+           "opening_written": written, "text": f"Recorded from {nice(d)}" if d else "Recorded from delivery"}
+    return res if dry else _after_edit(ctx, res, reload)
 
 
 # ───────────────────────── EOL ↔ MR by date (plan §3) ─────────────────────────
@@ -2662,6 +2918,9 @@ def db_rates_payment_type(lease_id: str, body: dict = Body(...), reload: bool = 
         raise HTTPException(400, "EOL paid: the amount must be a number.")
     if pd_raw not in (None, "") and _iso(pd_raw) is None:
         raise HTTPException(400, "EOL paid: the date must be a date (YYYY-MM-DD).")
+    mb = str(body.get("mr_balance_at_eol") or "offset_against_eol").strip().lower()
+    if "mr_balance_at_eol" in body and mb not in ("offset_against_eol", "retained_by_lessor"):
+        raise HTTPException(400, 'mr_balance_at_eol must be "offset_against_eol" or "retained_by_lessor".')
     links = []
     for r in evs:
         try:
@@ -2679,6 +2938,8 @@ def db_rates_payment_type(lease_id: str, body: dict = Body(...), reload: bool = 
                 p["eol_to_reserve"] = True
             else:
                 p.pop("eol_to_reserve", None)
+        if "mr_balance_at_eol" in body:
+            p["mr_balance_at_eol"] = mb
         if paid_sent:
             if amt_raw in (None, ""):
                 p.pop("eol_paid_amount", None)
@@ -2691,7 +2952,8 @@ def db_rates_payment_type(lease_id: str, body: dict = Body(...), reload: bool = 
     from fleet_erp.financial.rates_view import rate_window_fields
     f = rate_window_fields(links[0]["row"])
     out.update({"type_change": f["type_change"], "type_change_text": f["type_change_text"],
-                "eol_to_reserve": f["eol_to_reserve"], "eol_paid": f["eol_paid"]})
+                "eol_to_reserve": f["eol_to_reserve"], "eol_paid": f["eol_paid"],
+                "mr_balance_at_eol": f["mr_balance_at_eol"]})
     return _after_edit(ctx, out, reload)
 
 
@@ -2755,8 +3017,10 @@ def db_replace_unit(lease_id: str, body: dict = Body(...), reload: bool = True):
     """Replace engine / APU (Overview). Body: {position LH | RH | APU, old_unit?, new_unit, date (installation),
     removal_date? (default the day before), removed_tsn?, removed_csn?, installed_tsn?, installed_csn?, notes?,
     rate_mode "same" | "new", new_rate? (the Rates form: {event_id?, tables, links}, or a list of them),
+    delivery_condition? (an EOL rate's condition of the installed unit; default the removed unit's),
     opening_balance? {amount, date?, event_id?} (or a list), carry_balance? bool | [event_ids] (default false),
-    carry_amounts? {event_id: amount}, close_balance? {amount, date?, event_id?} (or a list), dry_run?}.
+    carry_amounts? {event_id: amount} (default the whole balance), close_balance? {amount? (default the whole
+    balance at removal), date?, event_id?, kind "paid" | "kept"} (or a list), dry_run?}.
     ONE change: Unit_Movements (removal + installation), Fleet position (when the date is today or earlier),
     Components, Lease_Events (old rate ends on the removal date, new rate from the installation date),
     Rate_History / Rate_Tables of a new rate, balances (MR_Opening_Balances / MR_Ledger).
@@ -2778,17 +3042,18 @@ def db_replace_unit(lease_id: str, body: dict = Body(...), reload: bool = True):
            for r in s["rates"] if r.get("old_label")}
     manual = body.get("carry_amounts") or {}
     try:
-        carry = {e: (float(str(manual[e]).replace(",", "")) if e in manual else bal.get(e)) for e in plan["carry_events"]}
-    except ValueError:
+        typed = {e: float(str(manual[e]).replace(",", "")) for e in plan["carry_events"] if manual.get(e) not in (None, "")}
+    except (ValueError, AttributeError):
         raise HTTPException(400, "carry_amounts: each amount must be a number.")
     try:
-        R.add_carry(plan, carry)
+        R.add_carry(plan, bal, typed)
+        R.add_close(plan, bal)
     except ValueError as e:
         raise HTTPException(400, str(e))
     closed = {c["event_id"] for c in s["close_balance"]}
     for r in s["rates"]:
         e = r["event_id"]
-        if r.get("old_label") and e not in plan["carry_events"] and e not in closed:
+        if r.get("old_label") and r.get("payment_type") != "EOL" and e not in plan["carry_events"] and e not in closed:
             s["balances_stay"].append({"event_id": e, "label": r["old_label"], "unit_id": s["old_unit"], "amount": bal.get(e)})
     planned = _planned(t, plan["upserts"], plan["deletes"])
     added, updated = components_changes(planned)
@@ -2804,9 +3069,11 @@ def db_replace_unit(lease_id: str, body: dict = Body(...), reload: bool = True):
 
 @router.post("/db/reserves/{lease_id}/carry")
 def db_reserves_carry(lease_id: str, body: dict = Body(...), reload: bool = True):
-    """Carry balance to… (Reserves & claims, on a balance line): {event_id, from_unit, to_unit, date, amount?,
-    dry_run?} → the from-unit's balance at the close of the date moves to the to-unit (from 0, to its own
-    balance + the amount; two MR_Opening_Balances rows, one change). Both must be rates of the lease."""
+    """Carry balance to… (Reserves & claims, on a balance line): {event_id, from_unit, to_unit, date, amount?
+    (default the from-unit's whole balance at the close of the date), dry_run?} → a Transfer pair in MR_Ledger
+    (−amount on the from-unit, +amount on the to-unit, Reference CARRY-…; no cash; one change). The from-unit
+    keeps its balance − the amount (never forced to 0); more than its balance is refused. Both must be rates
+    of the lease and the date inside both units' dates on it."""
     from fleet_erp.financial import replacement as R
     ctx = _ctx()
     e, fu, tu = _txt_id(body.get("event_id")), _txt_id(body.get("from_unit")), _txt_id(body.get("to_unit"))
@@ -2817,7 +3084,7 @@ def db_reserves_carry(lease_id: str, body: dict = Body(...), reload: bool = True
         raise HTTPException(400, "event_id, from_unit and to_unit are required.")
     if fu == tu:
         raise HTTPException(400, "Pick another unit to carry the balance to.")
-    t = _tables(ctx, ("Leases", "Lease_Events", "Fleet", "Components", "Events", "Unit_Movements"))
+    t = _tables(ctx, ("Leases", "Lease_Events", "Fleet", "Components", "Events", "Unit_Movements", "MR_Ledger"))
     lease = R.lease_row(t, lease_id)
     if lease is None:
         raise HTTPException(404, f"Lease {lease_id} not found.")
@@ -2825,47 +3092,135 @@ def db_reserves_carry(lease_id: str, body: dict = Body(...), reload: bool = True
         err = R.check_rate_key(lease_id, e, u, t, "balance")
         if err:
             raise HTTPException(400, err)
+    err = R.check_window(lease_id, e, fu, d, t, "carry") or R.check_window(lease_id, e, tu, d, t, "carry", receiving=True)
+    if err:
+        raise HTTPException(400, err)
     lines = _forecast_lines(ctx)
+    bal = R.balance_at(lines, lease_id, e, fu, d, t.get("MR_Ledger"))
     if body.get("amount") not in (None, ""):
         try:
             amount = float(str(body["amount"]).replace(",", ""))
         except ValueError:
             raise HTTPException(400, "amount must be a number.")
+        if amount <= 0:
+            raise HTTPException(400, "amount must be more than 0.")
     else:
-        amount = R.balance_at(lines, lease_id, e, fu, d)
+        amount = bal
     if amount is None:
         raise HTTPException(400, f"The {e} balance of {fu} on {R.nice(d)} is not known — open the database (or type the amount).")
     if abs(amount) < 0.005:
         raise HTTPException(400, f"Nothing to carry: the {e} balance of {fu} on {R.nice(d)} is 0.00.")
-    to_bal = R.balance_at(lines, lease_id, e, tu, d) or 0.0
+    if bal is not None and amount > bal + 0.005:
+        raise HTTPException(400, f"{R.money(amount)} is more than the {e} balance of {fu} on {R.nice(d)} ({R.money(bal)}).")
+    to_bal = R.balance_at(lines, lease_id, e, tu, d, t.get("MR_Ledger")) or 0.0
     cur = next((r.get("Currency") for r in t["Lease_Events"] if _txt_id(r.get("Lease_ID")) == _txt_id(lease_id)
                 and _txt_id(r.get("Event_ID")) == e and r.get("Currency")), None) or lease.get("Currency")
-    rows = R.carry_rows(lease_id, e, fu, tu, d, amount, to_bal, cur)
+    rows = R.transfer_rows(lease_id, e, fu, tu, d, amount, cur)
     dry = bool(body.get("dry_run"))
-    out = _run(get_store().apply_rows, ctx, {"MR_Opening_Balances": rows}, None, "carry balance", dry)
+    out = _run(get_store().apply_rows, ctx, {"MR_Ledger": rows}, None, "carry balance", dry)
     summary = {"event_id": e, "from_unit": fu, "to_unit": tu, "date": d, "amount": round(amount, 2),
+               "from_balance_before": round(bal, 2) if bal is not None else None,
+               "from_balance_after": round(bal - amount, 2) if bal is not None else None,
                "to_balance_before": round(to_bal, 2), "to_balance_after": round(to_bal + amount, 2),
+               "reference": rows[0]["Reference"],
                "text": f"{R.money(amount)} from {fu} → {tu} on {R.nice(d)}"}
     res = {"ok": True, "dry_run": dry, "summary": summary, "changes": out.get("changes", []), "report": out.get("report", [])}
+    return res if dry else _after_edit(ctx, res, reload)
+
+
+@router.post("/db/assets")
+def db_assets(body: dict = Body(...), reload: bool = True):
+    """Add an asset (Lease Manager → one guided form; financial/assets.py has the body). Aircraft: {aircraft
+    {tail, msn?, type?, family?, delivery?, manufacture_date?, owner?, operator?}, units [{position, serial,
+    type?, thrust?, tsn?, csn?, installed?, status?}]}; spare engine / APU: {spare {serial, kind?, type?,
+    thrust?, manufacture_date?, owner?, location {kind ground | installed | shop | leased_out, …}, status
+    {tsn, csn, as_of, last_sv {event, date, tsn, csn}, llp_limiting_remaining?, apu_hours?, apu_cycles?}}}.
+    dry_run? → nothing written. ONE change: Fleet + Components (type from the Thrust map when blank) +
+    Unit_Movements (refused when a unit is fitted elsewhere on overlapping dates) + Unit_Status (the status
+    entered). → {ok, dry_run, summary {kind, tail, units, status_rows, texts}, still_needed [{code, text, tab,
+    unit?}], changes, report}."""
+    from fleet_erp.financial import assets as A
+    ctx = _ctx()
+    t = _tables(ctx, ("Fleet", "Components", "Unit_Movements", "Events", "Thrust_Map", "LLP_Registry", "Unit_Status"))
+    try:
+        plan = A.plan_assets(body, t)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    ups = plan["upserts"]
+    planned = _planned(t, ups, {}, only={"Fleet", "Components", "Unit_Movements", "Thrust_Map", "Events"})
+    added, updated = components_changes(planned)
+    mine = {str(r.get("Component_ID")).upper(): i for i, r in enumerate(ups.get("Components", []))}
+    for r in added + updated:
+        i = mine.get(str(r.get("Component_ID")).upper())
+        if i is None:
+            ups.setdefault("Components", []).append(r)
+        else:
+            ups["Components"][i] = {**ups["Components"][i], **{k: v for k, v in r.items()
+                                                               if k in ("Unit_Type", "Unit_Kind") and v}}
+    types = {str(r.get("Component_ID")): r.get("Unit_Type") for r in ups.get("Components", [])}
+    for u in plan["summary"]["units"]:
+        u["type"] = u.get("type") or types.get(u["serial"]) or None
+    dry = bool(body.get("dry_run"))
+    out = _run(get_store().apply_rows, ctx, ups, None, "add asset", dry)
+    res = {"ok": True, "dry_run": dry, "summary": plan["summary"], "still_needed": plan["still_needed"],
+           "changes": out.get("changes", []), "report": out.get("report", [])}
     return res if dry else _after_edit(ctx, res, reload)
 
 
 _RATE_KEYED = {"mr_opening_balances": "balance", "mr_ledger": "entry"}
 
 
-def _check_balance_row(ctx, sheet: str, row) -> None:
+def _check_balance_row(ctx, sheet: str, row) -> list[str]:
     """A balance (MR_Opening_Balances) or claim / ledger row (MR_Ledger) entered in the app must name one of
-    the lease's rates (plan §1): 400 with the rates it can go to."""
+    the lease's rates (plan §1): 400 with the rates it can go to. A claim / closed balance / transfer must be
+    dated inside the unit's dates on the lease (400). Returns warnings: a row dated before the lease's
+    Record from."""
     what = _RATE_KEYED.get(str(sheet).strip().lower())
     if not what or not isinstance(row, dict) or "Event_ID" not in row or not _txt_id(row.get("Lease_ID")):
-        return
+        return []
     from fleet_erp.financial import replacement as R
+    from fleet_erp.financial.loader import ledger_type
+    typ = ledger_type(row.get("Type")) if what == "entry" else ""
     if what == "entry":
-        what = "claim" if str(row.get("Type") or "").strip().lower() == "claim" else "ledger entry"
+        what = {"CLAIM": "claim", "CLOSE_PAID": "closed balance", "CLOSE_KEPT": "closed balance",
+                "TRANSFER": "carry"}.get(typ, "ledger entry")
     t = _tables(ctx, ("Leases", "Lease_Events", "Fleet", "Components", "Events", "Unit_Movements"))
-    if R.lease_row(t, _txt_id(row.get("Lease_ID"))) is None:
-        return                       # not a lease of the database (a raw sheet edit): nothing to tie it to
-    err = R.check_rate_key(_txt_id(row.get("Lease_ID")), row.get("Event_ID"), row.get("Unit_ID"), t, what)
+    lid = _txt_id(row.get("Lease_ID"))
+    lease = R.lease_row(t, lid)
+    if lease is None:
+        return []                    # not a lease of the database (a raw sheet edit): nothing to tie it to
+    err = R.check_rate_key(lid, row.get("Event_ID"), row.get("Unit_ID"), t, what)
+    if err:
+        raise HTTPException(400, err)
+    d = _iso(row.get("Date") if sheet.strip().lower() == "mr_ledger" else row.get("As_Of_Date"))
+    if typ in ("CLAIM", "CLOSE_PAID", "CLOSE_KEPT", "TRANSFER") and d:
+        err = R.check_window(lid, row.get("Event_ID"), _txt_id(row.get("Unit_ID")), d, t, what,
+                             receiving=typ == "TRANSFER" and _num_ok(row.get("Amount")) and float(row.get("Amount") or 0) > 0)
+        if err:
+            raise HTTPException(400, err)
+    rf = _iso(lease.get("Record_From"))
+    warn = []
+    if rf and d and d < rf:
+        if what == "balance":
+            warn.append(f"Dated before Record from ({R.nice(rf)}): it is used as the opening balance on {R.nice(rf)}.")
+        else:
+            warn.append(f"Dated before Record from ({R.nice(rf)}): this {what} is not recorded.")
+    return warn
+
+
+def _check_movement_row(ctx, sheet: str, row, key=None) -> None:
+    """A Unit_Movements row: the unit cannot be fitted elsewhere on overlapping dates; TSN / CSN at removal not
+    below TSN / CSN at installation (400)."""
+    if str(sheet).strip().lower() != "unit_movements" or not isinstance(row, dict):
+        return
+    from fleet_erp.financial import assets as A
+    rows = _tables(ctx, ("Unit_Movements",))["Unit_Movements"]
+    if isinstance(key, dict):
+        k = (_txt_id(key.get("Unit_ID")), _iso(key.get("Installed_Date")))
+        rows = [r for r in rows if (_txt_id(r.get("Unit_ID")), _iso(r.get("Installed_Date"))) != k]
+    k = (_txt_id(row.get("Unit_ID")), _iso(row.get("Installed_Date")))
+    rows = [r for r in rows if (_txt_id(r.get("Unit_ID")), _iso(r.get("Installed_Date"))) != k]
+    err = A.movement_error(row, rows)
     if err:
         raise HTTPException(400, err)
 

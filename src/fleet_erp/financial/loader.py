@@ -62,7 +62,20 @@ DATE_COLUMNS = {"Manufacture_Date", "Delivery_Date", "Redelivery_Date", "Rent_Es
                 "Escalation_Date", "Adjustment_Date", "Period_Start", "Period_End", "Effective_From",
                 "As_Of_Date", "Date", "Start_Date", "End_Date", "Installed_Date", "Removed_Date",
                 "Record_From", "Charge_From_Date", "Rate_End_Date"}
-LEDGER_TYPES = ("ACCRUAL", "PAYMENT", "CLAIM", "REIMBURSEMENT", "ADJUSTMENT")
+LEDGER_TYPES = ("ACCRUAL", "PAYMENT", "CLAIM", "REIMBURSEMENT", "ADJUSTMENT", "TRANSFER", "CLOSE_PAID", "CLOSE_KEPT")
+# MR_Ledger Type as typed → LEDGER_TYPES. Transfer = a balance moved between two reserves (a pair −X / +X,
+# Reference CARRY-…; no cash). Close paid / Close kept = a balance closed: paid to the airline (cash) or
+# kept by the lessor (no cash) — never a claim.
+_LEDGER_ALIASES = {"BALANCE_CLOSED_PAID": "CLOSE_PAID", "CLOSED_PAID": "CLOSE_PAID", "BALANCE_CLOSED_KEPT": "CLOSE_KEPT",
+                   "CLOSED_KEPT": "CLOSE_KEPT", "CARRY": "TRANSFER"}
+NON_CASH_LEDGER = ("TRANSFER", "CLOSE_KEPT")
+
+
+def ledger_type(v) -> str:
+    """MR_Ledger Type → one of LEDGER_TYPES ("" when blank, else the normalised text)."""
+    import re as _re
+    t = _re.sub(r"[^A-Z]+", "_", str(v or "").upper()).strip("_")
+    return _LEDGER_ALIASES.get(t, t)
 INVOICE_LINE_TYPES = ("RENT", "MR", "EOL", "ADJUSTMENT", "OTHER")
 
 
@@ -510,6 +523,9 @@ def _rate_window(lev: dict, r: dict, params: dict, issues, where: str) -> None:
     lev["eol_to_reserve"] = _yes_param(params.get("eol_to_reserve"))
     amt, pd_ = _n(params.get("eol_paid_amount")), _d(params.get("eol_paid_date"))
     lev["eol_paid"] = {"amount": amt, "date": pd_} if amt is not None and pd_ is not None else None
+    # MR → EOL: what happens to the MR balance at redelivery (Params mr_balance_at_eol)
+    mb = _s(params.get("mr_balance_at_eol")).lower()
+    lev["mr_balance_at_eol"] = mb if mb in ("retained_by_lessor", "offset_against_eol") else "offset_against_eol"
 
 
 def _load_history(fm: FinanceModel, ds, lease_ids: set) -> None:
@@ -531,8 +547,13 @@ def _load_history(fm: FinanceModel, ds, lease_ids: set) -> None:
             issues.append(("WARNING", f"{where}: needs a Rate or a Rate_Table_ID — skipped."))
             continue
         if tid and tid not in fm.rate_tables:
-            issues.append(("WARNING", f"{where}: Rate_Table_ID '{tid}' not found in Rate_Tables — skipped."))
-            continue
+            if rate is None:
+                issues.append(("WARNING", f"{where}: Rate_Table_ID '{tid}' not found in Rate_Tables — skipped."))
+                continue
+            # the rate entered still counts (e.g. the rate charged under an annual adjustment)
+            issues.append(("WARNING", f"{where}: Rate_Table_ID '{tid}' not found in Rate_Tables — the Rate "
+                                      f"{rate:,.2f} is used."))
+            tid = ""
         base_row = {
             "lease_id": lid, "event_id": eid, "unit_id": _s(r.get("Unit_ID")), "effective_from": eff,
             "period_no": _int(r.get("Period_No")),
@@ -573,14 +594,14 @@ def _load_history(fm: FinanceModel, ds, lease_ids: set) -> None:
         if not lid and not eid and all(_blank(v) for v in r.values()):
             continue
         d, amt = _d(r.get("Date")), _n(r.get("Amount"))
-        typ = _s(r.get("Type")).upper()
+        typ = ledger_type(_s(r.get("Type")))
         if lid not in lease_ids or not eid or d is None or amt is None:
             issues.append(("WARNING", f"MR_Ledger row {i} ({lid}/{eid}): needs a known Lease_ID, Event_ID, "
                                       "Date and Amount — skipped."))
             continue
         if typ not in LEDGER_TYPES:
             issues.append(("WARNING", f"MR_Ledger row {i}: Type must be one of Accrual / Payment / Claim / "
-                                      "Reimbursement / Adjustment — skipped."))
+                                      "Reimbursement / Adjustment / Transfer / Close paid / Close kept — skipped."))
             continue
         fm.ledger.append({"lease_id": lid, "event_id": eid, "unit_id": _s(r.get("Unit_ID")), "date": d,
                           "type": typ, "reference": _s(r.get("Reference")), "amount": amt,

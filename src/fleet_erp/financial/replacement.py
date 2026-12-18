@@ -12,9 +12,12 @@ Rules
   covers now, the installed one): balances never move to another unit by themselves.
 * A unit that comes back to the lease takes its own rate and balance again (the days it was away are
   ``paused``).
-* Balances: by default the removed unit's balance stays with it (claimable). ``carry`` moves it to the
-  installed unit on the date (two MR_Opening_Balances rows: 0 for the removed unit, the amount for the
-  installed one); ``close`` pays it out (one MR_Ledger Claim, the cash line) and leaves 0;
+* Balances: by default the removed unit's balance stays with it (claimable). ``carry`` moves all of it or
+  part of it to the installed unit on the removal date: a Transfer pair in MR_Ledger (−X on the removed
+  unit, +X on the installed one, Reference ``CARRY-<from>-<to>-<date>``; no cash), so the reserve stays
+  MR paid − claims ± transfers when utilisation changes later; the removed unit keeps balance − X.
+  ``close`` closes all of it (default) or part of it: one MR_Ledger "Close paid" (the lessor pays the
+  airline, cash) or "Close kept" (kept by the lessor, no cash) row — the rest stays with the removed unit.
   ``opening`` = an entered opening balance of the installed unit.
 """
 from __future__ import annotations
@@ -94,7 +97,7 @@ def rate_keys(lease_id: str, t: dict) -> list[dict]:
     event / unit), and the units an all-units row covers (now, or installed on the asset at some time)."""
     lease = lease_row(t, lease_id)
     rows = [r for r in t.get("Lease_Events") or [] if _same_lease(r, lease_id)]
-    pos = L.positions(t.get("Fleet") or [], t.get("Components") or [])
+    pos = L.positions(t.get("Fleet") or [], t.get("Components") or [], t.get("Unit_Movements") or [])
     out, seen = [], set()
 
     def add(e, u, lab):
@@ -138,8 +141,63 @@ def check_rate_key(lease_id: str, event_id, unit_id, t: dict, what: str = "balan
     name = f"{e}{' ' + u if u else ''}"
     if not keys:
         return f"Lease {lease_id} has no rate yet — add the rate first, then its {what}."
-    labels = ", ".join(dict.fromkeys(k["label"] for k in keys))
-    return f"{name} is not a rate of lease {lease_id}. Pick one of its rates: {labels}."
+    return f"{name} is not a rate of lease {lease_id}. Pick one of its rates: {rates_list(keys)}."
+
+
+def rates_list(keys: list[dict]) -> str:
+    """The rates a balance can go to, each named once: one label per unit (an all-units rate is listed by
+    the units it covers, not as one more combined label)."""
+    per_unit = {k["event_id"] for k in keys if k["unit_id"]}
+    labels = [k["label"] for k in keys if k["unit_id"] or k["event_id"] not in per_unit]
+    return ", ".join(dict.fromkeys(labels))
+
+
+# ───────────────────────── a unit's dates on the lease ─────────────────────────
+
+def _rows_of_rate(lease_id: str, event_id: str, unit_id: str, t: dict) -> list[dict]:
+    rows = [r for r in t.get("Lease_Events") or [] if _same_lease(r, lease_id) and txt(r.get("Event_ID")) == txt(event_id)]
+    own = [r for r in rows if txt(r.get("Unit_ID")) == txt(unit_id)]
+    return own or [r for r in rows if not txt(r.get("Unit_ID"))]
+
+
+def unit_window(lease_id: str, event_id: str, unit_id: str, t: dict) -> dict | None:
+    """{start, rate_end, lease_end} (YYYY-MM-DD or None) of a unit's rate on the lease: charged from
+    Charge_From_Date (else Rate_Start_Date, else delivery) to Rate_End_Date (else redelivery). None when the
+    lease or the rate is unknown."""
+    lease = lease_row(t, lease_id)
+    rows = _rows_of_rate(lease_id, event_id, unit_id, t)
+    if lease is None or not rows:
+        return None
+    dl, rl = day(lease.get("Delivery_Date")), day(lease.get("Redelivery_Date"))
+    starts = [day(r.get("Charge_From_Date")) or day(r.get("Rate_Start_Date")) or dl for r in rows]
+    starts = [x for x in starts if x]
+    ends = [day(r.get("Rate_End_Date")) for r in rows]
+    end = None if any(e is None for e in ends) else max(ends)
+    st = min(starts) if starts else dl
+    if st and dl and st < dl:
+        st = dl
+    return {"start": st, "rate_end": end or rl, "lease_end": rl}
+
+
+def check_window(lease_id: str, event_id: str, unit_id: str, date, t: dict, what: str = "claim",
+                 receiving: bool = False) -> str | None:
+    """None when ``date`` is inside the unit's dates on the lease, else the text to show (400). A claim / a
+    balance leaving a unit: from the day its rate starts to redelivery (the balance stays claimable after
+    the rate ends). A balance carried TO a unit (``receiving``): from the day before its rate starts (the
+    removal date of the unit it replaces) to the day its rate ends."""
+    d = day(date)
+    w = unit_window(lease_id, event_id, unit_id, t)
+    if d is None or w is None:
+        return None
+    lo, hi = w["start"], (w["rate_end"] if receiving else w["lease_end"])
+    if receiving and lo:
+        lo = (pd.Timestamp(lo) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    if (lo and d < lo) or (hi and d > hi):
+        pos = L.positions(t.get("Fleet") or [], t.get("Components") or [], t.get("Unit_Movements") or [])
+        lab = L.rate_label(event_id, unit_id or None, pos)
+        return (f"{nice(d)} is outside the dates of {lab} on lease {lease_id} "
+                f"({nice(lo) if lo else '?'} to {nice(hi) if hi else '?'}): the {what} cannot be dated there.")
+    return None
 
 
 # ───────────────────────── engine / APU replacement ─────────────────────────
@@ -268,9 +326,30 @@ def plan_replacement(lease_id: str, body: dict, t: dict, today=None) -> dict:
 
     # installations + Fleet
     tsn = lambda k: body.get(k) if body.get(k) not in ("", None) else None   # noqa: E731
+    for k in ("removed_tsn", "removed_csn", "installed_tsn", "installed_csn"):
+        if tsn(k) is not None:
+            try:
+                float(str(tsn(k)).replace(",", ""))
+            except ValueError:
+                raise ValueError(f"{k} must be a number.")
     if mv is not None:
+        for col, k, w in (("Installed_TSN", "removed_tsn", "TSN"), ("Installed_CSN", "removed_csn", "CSN")):
+            at_inst = mv.get(col)
+            if tsn(k) is not None and at_inst not in (None, "") and not (isinstance(at_inst, float) and at_inst != at_inst):
+                try:
+                    lo, hi = float(at_inst), float(str(tsn(k)).replace(",", ""))
+                except (TypeError, ValueError):
+                    continue
+                if hi < lo:
+                    raise ValueError(f"{w} at removal ({hi:,.0f}) is below {w} at installation ({lo:,.0f}).")
         add("Unit_Movements", {**_clean(mv), "Removed_Date": rem, "Removed_TSN": tsn("removed_tsn"),
                                "Removed_CSN": tsn("removed_csn")})
+    else:
+        # no installation row for the removed unit: write it (installed on an unknown date → the lease delivery)
+        since = dlv or rem
+        add("Unit_Movements", {"Unit_ID": old, "Tail": tail, "Position": pos, "Installed_Date": since,
+                               "Removed_Date": rem, "Removed_TSN": tsn("removed_tsn"), "Removed_CSN": tsn("removed_csn"),
+                               "Notes": "Installation date not known: taken as the lease delivery"})
     add("Unit_Movements", {"Unit_ID": new, "Tail": tail, "Position": txt((mv or {}).get("Position")) or pos,
                            "Installed_Date": inst, "Removed_Date": None, "Installed_TSN": tsn("installed_tsn"),
                            "Installed_CSN": tsn("installed_csn"), "Notes": txt(body.get("notes")) or None})
@@ -281,7 +360,7 @@ def plan_replacement(lease_id: str, body: dict, t: dict, today=None) -> dict:
     # rates
     all_le = [r for r in t.get("Lease_Events") or [] if _same_lease(r, lease_id)]
     all_rh = [r for r in t.get("Rate_History") or [] if _same_lease(r, lease_id)]
-    pos_map = L.positions(t.get("Fleet") or [], t.get("Components") or [])
+    pos_map = L.positions(t.get("Fleet") or [], t.get("Components") or [], t.get("Unit_Movements") or [])
     pos_map.setdefault(new, pos)
     pos_map.setdefault(old, pos)
     olds = unit_rates(lease_id, old, pos, t)
@@ -304,8 +383,9 @@ def plan_replacement(lease_id: str, body: dict, t: dict, today=None) -> dict:
         x = by_event.get(e)
         lab_old = L.rate_label(e, old, pos_map)
         lab_new = L.rate_label(e, new, pos_map)
+        ptype = txt(((x or {}).get("rows") or [{}])[0].get("Payment_Type") or "MR").upper() if x else "MR"
         info = {"event_id": e, "old_label": lab_old if x else None, "new_label": lab_new, "old_end": rem if x else None,
-                "new_from": inst, "mode": "new" if e in new_by_event else "same"}
+                "new_from": inst, "mode": "new" if e in new_by_event else "same", "payment_type": ptype}
         if x is not None:
             info["old_rate"] = _rate_text(x["rows"][0])
             if x["all_units"]:
@@ -384,14 +464,24 @@ def plan_replacement(lease_id: str, body: dict, t: dict, today=None) -> dict:
                     add("Rate_Tables", {**dict(tr), "Rate_Table_ID": tid})
             info["new_rate"] = _rate_text(new_unit_rows[-1])
         else:
+            dc_new = body.get("delivery_condition")
+            if dc_new not in (None, ""):
+                try:
+                    dc_new = float(str(dc_new).replace(",", ""))
+                except ValueError:
+                    raise ValueError("delivery_condition must be a number.")
             for r in x["rows"]:
                 p = _params(r.get("Params"))
                 for k in ("paused", "eol_paid_amount", "eol_paid_date"):
                     p.pop(k, None)
                 row = {**_clean(r), "Unit_ID": new, "Charge_From_Date": inst, "Rate_End_Date": None,
                        "Params": json.dumps(p) if p else None}
+                if ptype == "EOL" and dc_new not in (None, ""):
+                    row["Delivery_Condition"] = dc_new          # the installed unit's own condition (default: the old one's)
                 add("Lease_Events", row)
                 new_unit_rows.append(row)
+            if ptype == "EOL":
+                info["delivery_condition"] = next((r.get("Delivery_Condition") for r in new_unit_rows[-len(x["rows"]):]), None)
             for h in src_rh:
                 add("Rate_History", {**_clean(h), "Unit_ID": new})
             info["new_rate"] = info.get("old_rate")
@@ -427,10 +517,12 @@ def plan_replacement(lease_id: str, body: dict, t: dict, today=None) -> dict:
                                     "Balance": a, "Currency": currency(e), "Notes": f"Opening balance of {new} at installation"})
         opening.append({"event_id": e, "amount": a, "date": d})
     cb = body.get("carry_balance", False)
+    mr_old = [e for e in old_events if (by_event[e]["rows"][0].get("Payment_Type") or "MR").upper() != "EOL"
+              or _params(by_event[e]["rows"][0].get("Params")).get("type_change_to")]
     if isinstance(cb, list):
         carry_events = [pick({"event_id": x}, old_events, "Carry") for x in cb]
     elif cb in (True, "true", "yes", "Yes", 1):
-        carry_events = [e for e in old_events if e in new_events]
+        carry_events = [e for e in mr_old if e in new_events]
         if not carry_events:
             raise ValueError(f"Carry: {new} has none of {old}'s rates.")
     else:
@@ -446,45 +538,106 @@ def plan_replacement(lease_id: str, body: dict, t: dict, today=None) -> dict:
         if e in carry_events:
             raise ValueError(f"Carry {old}'s {e} balance or close it, not both.")
         d = day(item.get("date")) or rem
-        a = amount(item, "Close balance")
-        if a < 0:
-            raise ValueError("Close balance: the amount paid out cannot be negative.")
-        add("MR_Ledger", {"Lease_ID": lease_id, "Event_ID": e, "Unit_ID": old, "Date": d, "Type": "Claim",
-                          "Reference": f"CLOSE-{old}-{d}", "Amount": a, "Currency": currency(e),
-                          "Notes": f"Balance of {old} closed at the replacement"})
-        add("MR_Opening_Balances", {"Lease_ID": lease_id, "Event_ID": e, "Unit_ID": old, "As_Of_Date": d, "Balance": 0,
-                                    "Currency": currency(e), "Notes": f"Balance of {old} closed ({money(a)} paid on {nice(d)})"})
-        close.append({"event_id": e, "amount": a, "date": d})
+        a = None if item.get("amount") in (None, "") else amount(item, "Close balance")
+        if a is not None and a < 0:
+            raise ValueError("Close balance: the amount cannot be negative.")
+        kind = txt(item.get("kind") or "paid").lower()
+        if kind not in CLOSE_KINDS:
+            raise ValueError('Close balance: kind must be "paid" (paid to the airline) or "kept" (kept by the lessor).')
+        err = check_window(lease_id, e, old, d, t, "closing")
+        if err:
+            raise ValueError(err)
+        close.append({"event_id": e, "amount": a, "date": d, "kind": kind})
 
     summary = {"lease_id": lease_id, "tail": tail, "position": pos, "old_unit": old, "new_unit": new,
                "removal_date": rem, "date": inst,
                "removed_tsn": tsn("removed_tsn"), "removed_csn": tsn("removed_csn"),
                "installed_tsn": tsn("installed_tsn"), "installed_csn": tsn("installed_csn"),
                "rate_mode": mode, "rates": rates_out, "opening_balance": opening, "carry_balance": bool(carry_events),
-               "carry": [], "close_balance": close, "balances_stay": [], "fleet_updated": fleet_now}
-    return {"upserts": ups, "deletes": dels, "summary": summary, "carry_events": carry_events,
+               "carry": [], "close_balance": [], "balances_stay": [], "fleet_updated": fleet_now}
+    return {"upserts": ups, "deletes": dels, "summary": summary, "carry_events": carry_events, "close_items": close,
             "context": {"currency": {e: currency(e) for e in set(old_events) | set(new_events)}}}
 
 
-def add_carry(plan: dict, balances: dict[str, float]) -> None:
-    """Rows of the carry, once the removed unit's balances at the removal date are known
-    ({event_id: amount}): 0 for the removed unit, the amount for the installed one (both at the close of the
-    removal date)."""
+CLOSE_KINDS = ("paid", "kept")
+CLOSE_TYPE = {"paid": "Close paid", "kept": "Close kept"}
+
+
+def transfer_rows(lease_id: str, event_id: str, from_unit: str, to_unit: str, date, amount: float, currency,
+                  when_text: str | None = None) -> list[dict]:
+    """A balance moved between two reserves: a Transfer pair in MR_Ledger (−X from, +X to; no cash), Reference
+    CARRY-<from>-<to>-<date>. The reserves stay MR paid − claims ± transfers when utilisation changes."""
+    d = day(date)
+    ref = f"CARRY-{from_unit}-{to_unit}-{d}"
+    a = round(float(amount), 2)
+    w = when_text or nice(d)
+    return [{"Lease_ID": lease_id, "Event_ID": event_id, "Unit_ID": from_unit or None, "Date": d, "Type": "Transfer",
+             "Reference": ref, "Amount": -a, "Currency": currency, "Notes": f"Carried to {to_unit} on {w}"},
+            {"Lease_ID": lease_id, "Event_ID": event_id, "Unit_ID": to_unit or None, "Date": d, "Type": "Transfer",
+             "Reference": ref, "Amount": a, "Currency": currency, "Notes": f"Carried from {from_unit} on {w}"}]
+
+
+def close_text(kind: str, amount: float, date) -> str:
+    """Who pays: "Lessor pays airline 400,000.00 on 14 Mar 2026" / "Lessor keeps 400,000.00 on 14 Mar 2026 (no cash)"."""
+    return (f"Lessor pays airline {money(amount)} on {nice(date)}" if kind == "paid"
+            else f"Lessor keeps {money(amount)} on {nice(date)} (no cash)")
+
+
+def add_carry(plan: dict, balances: dict[str, float], amounts: dict | None = None) -> None:
+    """Rows of the carry, once the removed unit's balances at the removal date are known ({event_id: amount}):
+    the whole balance (default) or the amount typed (``amounts``) moves to the installed unit on the removal
+    date (a Transfer pair); the removed unit keeps the rest. More than the balance is refused."""
     s = plan["summary"]
     for e in plan["carry_events"]:
-        a = balances.get(e)
-        if a is None:
+        bal = balances.get(e)
+        typed = (amounts or {}).get(e)
+        if bal is None and typed is None:
             raise ValueError(f"The {e} balance of {s['old_unit']} on {nice(s['removal_date'])} is not known — "
                              "open the database (or type the amount).")
+        a = float(typed) if typed is not None else float(bal)
+        if a <= 0:
+            raise ValueError(f"Nothing to carry: the {e} amount is {money(a)}.")
+        if bal is not None and a > round(float(bal), 2) + 0.005:
+            raise ValueError(f"Carry: {money(a)} is more than {s['old_unit']}'s {e} balance on "
+                             f"{nice(s['removal_date'])} ({money(bal)}).")
         cur = plan["context"]["currency"].get(e)
-        plan["upserts"].setdefault("MR_Opening_Balances", []).extend([
-            {"Lease_ID": s["lease_id"], "Event_ID": e, "Unit_ID": s["old_unit"], "As_Of_Date": s["removal_date"],
-             "Balance": 0, "Currency": cur, "Notes": f"Carried to {s['new_unit']} on {nice(s['date'])}"},
-            {"Lease_ID": s["lease_id"], "Event_ID": e, "Unit_ID": s["new_unit"], "As_Of_Date": s["removal_date"],
-             "Balance": round(float(a), 2), "Currency": cur, "Notes": f"Carried from {s['old_unit']} on {nice(s['date'])}"}])
-        s["carry"].append({"event_id": e, "amount": round(float(a), 2), "from_unit": s["old_unit"], "to_unit": s["new_unit"],
-                           "date": s["date"],
+        plan["upserts"].setdefault("MR_Ledger", []).extend(
+            transfer_rows(s["lease_id"], e, s["old_unit"], s["new_unit"], s["removal_date"], a, cur, nice(s["date"])))
+        rest = round(float(bal) - a, 2) if bal is not None else None
+        s["carry"].append({"event_id": e, "amount": round(a, 2), "balance": round(float(bal), 2) if bal is not None else None,
+                           "stays": rest, "from_unit": s["old_unit"], "to_unit": s["new_unit"], "date": s["date"],
                            "text": f"{money(a)} from {s['old_unit']} → {s['new_unit']} on {nice(s['date'])}"})
+
+
+def add_close(plan: dict, balances: dict[str, float]) -> None:
+    """Rows of the closed balances, once the removed unit's balances at the removal date are known: the
+    amount defaults to the whole balance; ONE MR_Ledger row ("Close paid" = cash to the airline, "Close kept"
+    = no cash). Any rest stays with the removed unit (a warning says so); more than the balance is refused."""
+    s = plan["summary"]
+    for c in plan.get("close_items") or []:
+        e, d = c["event_id"], c["date"]
+        bal = balances.get(e)
+        a = c["amount"] if c["amount"] is not None else bal
+        if a is None:
+            raise ValueError(f"Close balance: the {e} balance of {s['old_unit']} on {nice(s['removal_date'])} is not "
+                             "known — type the amount.")
+        a = round(float(a), 2)
+        if a <= 0:
+            raise ValueError(f"Nothing to close: the {e} balance of {s['old_unit']} is {money(a)}.")
+        if bal is not None and a > round(float(bal), 2) + 0.005:
+            raise ValueError(f"Close balance: {money(a)} is more than {s['old_unit']}'s {e} balance on "
+                             f"{nice(s['removal_date'])} ({money(bal)}).")
+        cur = plan["context"]["currency"].get(e)
+        plan["upserts"].setdefault("MR_Ledger", []).append(
+            {"Lease_ID": s["lease_id"], "Event_ID": e, "Unit_ID": s["old_unit"], "Date": d, "Type": CLOSE_TYPE[c["kind"]],
+             "Reference": f"CLOSE-{s['old_unit']}-{d}", "Amount": a, "Currency": cur,
+             "Notes": f"Balance of {s['old_unit']} closed at the replacement"})
+        rest = round(float(bal) - a, 2) if bal is not None else None
+        warn = (f"{money(a)} is not the full balance of {s['old_unit']} ({money(bal)}): {money(rest)} stays with "
+                f"{s['old_unit']}." if rest is not None and abs(rest) >= 0.005 else None)
+        s["close_balance"].append({"event_id": e, "amount": a, "date": d, "kind": c["kind"],
+                                   "balance": round(float(bal), 2) if bal is not None else None, "stays": rest,
+                                   "text": close_text(c["kind"], a, d), "warning": warn})
 
 
 def texts(s: dict) -> list[str]:
@@ -492,7 +645,10 @@ def texts(s: dict) -> list[str]:
     out = [f"{s['old_unit']} off {s['tail']} {s['position']} on {nice(s['removal_date'])}; "
            f"{s['new_unit']} on from {nice(s['date'])}."]
     for r in s["rates"]:
-        if r.get("old_label"):
+        eol = r.get("payment_type") == "EOL"
+        if r.get("old_label") and eol:
+            out.append(f"{r['old_label']}: EOL of {s['old_unit']} settled at removal on {nice(r['old_end'])}.")
+        elif r.get("old_label"):
             out.append(f"{r['old_label']}: rate ends {nice(r['old_end'])}.")
         if r.get("split") and len(r["split"]) > 1:
             out.append(f"The all-units {r['event_id']} rate is now one rate per unit ({', '.join(r['split'])}).")
@@ -500,12 +656,23 @@ def texts(s: dict) -> list[str]:
             out.append(f"{r['new_label']}: its own rate and balance continue from {nice(r['new_from'])}.")
         elif r["mode"] == "new":
             out.append(f"{r['new_label']}: new rate {r.get('new_rate') or ''} from {nice(r['new_from'])}.".replace("  ", " "))
+        elif eol:
+            dc = r.get("delivery_condition")
+            try:
+                dct = f" (delivery condition {float(dc):,.0f})" if dc not in (None, "") else ""
+            except (TypeError, ValueError):
+                dct = ""
+            out.append(f"{r['new_label']}: EOL continues on {s['new_unit']} from {nice(r['new_from'])}{dct}.")
         else:
             out.append(f"{r['new_label']}: same rate as {s['old_unit']} from {nice(r['new_from'])}.")
     for c in s["carry"]:
         out.append(f"Balance carried: {c['text']}.")
+        if c.get("stays") is not None and abs(c["stays"]) >= 0.005:
+            out.append(f"{money(c['stays'])} stays with {s['old_unit']} (claimable).")
     for c in s["close_balance"]:
-        out.append(f"{s['old_unit']} {c['event_id']} balance closed: {money(c['amount'])} paid on {nice(c['date'])}; 0 after.")
+        out.append(f"{s['old_unit']} {c['event_id']} balance closed: {c['text']}.")
+        if c.get("warning"):
+            out.append(c["warning"])
     for b in s["balances_stay"]:
         out.append(f"{b['label']}: {money(b['amount'])} stays with {s['old_unit']} (claimable)." if b.get("amount") is not None
                    else f"{b['label']}: the balance stays with {s['old_unit']} (claimable).")
@@ -520,10 +687,11 @@ def texts(s: dict) -> list[str]:
 
 # ───────────────────────── balances from the forecast ─────────────────────────
 
-def balance_at(lines, lease_id: str, event_id: str, unit_id: str, date) -> float | None:
+def balance_at(lines, lease_id: str, event_id: str, unit_id: str, date, ledger_rows=None) -> float | None:
     """Reserve balance of (lease, event, unit) at the close of ``date`` from the forecast lines: the month's
     end balance when the date is a month end, else the previous month's end + the month's MR (and Gap)
-    share up to the date. None when the forecast has no line of that reserve."""
+    share up to the date + the MR_Ledger rows (``ledger_rows``: transfers, claims, closed balances) of the
+    month dated on or before it. None when the forecast has no line of that reserve."""
     if lines is None or getattr(lines, "empty", True):
         return None
     d = pd.Timestamp(date).normalize()
@@ -541,19 +709,23 @@ def balance_at(lines, lease_id: str, event_id: str, unit_id: str, date) -> float
     prev = bal[bal["_m"] < m]
     b = float(prev.iloc[-1]["amount"]) if not prev.empty else 0.0
     acc = g[(g["type"].isin(["MR_ACCRUAL", "GAP"])) & (mo == m)]["amount"].astype(float).sum()
-    return round(b + float(acc) * d.day / dim, 2)
-
-
-def carry_rows(lease_id: str, event_id: str, from_unit: str, to_unit: str, date, amount: float,
-               to_balance: float, currency) -> list[dict]:
-    """A later carry (Reserves & claims → Carry balance to…): from_unit 0 and to_unit its own balance + the
-    amount, both at the close of the date."""
-    d = day(date)
-    return [{"Lease_ID": lease_id, "Event_ID": event_id, "Unit_ID": from_unit or None, "As_Of_Date": d, "Balance": 0,
-             "Currency": currency, "Notes": f"Carried to {to_unit} on {nice(d)}"},
-            {"Lease_ID": lease_id, "Event_ID": event_id, "Unit_ID": to_unit or None, "As_Of_Date": d,
-             "Balance": round(float(to_balance) + float(amount), 2), "Currency": currency,
-             "Notes": f"{money(amount)} carried from {from_unit} on {nice(d)}"}]
+    moved = 0.0
+    from fleet_erp.financial.loader import ledger_type
+    for r in ledger_rows or []:
+        rd = day(r.get("Date"))
+        if not (_same_lease(r, lease_id) and txt(r.get("Event_ID")) == txt(event_id) and txt(r.get("Unit_ID")) == txt(unit_id)
+                and rd and m.strftime("%Y-%m-%d") <= rd <= d.strftime("%Y-%m-%d")):
+            continue
+        try:
+            a = float(r.get("Amount"))
+        except (TypeError, ValueError):
+            continue
+        typ = ledger_type(r.get("Type"))
+        if typ == "TRANSFER":
+            moved += a
+        elif typ in ("CLAIM", "CLOSE_PAID", "CLOSE_KEPT"):
+            moved -= abs(a)
+    return round(b + float(acc) * d.day / dim + moved, 2)
 
 
 def balance_month_end(lines, lease_id: str, event_id: str, unit_id: str, date) -> float | None:

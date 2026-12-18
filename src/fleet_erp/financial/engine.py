@@ -101,8 +101,11 @@ leave everything above unchanged:
   visit / claim for an event without current status), ``invoices`` (approved Invoice_Lines not yet
   in MR_Ledger are applied as ledger rows), ``detail`` (extra columns DETAIL_COLUMNS).
 * Every line carries period_no, line_type (Rent / MR / EOL / Adjustment / Claim / Payment /
-  Balance), balance_after (MR reserve after the line) and tag (actual / computed /
-  projected: months ≤ As_Of month are computed, later months projected).
+  Balance), balance_after (MR reserve after the line) and tag (actual / history /
+  projected: months ≤ As_Of month are history, later months projected).
+* MR_Ledger Transfer (a pair −X / +X, Reference CARRY-…) moves a balance between two reserves
+  (MR_TRANSFER, no cash); Close paid / Close kept close a balance (BALANCE_CLOSED cash to the airline /
+  BALANCE_KEPT no cash) — neither is MR paid nor a claim.
 
 Plan 2026-12-18 step 1 (docs/finance/unit_replacement_and_payment_type.md):
 * Leases.Record_From: nothing before it (rent, MR, ledger rows, claims, balances); a balance dated on
@@ -141,13 +144,21 @@ DETAIL_COLUMNS = ["flags", "in_shop_days", "visit_id", "estimate_amount", "cf_so
                   "claim_basis"]
 _TYPE_ORDER = {"RENT": 0, "RENT_REDUCTION": 0.5, "MR_ACCRUAL": 1, "GAP": 1.5, "ADJ_DEBIT": 2, "ADJ_CREDIT": 2, "ANNUAL_ADJUSTMENT": 2,
                "EVENT_COST": 2.5,
-               "LESSOR_CONTRIBUTION": 2.9, "MR_CLAIM": 3, "MR_REIMBURSEMENT": 3.5, "MR_PAYMENT": 3.5, "MR_BALANCE": 4, "EOL_COMP": 5}
+               "LESSOR_CONTRIBUTION": 2.9, "MR_CLAIM": 3, "MR_TRANSFER": 3.2, "BALANCE_CLOSED": 3.3, "BALANCE_KEPT": 3.3,
+               "MR_REIMBURSEMENT": 3.5, "MR_PAYMENT": 3.5, "EOL_OFFSET": 3.8, "MR_RETAINED": 3.8, "MR_BALANCE": 4,
+               "EOL_COMP": 5}
+# lines that move a reserve but are no cash: a balance moved between reserves (MR_TRANSFER), a balance closed
+# and kept by the lessor (BALANCE_KEPT), the MR balance kept at redelivery (MR_RETAINED). BALANCE_CLOSED (paid
+# to the airline) and EOL_OFFSET (the MR balance set against the end-of-lease payment) are cash.
+NON_CASH_TYPES = ("MR_TRANSFER", "BALANCE_KEPT", "MR_RETAINED", "MR_BALANCE")
 # engine type → SCHEMA §5.5 / §7 Line_Type (what an invoice line is matched on)
 LINE_TYPE = {"RENT": "Rent", "RENT_REDUCTION": "Rent", "MR_ACCRUAL": "MR", "MR_PAYMENT": "Payment", "MR_CLAIM": "Claim",
              "MR_REIMBURSEMENT": "Reimbursement", "LESSOR_CONTRIBUTION": "Contribution",
              "MR_BALANCE": "Balance", "ADJ_DEBIT": "Adjustment", "ADJ_CREDIT": "Adjustment",
              "ANNUAL_ADJUSTMENT": "Adjustment",
-             "EOL_COMP": "EOL", "GAP": "MR", "EVENT_COST": "Event cost"}
+             "EOL_COMP": "EOL", "GAP": "MR", "EVENT_COST": "Event cost", "MR_TRANSFER": "Transfer",
+             "BALANCE_CLOSED": "Balance closed", "BALANCE_KEPT": "Balance closed", "EOL_OFFSET": "EOL",
+             "MR_RETAINED": "Balance"}
 _QTY_UNIT = {"FH": "FH", "FC": "FC", "APU_HR": "APUH", "MONTH": "MONTH"}
 
 
@@ -820,6 +831,9 @@ def _ymd_s(d) -> str | None:
 _REOPENED = re.compile(r"^(.*) reopened$")
 
 
+_MOVE_ONLY = ("TRANSFER", "CLOSE_KEPT")
+
+
 def _drop_reopened(rows: list[dict]) -> list[dict]:
     """MR_Ledger rows posted for an approved invoice line that was reopened: the reversal row
     (Reference "<ref> reopened") and the rows it takes back (Reference "<ref>", same reserve) both
@@ -1216,7 +1230,8 @@ def _rh_at(rows, d, pno, lev, lease, ctx):
             nxt = _next_adjustment(lev, r["effective_from"])
             if nxt is not None and d >= nxt:
                 continue          # billed provisional expired at the next adjustment date
-        k = (r["effective_from"], 1 if r["unit_id"] else 0, r.get("row", 0))
+        # same date: under an annual adjustment the rate charged (provisional) wins over a table row
+        k = (r["effective_from"], 1 if r["unit_id"] else 0, 1 if kind == "provisional" else 0, r.get("row", 0))
         if best is None or k > best[0]:
             best = (k, r)
     return None if best is None else best[1]
@@ -1290,13 +1305,17 @@ def is_mr_rate(lev) -> bool:
 
 def eol_settlement(lev, lease):
     """When the rate's EOL compensation is paid: ("change", date) for an EOL rate that becomes MR
-    (settled on the change date), ("after_change", redelivery) for an MR rate that becomes EOL (the
+    (settled on the change date), ("removal", day after Rate_End_Date) for an EOL rate whose unit left the
+    lease before redelivery (condition on the removal date), ("after_change", redelivery) for an MR rate that becomes EOL (the
     utilisation after the change, at redelivery), ("redelivery", redelivery) for a plain EOL rate,
     None for a plain MR rate."""
     tc = lev.get("type_change")
     if lev.get("payment_type") == "EOL":
         if tc and tc["to"] == "MR":
             return ("change", tc["date"])
+        end = lev.get("rate_end")
+        if end is not None and end < lease["redelivery"]:
+            return ("removal", end + _DAY)          # the unit left the lease: its EOL is settled then
         return ("redelivery", lease["redelivery"])
     if tc and tc["to"] == "EOL":
         return ("after_change", lease["redelivery"])
@@ -1424,12 +1443,15 @@ def _flag(ctx, code, severity, sheet, key, field, file_value, derived_value, mes
                       "message": message})
 
 
-def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1, deposits: list[dict] | None = None) -> list[dict]:
+def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1, deposits: list[dict] | None = None,
+              eol_settle: str | None = None) -> list[dict]:
     """One MR reserve (lease, event, unit) across all periods — opening_balances_and_ledger.md,
     lease_periods.md, rate_history.md, mr_accrual_and_claims.md. Accrues only while the rate is paid as
     MR (``mr_window``: Charge_From_Date, Rate_End_Date, a change of payment type); ``deposits`` = EOL
     payments added to the reserve on their date ({date, line}: the EOL_COMP cash line, Params
-    eol_to_reserve). Nothing before the lease's Record_From."""
+    eol_to_reserve). Nothing before the lease's Record_From. ``eol_settle`` (an MR rate that became EOL):
+    the balance stays (claimable) until redelivery, then "offset_against_eol" (EOL_OFFSET, set against the
+    end-of-lease payment) or "retained_by_lessor" (MR_RETAINED, no cash)."""
     deposits = list(deposits or [])
     rstart = lease.get("record_start") if lease.get("record_from") is not None else None
     if isinstance(levs, dict):
@@ -1625,6 +1647,10 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1, deposits: list[di
     for dp in deposits:
         dep_by_month.setdefault(_ms(dp["date"]), []).append(dp)
     months = sorted(set(comp) | set(ledger) | set(claims_by_month) | set(resets) | set(dep_by_month))
+    rdl_m = _ms(lease["redelivery"])
+    if eol_settle and months and months[-1] < rdl_m:
+        # MR → EOL: the balance line runs on to redelivery (still claimable), settled there
+        months = sorted(set(months) | set(pd.date_range(months[-1], rdl_m, freq="MS")))
     for m in months:
         hist = m <= S
         dim = calendar.monthrange(m.year, m.month)[1]
@@ -1632,7 +1658,7 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1, deposits: list[di
         g_rows = ledger.get(m, [])
         sl = comp.get(m, [])
         pno = sl[-1]["period_no"] if sl else _period_at(periods, max(m, lease["delivery"]))
-        tag_m = "actual" if g_rows else ("computed" if hist else "projected")
+        tag_m = "actual" if any(g["type"] not in _MOVE_ONLY for g in g_rows) else ("history" if hist else "projected")
         src_m = "estimate" if hist else "projected"
         reset = resets.get(m)
         D = reset["as_of"] if reset is not None else None
@@ -1676,7 +1702,7 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1, deposits: list[di
             return _line(lease, uid, eid, month=m, type=t, amount=r2(amt), balance_after=r2(bal_after),
                          tag="actual", source="HISTORICAL", period_no=pno,
                          currency=g["currency"] or lease["currency"], cf_source="invoiced", flags=[],
-                         note="; ".join(x for x in (f"MR_Ledger {g['type'].capitalize()}", g["reference"],
+                         note="; ".join(x for x in (f"MR_Ledger {g['type'].replace('_', ' ').capitalize()}", g["reference"],
                                                     extra, g["notes"]) if x))
 
         shop = ctx.in_shop_days(uid, m) if ctx.detail else None
@@ -1788,6 +1814,18 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1, deposits: list[di
                                     "matches claim — cash only"))
             if t == "PAYMENT":
                 out.append(led_line(g, "MR_PAYMENT", g["amount"], at(g["date"]), "cash only"))
+            if t == "TRANSFER":
+                # a balance moved to / from another reserve (Reference CARRY-…): signed, no cash
+                b = move(float(g["amount"]), g["date"])
+                out.append({**led_line(g, "MR_TRANSFER", g["amount"], b,
+                                       "moved to another unit" if g["amount"] < 0 else "moved from another unit"),
+                            "cf_source": "entered"})
+            if t in ("CLOSE_PAID", "CLOSE_KEPT"):
+                b = move(-abs(float(g["amount"])), g["date"])
+                out.append({**led_line(g, "BALANCE_CLOSED" if t == "CLOSE_PAID" else "BALANCE_KEPT", -abs(float(g["amount"])), b,
+                                       "balance closed, paid to the airline" if t == "CLOSE_PAID"
+                                       else "balance closed, kept by the lessor (no cash)"),
+                            "cf_source": "entered"})
         # computed claims at the shop visits returning this month (docs/finance/mr_accrual_and_claims.md —
         # reimbursement basis, lessor contribution; spec §5: lesser of the visit cost)
         for x in claims_by_month.get(m, []):
@@ -1930,6 +1968,18 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1, deposits: list[di
                                      + (" — back after redelivery" if "claimed_at_redelivery" in xflags else ""),
                                      why) if z)
                                  + tail_note))
+        if eol_settle and m == rdl_m and bal > 0.005:
+            held = r2(bal)
+            b = move(-held, lease["redelivery"])
+            if eol_settle == "retained_by_lessor":
+                out.append(_line(lease, uid, eid, month=m, type="MR_RETAINED", amount=held, balance_after=r2(b),
+                                 source="PROJECTED" if not hist else "HISTORICAL", period_no=pno, tag=tag_m,
+                                 cf_source=src_m, flags=[], note=f"MR balance {held:,.2f} kept by the lessor at redelivery"))
+            else:
+                out.append(_line(lease, uid, eid, month=m, type="EOL_OFFSET", amount=-held, balance_after=r2(b),
+                                 source="PROJECTED" if not hist else "HISTORICAL", period_no=pno, tag=tag_m,
+                                 cf_source=src_m, flags=[],
+                                 note=f"MR balance {held:,.2f} set against the end-of-lease payment"))
         bl = _line(lease, uid, eid, month=m, type="MR_BALANCE", amount=r2(bal),
                    source=sl[-1]["source"] if sl else ("HISTORICAL" if hist else "PROJECTED"), period_no=pno,
                    balance_after=r2(bal), tag=tag_m, note="end-of-month reserve balance", cf_source=src_m, flags=[])
@@ -1948,7 +1998,7 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1, deposits: list[di
         for ln in lns:
             out.append({**{c: None for c in LINE_COLUMNS}, **ln,
                         "period_no": _period_at(periods, max(m, lease["delivery"]))})
-    if out and out[-1]["type"] == "MR_BALANCE" and out[-1]["month"] == _ms(lease["redelivery"]):
+    if out and out[-1]["type"] == "MR_BALANCE" and out[-1]["month"] == _ms(lease["redelivery"]) and not eol_settle:
         out[-1]["note"] = "end-of-lease balance — retained by lessor"
     return out
 
@@ -2005,11 +2055,13 @@ def _eol_lines(lev, lease, uid, ctx, issues, mode: str = "redelivery", at=None) 
         lease = {**lease, "currency": lev["currency"]}
     eid = lev["event_id"]
     proj = ctx.proj
-    pay = at if (mode == "change" and at is not None) else lease["redelivery"]
+    dated = mode in ("change", "removal")          # settled on a date before redelivery (condition the day before)
+    pay = at if (dated and at is not None) else lease["redelivery"]
     periods = _periods(lease, ctx)
     qunit = _QTY_UNIT.get(lev["basis"])
     tc = lev.get("type_change")
     why = {"change": f"EOL up to the change to MR on {pay:%Y-%m-%d}",
+           "removal": f"EOL of {uid} settled at removal on {(pay - _DAY):%Y-%m-%d}",
            "after_change": f"EOL since the change from MR on {tc['date']:%Y-%m-%d}" if tc else "EOL"}.get(mode, "")
     paid = lev.get("eol_paid")
     if paid is not None:                       # the amount actually paid (entered) wins
@@ -2021,9 +2073,10 @@ def _eol_lines(lev, lease, uid, ctx, issues, mode: str = "redelivery", at=None) 
     if eid.upper() == "LLP":
         issues.append(("INFO", f"Lease {lease['lease_id']}: EOL on LLPs is not supported in phase 1."))
         return []
-    if mode == "change":
+    if dated:
         if pay < ctx.as_of:
-            issues.append(("INFO", f"Lease {lease['lease_id']} EOL {eid} {uid}: changed to MR on {pay:%Y-%m-%d} "
+            what = f"changed to MR on {pay:%Y-%m-%d}" if mode == "change" else f"removed on {(pay - _DAY):%Y-%m-%d}"
+            issues.append(("INFO", f"Lease {lease['lease_id']} EOL {eid} {uid}: {what} "
                                    "(before the data date) — enter the EOL amount paid to show it."))
             return []
     elif lease["redelivery"] < ctx.as_of:
@@ -2050,17 +2103,22 @@ def _eol_lines(lev, lease, uid, ctx, issues, mode: str = "redelivery", at=None) 
                                 f"does not match the event's driver ({drv or '?'}) — EOL not computed."))
         return []
     dates = [pd.Timestamp(d) for d in proj.dates]
-    # condition measured at the end of the redelivery month, or of the month before the change to MR
-    meas = (pay - _DAY) if mode == "change" else lease["redelivery"]
+    # condition measured at redelivery, or on the day before the change to MR / the day of removal
+    meas = (pay - _DAY) if dated else lease["redelivery"]
     rme = (meas + pd.offsets.MonthEnd(0)).normalize()
     if rme > dates[-1]:
         issues.append(("WARNING", f"Lease {lease['lease_id']} EOL {eid} {uid}: "
-                                  + ("redelivery" if mode != "change" else f"the change to MR ({pay:%Y-%m-%d})")
+                                  + ("redelivery" if not dated else f"the settlement date ({pay:%Y-%m-%d})")
                                   + " beyond the projection horizon — EOL not computed."))
         return []
     i = int(np.searchsorted([d.value for d in dates], rme.value, side="right")) - 1
     i = max(i, 0)
     used_at_return = float(series["series"][i])
+    dim_meas = calendar.monthrange(meas.year, meas.month)[1]
+    if dated and meas.day != dim_meas and i >= 1 and dates[i - 1] == (rme - pd.offsets.MonthEnd(1)).normalize():
+        # a date inside the month: the month is split by days (as a replacement is)
+        prev = float(series["series"][i - 1])
+        used_at_return = prev + (used_at_return - prev) * meas.day / dim_meas
     dc = lev["delivery_condition"] or 0.0
     delta = used_at_return - dc
     extra = ""
@@ -2070,9 +2128,11 @@ def _eol_lines(lev, lease, uid, ctx, issues, mode: str = "redelivery", at=None) 
     svs = [d for d in _sv_months(proj, uid, eid)
            if _ms(lease["delivery"]) <= d <= _ms(pay)]
     start = max(svs) if svs else None
-    rows = _month_rows(lev, lease, uid, ctx, low, [], start=start)
-    if mode == "change":
-        rows = [r for r in rows if r["month"] < _ms(pay)]
+    if dated:
+        rows = _month_rows(lev, lease, uid, ctx, low, [], start=start, window=(meas, ()))
+        rows = [r for r in rows if r["month"] <= _ms(meas)]
+    else:
+        rows = _month_rows(lev, lease, uid, ctx, low, [], start=start)
     fh = sum(r["fh"] for r in rows)
     fc = sum(r["fc"] for r in rows)
     ders = [r["derate"] for r in rows if r["derate"] is not None]
@@ -2101,12 +2161,12 @@ def _eol_lines(lev, lease, uid, ctx, issues, mode: str = "redelivery", at=None) 
     src = "HISTORICAL" if _ms(pay) <= ctx.as_of_month else "PROJECTED"
     return [_line(lease, uid, eid, month=_ms(pay), type="EOL_COMP",
                   amount=r2(comp), units=delta, rate=rate, ratio=ratio, derate=derate,
-                  source=src if mode == "change" else "PROJECTED", tag="projected", cf_source="projected", flags=[],
+                  source=src if dated else "PROJECTED", tag="projected", cf_source="projected", flags=[],
                   quantity_unit=qunit,
                   period_no=_period_at(periods, pay),
                   note="; ".join(x for x in (
                       f"{lev['eol_direction']}: used {used_at_return:.1f} {want} at "
-                      + ("the change" if mode == "change" else "return")
+                      + ({"change": "the change", "removal": "removal"}.get(mode, "return"))
                       + f" − delivery condition {dc:.1f}" + extra, why) if x),
                   _date=pay)]
 
@@ -2130,11 +2190,20 @@ def _rate_lines(levs, lease, uid, ctx, issues, periods, n_units: int) -> list[di
     out: list[dict] = []
     deposits = []
     if eol and to_reserve:
-        deposits = [{"date": ln["_date"], "line": ln} for ln in eol]
+        for ln in eol:
+            if float(ln["amount"]) < 0:
+                # MIRROR in the airline's favour: the lessor pays the airline (cash); the reserve starts at 0
+                out.append({**ln, "note": "; ".join(x for x in (ln.get("note"), "paid to the airline; the reserve starts at 0")
+                                                     if x)})
+            else:
+                deposits.append({"date": ln["_date"], "line": ln})
     else:
         out += eol
+    settle = None
+    if st is not None and st[0] == "after_change":
+        settle = src.get("mr_balance_at_eol") or "offset_against_eol"
     if any(is_mr_rate(v) for v in levs) or deposits:
-        out += _mr_lines(levs, lease, uid, ctx, issues, n_units=n_units, deposits=deposits)
+        out += _mr_lines(levs, lease, uid, ctx, issues, n_units=n_units, deposits=deposits, eol_settle=settle)
     return out
 
 
@@ -2241,7 +2310,7 @@ def run_full(ds, proj, use_ledger: bool = True, opts: dict | None = None) -> Fin
         df = pd.DataFrame(out, columns=cols) if out else pd.DataFrame(columns=cols)
         if not df.empty:
             later = df["month"] > ctx.as_of_month
-            df["tag"] = df["tag"].where(df["tag"].notna(), np.where(later, "projected", "computed"))
+            df["tag"] = df["tag"].where(df["tag"].notna(), np.where(later, "projected", "history"))
             df["line_type"] = df["type"].map(LINE_TYPE).fillna("Other")
             df["period_no"] = df["period_no"].astype(object)
             df["_o"] = df["type"].map(_TYPE_ORDER).fillna(9)

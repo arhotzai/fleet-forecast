@@ -198,7 +198,7 @@ _ENUMS_SHEET: dict[str, dict[str, list[str]]] = {
     "Lease_Periods": {"Reason": ["Original", "Extension", "Amendment"]},
     "Rate_History": {"Reason": ["Contract", "Escalation", "True-up", "Amendment"],
                      "Source": ["Invoice", "Letter", "Calculated"]},
-    "MR_Ledger": {"Type": ["Accrual", "Payment", "Claim", "Reimbursement", "Adjustment"]},
+    "MR_Ledger": {"Type": ["Accrual", "Payment", "Claim", "Reimbursement", "Adjustment", "Transfer", "Close paid", "Close kept"]},
     # Fleet holds aircraft AND leased spare engine / APU rows (values as in the TEST database)
     "Fleet": {"Asset_Kind": ["Aircraft", "Spare Engine", "APU"],
               "Status": ["ACTIVE", "SPARE"],

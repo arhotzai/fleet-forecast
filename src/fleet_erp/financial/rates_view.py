@@ -47,10 +47,11 @@ def _params(v) -> dict:
 
 def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate_tables: list[dict],
                rate_history: list[dict], until_year: int | None = None, fleet: list[dict] | None = None,
-               components: list[dict] | None = None, events: list[dict] | None = None) -> dict:
+               components: list[dict] | None = None, events: list[dict] | None = None,
+               movements: list[dict] | None = None) -> dict:
     from fleet_erp.financial import labels as L
     lease = next((r for r in leases if _s(r.get("Lease_ID")) == lease_id), None)
-    pos = L.positions(fleet or [], components or [])
+    pos = L.positions(fleet or [], components or [], movements or [])
     today = pd.Timestamp(date.today())
     tables: dict[str, list[dict]] = {}
     for r in rate_tables:
@@ -196,7 +197,11 @@ def rate_window_fields(ev: dict, params: dict | None = None) -> dict:
             "paused": paused, "type_change": tc,
             "type_change_text": f"Changes from {pd.Timestamp(tc_d).strftime('%d %b %Y').lstrip('0')} to {tc_to}" if tc else None,
             "eol_to_reserve": str(p.get("eol_to_reserve")).strip().lower() in ("yes", "y", "true", "1", "on"),
-            "eol_paid": paid}
+            "eol_paid": paid,
+            # MR → EOL: the MR balance at redelivery is set against the EOL payment (default) or kept by the lessor
+            "mr_balance_at_eol": (_s(p.get("mr_balance_at_eol")).lower()
+                                  if _s(p.get("mr_balance_at_eol")).lower() in ("offset_against_eol", "retained_by_lessor")
+                                  else "offset_against_eol") if tc and tc_to == "EOL" else None}
 
 
 def charged_from_lines(card: dict, lines, today=None, own_units=None) -> None:

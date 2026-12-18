@@ -56,8 +56,7 @@ def test_new_lease_read_dry_run_then_one_write(api, monkeypatch):  # noqa: F811
     assert lease["Record_From"][:10] == "2025-03-15" and lease["Source_Doc"] == out["doc_id"]
     assert [r["Period_No"] for r in sorted(_sheet(c, "Lease_Periods"), key=lambda r: r["Period_No"])] == [1, 2]
     assert {r["Unit_ID"] for r in _sheet(c, "Unit_Movements")} == {"E1", "E2", "A1"}
-    assert {(r["Unit_ID"], r["Event_ID"]) for r in _sheet(c, "Unit_Status")} == {("E1", "PRSV"), ("E1", "LLP"),
-                                                                                  ("E2", "PRSV"), ("E2", "LLP")}
+    assert _sheet(c, "Unit_Status") == []                         # a contract never switches projections on
     assert {r["Rate_Table_ID"] for r in _sheet(c, "Rate_Tables")} == {"DVS-LLP-2025-27K", "DVS-LLP-2025-33K"}
     assert len(_sheet(c, "MR_Opening_Balances")) == 1
     comp = {r["Component_ID"]: r for r in _sheet(c, "Components")}

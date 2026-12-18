@@ -36,9 +36,10 @@ LINE_KEYS = ["month", "asset", "lease_id", "period_no", "unit_id", "serial", "ev
              "quantity", "quantity_unit", "rate", "amount", "currency", "balance_after", "source", "estimate_amount",
              "in_shop_days", "visit_id", "flags", "note"]
 _RESERVE = {"MR_ACCRUAL", "GAP", "ADJ_DEBIT", "ADJ_CREDIT", "ANNUAL_ADJUSTMENT", "MR_CLAIM", "LESSOR_CONTRIBUTION", "MR_BALANCE",
-            "MR_PAYMENT", "MR_REIMBURSEMENT"}
+            "MR_PAYMENT", "MR_REIMBURSEMENT", "MR_TRANSFER", "BALANCE_CLOSED", "BALANCE_KEPT", "EOL_OFFSET", "MR_RETAINED"}
 _NO_QTY = {"EVENT_COST", "MR_CLAIM", "MR_BALANCE", "LESSOR_CONTRIBUTION", "MR_PAYMENT", "MR_REIMBURSEMENT",
-           "ADJ_DEBIT", "ADJ_CREDIT", "ANNUAL_ADJUSTMENT"}
+           "ADJ_DEBIT", "ADJ_CREDIT", "ANNUAL_ADJUSTMENT", "MR_TRANSFER", "BALANCE_CLOSED", "BALANCE_KEPT", "EOL_OFFSET",
+           "MR_RETAINED"}
 _RATE_TYPES = {"MR_ACCRUAL", "GAP", "RENT", "RENT_REDUCTION", "EOL_COMP"}
 _ORDER = fe._TYPE_ORDER
 
@@ -172,9 +173,10 @@ class _Fleet:
 
     def positions(self) -> dict:
         if not hasattr(self, "_pos"):
-            fl, co = self.ds.get("Fleet"), self.ds.get("Components")
+            fl, co, mv = self.ds.get("Fleet"), self.ds.get("Components"), self.ds.get("Unit_Movements")
             self._pos = L.positions(fl.to_dict("records") if fl is not None and not fl.empty else [],
-                                    co.to_dict("records") if co is not None and not co.empty else [])
+                                    co.to_dict("records") if co is not None and not co.empty else [],
+                                    mv.to_dict("records") if mv is not None and not mv.empty else [])
         return self._pos
 
     def label(self, uid: str | None, eid: str | None, lease: dict | None = None) -> str:
@@ -714,7 +716,7 @@ def _end_of_lease(lines: list[dict], lease_by: dict, fleet: _Fleet, S, mode: str
             a["mr_paid"] += x["amount"]
         elif t in ("MR_CLAIM", "LESSOR_CONTRIBUTION"):
             a["claims_paid"] += -x["amount"]
-        elif t == "EOL_COMP":
+        elif t in ("EOL_COMP", "EOL_OFFSET"):
             a["eol"] = (a["eol"] or 0.0) + x["amount"]
         if x["balance_after"] is not None and x["month"] <= rm and (a["_bal_month"] is None or x["month"] >= a["_bal_month"]):
             a["balance_at_redelivery"], a["_bal_month"] = x["balance_after"], x["month"]
@@ -861,7 +863,8 @@ _METHOD = {"FLAT": "Flat rate", "RATIO_CURVE": "Rate by FH:FC ratio", "RATIO_DER
            "RATIO_DERATE_POINTS": "Rate by ratio and derate"}
 _BASIS = {"FH": "FH", "FC": "FC", "APU_HR": "APU hour", "MONTH": "month"}
 _LEDGER = {"Accrual": "MR paid", "Claim": "claim", "Adjustment": "adjustment", "Payment": "payment",
-           "Reimbursement": "reimbursement"}
+           "Reimbursement": "reimbursement", "Transfer": "transfer",
+           "Close paid": "balance closed (paid to airline)", "Close kept": "balance closed (kept by lessor)"}
 
 
 def _thousands(m) -> str:
@@ -901,16 +904,20 @@ def _words(text: str) -> str:
 
 
 def _totals(lines: list[dict]) -> list[dict]:
-    """Per month and currency: rent, mr, eol, event_costs, claims, own_share, total (never mixed)."""
+    """Per month and currency: rent, mr, eol, event_costs, claims, closed (balance closed, paid to the airline),
+    own_share, total (never mixed). Transfers between reserves, balances kept by the lessor and the reserve
+    balance are no cash."""
     acc: dict[tuple, dict] = {}
     groups = {"rent": ("RENT", "RENT_REDUCTION"), "mr": ("MR_ACCRUAL", "GAP", "ADJ_DEBIT", "ADJ_CREDIT", "ANNUAL_ADJUSTMENT"),
-              "eol": ("EOL_COMP",), "event_costs": ("EVENT_COST",), "claims": ("MR_CLAIM", "LESSOR_CONTRIBUTION")}
+              "eol": ("EOL_COMP", "EOL_OFFSET"), "event_costs": ("EVENT_COST",), "claims": ("MR_CLAIM", "LESSOR_CONTRIBUTION"),
+              "closed": ("BALANCE_CLOSED",)}
     for x in lines:
         g = next((k for k, ts in groups.items() if x["line_type"] in ts), None)
         if g is None:
             continue
         t = acc.setdefault((x["month"], x["currency"]), {"month": x["month"], "currency": x["currency"], "rent": 0.0,
-                                                         "mr": 0.0, "eol": 0.0, "event_costs": 0.0, "claims": 0.0})
+                                                         "mr": 0.0, "eol": 0.0, "event_costs": 0.0, "claims": 0.0,
+                                                         "closed": 0.0})
         t[g] += x["amount"]
     out = []
     for key in sorted(acc, key=lambda k: (k[0], k[1] or "")):
@@ -918,7 +925,7 @@ def _totals(lines: list[dict]) -> list[dict]:
         for g in groups:
             t[g] = fe.r2(t[g])
         t["own_share"] = fe.r2(t["event_costs"] + t["claims"])
-        t["total"] = fe.r2(t["rent"] + t["mr"] + t["eol"] + t["event_costs"] + t["claims"])
+        t["total"] = fe.r2(t["rent"] + t["mr"] + t["eol"] + t["event_costs"] + t["claims"] + t["closed"])
         out.append(t)
     return out
 
@@ -995,11 +1002,15 @@ def export_csv(result: dict) -> str:
 
 
 MODE_LABEL = {"performed": "Actual", "projection": "Projected", "combined": "Actual & projected"}
-SOURCE_LABEL = {"invoiced": "Approved", "estimate": "Estimate", "projected": "Projected", "actual_visit": "Recorded visit"}
+SOURCE_LABEL = {"invoiced": "Approved", "estimate": "Estimate", "projected": "Projected", "actual_visit": "Recorded visit",
+                "entered": "Entered"}
 TYPE_LABEL = {"RENT": "Rent", "RENT_REDUCTION": "Rent reduction", "MR_ACCRUAL": "MR paid", "GAP": "Gap",
               "MR_BALANCE": "MR balance", "MR_CLAIM": "Claim", "LESSOR_CONTRIBUTION": "Lessor contribution",
               "EVENT_COST": "Event cost", "ADJ_DEBIT": "Adjustment", "ADJ_CREDIT": "Adjustment",
-              "ANNUAL_ADJUSTMENT": "Annual adjustment", "EOL_COMP": "End of lease", "MR_PAYMENT": "MR payment", "MR_REIMBURSEMENT": "Reimbursement"}
+              "ANNUAL_ADJUSTMENT": "Annual adjustment", "EOL_COMP": "End of lease", "MR_PAYMENT": "MR payment", "MR_REIMBURSEMENT": "Reimbursement",
+              "MR_TRANSFER": "Transfer", "BALANCE_CLOSED": "Balance closed (paid to airline)",
+              "BALANCE_KEPT": "Balance closed (kept by lessor)", "EOL_OFFSET": "MR balance set against end of lease",
+              "MR_RETAINED": "MR balance kept by lessor"}
 FLAG_LABEL = {"no_utilisation": "No utilisation reported", "ratio_undefined": "No cycles: previous FH/FC ratio used",
               "in_shop": "In the shop part of the month", "part_month": "Part month",
               "invoice_difference": "Invoice differs from our estimate", "gap_unknown": "Gap unknown (no TSN/CSN reading)",
@@ -1052,7 +1063,8 @@ def export_xlsx(result: dict) -> bytes:
     labels = [r["rate_label"] for r in result.get("rates", []) if any(x["rate_label"] == r["rate_label"] for x in lines)]
     curs = sorted({t["currency"] or "" for t in result.get("totals", [])})
     tot_fields = [("Rent", "rent"), ("MR paid", "mr"), ("End of lease", "eol"), ("Event costs", "event_costs"),
-                  ("Claims", "claims"), ("Shop net (cost − claims)", "own_share"), ("Total", "total")]
+                  ("Claims", "claims"), ("Balance closed", "closed"), ("Shop net (cost − claims)", "own_share"),
+                  ("Total", "total")]
     ws.cell(1, 1, f"{result.get('asset')} — {MODE_LABEL.get(result.get('mode'), result.get('mode'))}").font = bold
     hidden = result.get("hidden_rates") or []
     if hidden:

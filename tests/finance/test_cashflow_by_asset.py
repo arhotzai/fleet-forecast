@@ -114,7 +114,7 @@ def test_prsv_60_day_tat_from_15_march():
         [5724800.00, 300000.00, -1216800.00, 337200.00]
     t = _tot(out, "2027-03-01")
     assert t == {"month": "2027-03-01", "currency": "USD", "rent": 300000.00, "mr": 16800.00, "eol": 0.00,
-                 "event_costs": 5408000.00, "claims": 0.00, "own_share": 5408000.00, "total": 5724800.00}
+                 "event_costs": 5408000.00, "claims": 0.00, "closed": 0.00, "own_share": 5408000.00, "total": 5724800.00}
     feb = _one(out, "2027-02-01", "MR_BALANCE", lab)
     assert feb["amount"] == 1500000.00 and "balance_entered" in feb["flags"]
     (v,) = out["visits"]
@@ -309,7 +309,7 @@ def test_window_and_hidden_rates_never_change_amounts():
     # month totals cover every rate, also the hidden Rent (review P1-7): the same as without the filter
     assert _tot(part, "2027-05-01") == _tot(full, "2027-05-01") == {
         "month": "2027-05-01", "currency": "USD", "rent": 300000.00, "mr": 21600.00, "eol": 0.00, "event_costs": 0.00,
-        "claims": -1538400.00, "own_share": -1538400.00, "total": -1216800.00}
+        "claims": -1538400.00, "closed": 0.00, "own_share": -1538400.00, "total": -1216800.00}
     assert part["hidden_rates"] == ["Rent"] and full["hidden_rates"] == []
     assert [v["visit_id"] for v in part["visits"]] == ["900111|2027-03-15"]       # returns inside the window
 
@@ -613,7 +613,7 @@ def test_api_asset_routes(client):
                          "skipped", "issues"}
     assert set(body["lines"][0]) == set(ca.LINE_KEYS)
     assert all("2027-01-01" <= x["month"] <= "2027-12-01" for x in body["lines"])
-    assert {"month", "currency", "rent", "mr", "eol", "event_costs", "claims", "own_share", "total"} == set(body["totals"][0])
+    assert {"month", "currency", "rent", "mr", "eol", "event_costs", "claims", "closed", "own_share", "total"} == set(body["totals"][0])
     eng = c.get("/finance/cashflows/asset?asset=E-L&kind=ENGINE").json()
     assert {x["rate_label"] for x in eng["lines"]} <= {"PRSV · LH E-L", "LLP · LH E-L"}
     assert c.get("/finance/cashflows/asset?asset=TS-CON&mode=bad").status_code == 400
@@ -771,7 +771,7 @@ def test_p1_6_p1_7_excel_cash_flow_equals_the_screen():
     assert (ws.cell(may, p["MR paid"]).value, ws.cell(may, p["Claim"]).value) == (21600.00, -1538400.00)
     assert ws.cell(mar, p["Source"]).value == "Projected" and ws.cell(mar, p["MR paid"]).number_format == "#,##0.00"
     t = _cols(ws, "Month total USD")
-    assert list(t) == ["Rent", "MR paid", "End of lease", "Event costs", "Claims", "Shop net (cost − claims)", "Total"]
+    assert list(t) == ["Rent", "MR paid", "End of lease", "Event costs", "Claims", "Balance closed", "Shop net (cost − claims)", "Total"]
     assert ws.cell(mar, t["Total"]).value == _tot(out, "2027-03-01")["total"] == 5724800.00
     lines = wb["Lines"]
     assert [c.value for c in lines[1]][:4] == ["Month", "Asset", "Lease", "Period"]

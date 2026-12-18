@@ -78,7 +78,7 @@ def test_lp_example2_mr_boundary_period_rate_balance_carried():
     assert acc["rate"].iloc[0] == pytest.approx(18.91125)
     bal = _at(df, "MR_BALANCE", "2027-03-01")
     assert bal["amount"].tolist() == [55423.79]
-    assert acc["tag"].tolist() == ["computed", "computed"]
+    assert acc["tag"].tolist() == ["history", "history"]
 
 
 def test_lp_example3_implicit_period_from_header():
@@ -90,7 +90,7 @@ def test_lp_example3_implicit_period_from_header():
     assert _at(df, "RENT", "2030-10-01")["amount"].tolist() == [258835.72]
     assert _at(df, "RENT", "2030-11-01").empty and _at(df, "RENT", "2023-10-01").empty
     assert set(df["period_no"]) == {1}
-    assert set(df[df["month"] <= "2026-10-01"]["tag"]) == {"computed"}
+    assert set(df[df["month"] <= "2026-10-01"]["tag"]) == {"history"}
     assert set(df[df["month"] > "2026-10-01"]["tag"]) == {"projected"}
 
 
@@ -300,7 +300,7 @@ def test_ob_example1_opening_balance_and_ledger():
     assert _at(df, "MR_ACCRUAL", "2026-08-01")["amount"].tolist() == [2228.00]
     assert _at(df, "MR_CLAIM", "2026-08-01")["amount"].tolist() == [-40000.00]
     sep = _at(df, "MR_ACCRUAL", "2026-09-01")
-    assert sep["amount"].tolist() == [2227.89] and sep["tag"].tolist() == ["computed"]
+    assert sep["amount"].tolist() == [2227.89] and sep["tag"].tolist() == ["history"]
     nov = _at(df, "MR_ACCRUAL", "2026-11-01")
     assert nov["amount"].tolist() == [2294.73] and nov["tag"].tolist() == ["projected"]
     # cashflow_by_asset §7: history is computed from the reserve start; the June ledger accrual is
@@ -312,7 +312,7 @@ def test_ob_example1_opening_balance_and_ledger():
     assert any("on/before the opening" in m for _, m in res.issues)
     # without the ledger (what invoices reconcile against) Jul is computed
     comp = fe.run_full(ds, None, use_ledger=False).lines
-    assert _at(comp, "MR_ACCRUAL", "2026-07-01")["tag"].tolist() == ["computed"]
+    assert _at(comp, "MR_ACCRUAL", "2026-07-01")["tag"].tolist() == ["history"]
 
 
 def test_ob_example2_cap_binding_in_projection():
@@ -463,9 +463,6 @@ def test_escalation_edited_for_one_year_reaches_the_forecast():
     assert rate(edited, "2026-06-01") == pytest.approx(10350)                    # before: unchanged
     assert rate(edited, "2027-06-01") == pytest.approx(10350 * 1.05)             # that year: 5 %
     assert rate(edited, "2028-06-01") == pytest.approx(10350 * 1.05 * 1.035)     # after: default again
-    assert rate(edited, "2026-06-01") == pytest.approx(10350)                    # before: unchanged
-    assert rate(edited, "2027-06-01") == pytest.approx(10350 * 1.05)             # that year: 5 %
-    assert rate(edited, "2028-06-01") == pytest.approx(10350 * 1.05 * 1.035)     # after: default again
 
 
 def test_rh_rate_charged_stays_flat_even_when_the_row_also_names_a_table():
@@ -479,3 +476,19 @@ def test_rh_rate_charged_stays_flat_even_when_the_row_also_names_a_table():
     df = fe.run(ds, None)
     y25 = df[(df["type"] == "MR_ACCRUAL") & (df["month"].dt.year == 2025)]
     assert (y25["amount"] == 82500.00).all()
+
+
+@pytest.mark.parametrize("table_id", ["NO-SUCH-TABLE", "C", ""])
+def test_rate_charged_flat_when_its_row_names_a_missing_or_existing_table(table_id):
+    """Lease 3714 PRSV case: Rate_History 'Applied rate' 251 with a Rate_Table_ID that may not exist —
+    the 251.00 is charged every month until the next adjustment date."""
+    ev = {**TRUEUP_EV, "Unit_ID": "E-1", "Rate_Start_Date": "2026-01-01", "Adjustment_Date": "2026-01-01"}
+    lease = {**E1, "Redelivery_Date": "2028-12-31"}
+    rh = [{"Lease_ID": "L1", "Event_ID": "PRSV", "Unit_ID": "E-1", "Effective_From": "2026-01-01", "Rate": 251,
+           "Rate_Table_ID": table_id, "Notes": "Applied rate", "Reason": "Contract", "Source": "Invoice"}]
+    hist = _hist("E-1", "2025-01-01", "2026-10-01", 250, 140)
+    ds = _ds(Config=_cfg("2026-10-31"), Historic_Utilization=hist, Rate_Tables=TRUEUP_TABLE, Leases=[lease],
+             Lease_Events=[ev], Rate_History=rh)
+    df = fe.run(ds, None)
+    acc = df[(df["type"] == "MR_ACCRUAL") & (df["month"].dt.year == 2026)]
+    assert set(acc["rate"].round(2)) == {251.0}

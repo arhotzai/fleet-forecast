@@ -293,7 +293,8 @@ def unique_refs(rows: list[dict], ledger: list[dict]) -> list[dict]:
     return out
 
 
-_SIGN = {"accrual": 1, "adjustment": 1, "claim": -1, "reimbursement": -1, "payment": 0}
+_SIGN = {"accrual": 1, "adjustment": 1, "claim": -1, "reimbursement": -1, "payment": 0, "transfer": 1,
+         "close_paid": -1, "close_kept": -1}
 
 
 def balances(ledger_rows: list[dict], wb: dict) -> list[dict]:
@@ -315,10 +316,11 @@ def balances(ledger_rows: list[dict], wb: dict) -> list[dict]:
             amt = r.get("Amount")
             if _blank(amt):
                 continue
-            t = _s(r.get("Type")).lower()
-            # Accrual / Adjustment keep their sign (a credit note is a negative Accrual); Claim and
-            # Reimbursement always lower the reserve
-            v = float(amt) if t in ("accrual", "adjustment") else _SIGN.get(t, 0) * abs(float(amt))
+            from fleet_erp.financial.loader import ledger_type
+            t = ledger_type(r.get("Type")).lower()
+            # Accrual / Adjustment / Transfer keep their sign (a credit note is a negative Accrual); Claim,
+            # Reimbursement and a closed balance always lower the reserve
+            v = float(amt) if t in ("accrual", "adjustment", "transfer") else _SIGN.get(t, 0) * abs(float(amt))
             acc[k(r)] = acc.get(k(r), 0.0) + v
         return acc
     existing, new = total(_recs(wb, "MR_Ledger")), total(ledger_rows)

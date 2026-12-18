@@ -582,10 +582,11 @@ def plan_contract(proposal: dict, t: dict, *, lease_id: str | None = None, sourc
     # ── status stated in the contract (Unit_Status) ──
     units = [u for u in proposal.get("units") or [] if _s(u.get("Unit_ID"))]
     skip = {r["contract"].upper() for r in replacements if r["choice"] != "contract"}
+    status_info = []
     for u in units:
         if _s(u.get("Unit_ID")).upper() in skip:
             continue
-        _status(P, u, t, need, asset, kind)
+        status_info += _status(P, u, t, need, asset, kind)
 
     # ── opening balances stated in the contract ──
     _opening(P, proposal, lid, record_from or delivery, cur, need)
@@ -594,7 +595,7 @@ def plan_contract(proposal: dict, t: dict, *, lease_id: str | None = None, sourc
     _proposal_needs(P, proposal, t, need, lid, tail, kind, asset)
 
     # ── today vs contract ──
-    diffs = _diffs(P, choices, default_pick)
+    diffs = _diffs(P, choices, default_pick) + status_info
 
     # ── link every row to the document ──
     if doc_id:
@@ -692,63 +693,51 @@ def _rent_periods(P: _Rows, proposal, lid, lease_old, amendment, redelivery, cur
                 P.add("Fleet", {"Tail": tail, "Redelivery_Date": last_end}, fixed=amendment)
 
 
-def _status(P: _Rows, u: dict, t: dict, need: list, asset: dict, kind: str) -> None:
+def _status(P: _Rows, u: dict, t: dict, need: list, asset: dict, kind: str) -> list[dict]:
+    """TSN / CSN / last shop visit stated in the contract (user decision 2026-12-18): never a Unit_Status row —
+    projections start only when the user enters the current fleet status. The stated figures stay on the
+    unit's Components row (TSN, CSN, TSN_CSN_As_Of, Last_SV_Date) and its installation row (when stated at
+    the installation date), and a still-needed item asks for the current status. Existing Unit_Status rows
+    are never changed: a differing value is returned as an information item (no choice)."""
     sn = _s(u.get("Unit_ID"))
-    ukind = _s(u.get("Unit_Kind")) or "ENGINE"
     tsn, csn, as_of = _f(u.get("TSN")), _f(u.get("CSN")), _date(u.get("As_Of"))
-    lsv, lsv_ev = _date(u.get("Last_SV_Date")), _slug(u.get("Last_SV_Event"))
+    lsv = _date(u.get("Last_SV_Date"))
     rows = [r for r in t["Unit_Status"] if _s(r.get("Unit_ID")).upper() == sn.upper()]
     has_counts = tsn is not None or csn is not None
     if has_counts and not as_of:
         _need(need, "status_date", f"Date of the TSN / CSN stated for {sn}.", "Engines & APU", unit=sn)
         has_counts = False
-    if not has_counts and not lsv:
-        if not rows:
-            _need(need, "status", f"Current status of {sn} (TSN / CSN / last shop visit).", "Engines & APU", unit=sn)
-        return
-    if rows:
-        lsv_rows = [r for r in rows if lsv_ev and _slug(r.get("Event_ID")) == lsv_ev] or (rows if len(rows) == 1 else [])
-        if lsv and not lsv_rows:
-            _need(need, "status", f"Which event the last shop visit of {sn} on {lsv} was (PRSV, LLP …).", "Engines & APU", unit=sn)
-        for r in rows:
-            rec = {"Unit_ID": r.get("Unit_ID"), "Event_ID": r.get("Event_ID")}
-            k = _k("Unit_Status", rec)
+    stated = {}
+    if has_counts:
+        stated.update({k: v for k, v in (("TSN", tsn), ("CSN", csn), ("TSN_CSN_As_Of", as_of)) if v is not None})
+    if lsv:
+        stated["Last_SV_Date"] = lsv
+    if stated:
+        P.add("Components", {"Component_ID": sn, **stated}, default="contract")
+    info = []
+    if not rows:
+        if stated:
+            bits = []
             if has_counts:
-                old_as = _date(r.get("TSN_CSN_As_Of"))
-                blank = _s(r.get("TSN")) == "" and _s(r.get("CSN")) == ""
-                newer = blank or (old_as is not None and as_of > old_as)
-                vals = {"TSN": tsn, "CSN": csn, "TSN_CSN_As_Of": as_of}
-                vals = {c: v for c, v in vals.items() if v is not None}
-                rec.update(vals)
-                for c in vals:
-                    P.defaults[("Unit_Status", k, c)] = "contract" if newer else "keep"
-            if lsv and r in lsv_rows:
-                old_l = _date(r.get("Last_SV_Date"))
-                rec["Last_SV_Date"] = lsv
-                P.defaults[("Unit_Status", k, "Last_SV_Date")] = "contract" if (not old_l or lsv > old_l) else "keep"
-            if len(rec) > 2:
-                P.add("Unit_Status", rec)
-        return
-    utype = _s(u.get("Unit_Type"))
-    if not utype:
-        comp = P.ups.get("Components", {}).get(_k("Components", {"Component_ID": sn})) or \
-            next((r for r in t["Components"] if _s(r.get("Component_ID")) == sn), {})
-        utype = _s(comp.get("Unit_Type"))
-    evs = _catalogue_events(t, ukind.upper(), utype)
-    if not evs:
-        _need(need, "status", f"Current status of {sn}: the Events list has no events for "
-                              f"{utype or 'its type'} — add them, then the status.", "Engines & APU", unit=sn)
-        return
-    for e in evs:
-        eid = _s(e.get("Event_ID"))
-        rec = {"Unit_ID": sn, "Event_ID": eid, "Driver": _s(e.get("Driver")) or None}
-        if has_counts:
-            rec.update({"TSN": tsn, "CSN": csn, "TSN_CSN_As_Of": as_of})
-        if lsv and (_slug(eid) == lsv_ev or len(evs) == 1):
-            rec["Last_SV_Date"] = lsv
-        P.add("Unit_Status", rec)
-    if lsv and not lsv_ev and len(evs) > 1:
-        _need(need, "status", f"Which event the last shop visit of {sn} on {lsv} was (PRSV, LLP …).", "Engines & APU", unit=sn)
+                nums = " / ".join(f"{w} {v:,.0f}" for w, v in (("TSN", tsn), ("CSN", csn)) if v is not None)
+                bits.append(f"{nums} as of {pd.Timestamp(as_of).strftime('%d %b %Y').lstrip('0')}")
+            if lsv:
+                bits.append(f"last shop visit {pd.Timestamp(lsv).strftime('%d %b %Y').lstrip('0')}")
+            _need(need, "status", f"Enter current status for {sn} (contract states {', '.join(bits)}).",
+                  "Engines & APU", unit=sn)
+        else:
+            _need(need, "status", f"Current status of {sn} (TSN / CSN / last shop visit).", "Engines & APU", unit=sn)
+        return info
+    for r in rows:
+        for f, v in stated.items():
+            ov = r.get(f)
+            if _cv(ov) == "" or _cv(ov) == _cv(v):
+                continue
+            info.append({"id": f"Unit_Status|{_s(r.get('Unit_ID'))}|{_s(r.get('Event_ID'))}|{f}", "sheet": "Unit_Status",
+                         "key": {"Unit_ID": r.get("Unit_ID"), "Event_ID": r.get("Event_ID")},
+                         "label": _label("Unit_Status", r), "field": f, "today": ov, "contract": v,
+                         "default": "keep", "choice": "keep", "info": True})
+    return info
 
 
 def _opening(P: _Rows, proposal, lid, default_date, cur, need) -> None:
