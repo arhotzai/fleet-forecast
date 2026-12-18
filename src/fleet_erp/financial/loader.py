@@ -25,12 +25,18 @@ from fleet_erp.financial import base
 SHEET_COLUMNS: dict[str, list[str]] = {
     "Leases": ["Lease_ID", "Asset_Kind", "Asset_ID", "Asset_Type", "Lessor", "Leased_Owned", "Delivery_Date",
                "Redelivery_Date", "Currency", "Monthly_Rent", "Rent_Escalation_Pct",
-               "Rent_Escalation_Date", "Notes", "Escalation_Frequency"],
+               "Rent_Escalation_Date", "Notes", "Escalation_Frequency",
+               # nothing (rent, MR, balances, invoice checks) is recorded before this date (blank = delivery)
+               "Record_From"],
     "Lease_Events": ["Lease_ID", "Event_ID", "Unit_ID", "Payment_Type", "Method", "Basis", "Rate",
                      "Rate_Table_ID", "Rate_Start_Date", "Escalation_Pct", "Escalation_Date",
                      "Reimbursable", "Reimbursement_Cap", "Delivery_Condition", "EOL_Direction",
                      "Adjustment_Method", "Adjustment_Date", "Params", "Period_No",
-                     "Escalation_Frequency"],
+                     "Escalation_Frequency",
+                     # charged only inside [Charge_From_Date, Rate_End_Date] (both inclusive; blank = the rate
+                     # start / the lease end) — engine / APU replacement: the removed unit's rate ends on the
+                     # removal date, the installed unit's rate is charged from the installation date
+                     "Charge_From_Date", "Rate_End_Date"],
     "Rate_Tables": ["Rate_Table_ID", "Ratio", "Derate", "Derate_To", "Rate"],
     "Derate": ["Unit_ID", "Year", "Month", "Derate_Pct", "Assumed_Derate_Pct"],
     # ── data platform v0.2 (all optional) ──
@@ -54,7 +60,8 @@ SHEET_COLUMNS: dict[str, list[str]] = {
 FINANCE_SHEETS = tuple(SHEET_COLUMNS)
 DATE_COLUMNS = {"Manufacture_Date", "Delivery_Date", "Redelivery_Date", "Rent_Escalation_Date", "Rate_Start_Date",
                 "Escalation_Date", "Adjustment_Date", "Period_Start", "Period_End", "Effective_From",
-                "As_Of_Date", "Date", "Start_Date", "End_Date", "Installed_Date", "Removed_Date"}
+                "As_Of_Date", "Date", "Start_Date", "End_Date", "Installed_Date", "Removed_Date",
+                "Record_From", "Charge_From_Date", "Rate_End_Date"}
 LEDGER_TYPES = ("ACCRUAL", "PAYMENT", "CLAIM", "REIMBURSEMENT", "ADJUSTMENT")
 INVOICE_LINE_TYPES = ("RENT", "MR", "EOL", "ADJUSTMENT", "OTHER")
 
@@ -273,6 +280,14 @@ def _load(ds, fm: FinanceModel) -> None:
             "params": _lease_params(r.get("Params"), issues, lid),
         })
         lease = fm.leases[-1]
+        rf = _d(r.get("Record_From"))
+        if rf is not None and not (dlv <= rf <= rdl):
+            issues.append(("WARNING", f"Lease {lid}: Record_From {rf:%Y-%m-%d} is outside the lease "
+                                      f"({dlv:%Y-%m-%d} to {rdl:%Y-%m-%d}) — ignored."))
+            rf = None
+        lease["record_from"] = rf
+        # first day anything is recorded: rent, MR, balances, claims, invoice checks (Record_From, else delivery)
+        lease["record_start"] = rf if rf is not None and rf > dlv else dlv
         if pers:
             bad = []
             if [p["period_no"] for p in pers] != list(range(1, len(pers) + 1)):
@@ -436,6 +451,7 @@ def _load(ds, fm: FinanceModel) -> None:
             "currency": _s(r.get("Currency")).upper(),        # the rate's own currency (else the lease's)
         })
         lev = fm.lease_events[-1]
+        _rate_window(lev, r, params, issues, where)
         pno = lev["period_no"]
         per = {p["period_no"]: p for p in fm.periods.get(lid, [])}
         if pno is not None and pno not in per:
@@ -445,6 +461,55 @@ def _load(ds, fm: FinanceModel) -> None:
             lev["rate_start"] = per[pno]["start"]     # period row escalates from its own start
 
     _load_history(fm, ds, lease_ids)
+
+
+PAYMENT_TYPES = ("MR", "EOL")
+
+
+def _yes_param(v) -> bool:
+    return v is True or str(v).strip().lower() in ("yes", "y", "true", "1", "on")
+
+
+def _rate_window(lev: dict, r: dict, params: dict, issues, where: str) -> None:
+    """When a rate is charged and how it is paid (engine / APU replacement, EOL ↔ MR by date):
+
+    * ``charge_from`` (column Charge_From_Date) / ``rate_end`` (column Rate_End_Date): the rate is
+      charged only on days inside [charge_from, rate_end]; blank = the rate start / the lease end. The
+      escalation still runs from Rate_Start_Date (a copied rate continues at the same level).
+    * ``paused`` (Params ``paused`` = [{"from", "to"}]): days not charged (the unit was off this lease
+      and came back).
+    * ``type_change`` (Params ``type_change_date`` + ``type_change_to`` MR | EOL): from that date the
+      rate is paid the other way ("Changes from <date> to MR / EOL").
+    * ``eol_to_reserve`` (Params ``eol_to_reserve`` yes / no, default no): an EOL payment of the rate
+      is added to its MR reserve on the payment date (claimable) instead of a one-off cash item.
+    * ``eol_paid`` (Params ``eol_paid_amount`` + ``eol_paid_date``): the EOL amount actually paid
+      replaces the computed one."""
+    lev["charge_from"] = _d(r.get("Charge_From_Date"))
+    lev["rate_end"] = _d(r.get("Rate_End_Date"))
+    if lev["charge_from"] is not None and lev["rate_end"] is not None and lev["rate_end"] < lev["charge_from"]:
+        issues.append(("WARNING", f"{where}: Rate_End_Date before Charge_From_Date — the rate is never charged."))
+    paused = []
+    for x in (params.get("paused") or []) if isinstance(params.get("paused"), list) else []:
+        a, b = (_d(x.get("from")), _d(x.get("to"))) if isinstance(x, dict) else (None, None)
+        if a is not None and b is not None and b >= a:
+            paused.append((a, b))
+    lev["paused"] = sorted(paused)
+    tc = None
+    d, to = _d(params.get("type_change_date")), _s(params.get("type_change_to")).upper()
+    if d is not None or to:
+        if d is None or to not in PAYMENT_TYPES:
+            issues.append(("WARNING", f"{where}: type_change_date / type_change_to (MR or EOL) incomplete — ignored."))
+        elif to == lev["payment_type"]:
+            issues.append(("WARNING", f"{where}: changes to {to} but is already {to} — ignored."))
+        elif to == "EOL" and lev["delivery_condition"] is None:
+            issues.append(("WARNING", f"{where}: changes to EOL from {d:%Y-%m-%d} but has no Delivery_Condition — "
+                                      "the change is ignored."))
+        else:
+            tc = {"date": d, "to": to}
+    lev["type_change"] = tc
+    lev["eol_to_reserve"] = _yes_param(params.get("eol_to_reserve"))
+    amt, pd_ = _n(params.get("eol_paid_amount")), _d(params.get("eol_paid_date"))
+    lev["eol_paid"] = {"amount": amt, "date": pd_} if amt is not None and pd_ is not None else None
 
 
 def _load_history(fm: FinanceModel, ds, lease_ids: set) -> None:

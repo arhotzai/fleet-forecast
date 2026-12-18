@@ -7,6 +7,7 @@ import pandas as pd
 
 from api import db_routes
 from fleet_erp.store import schema
+from helpers import principal
 from test_db_routes import api, as_  # noqa: F401  (fixture)
 
 A = as_("A")
@@ -91,9 +92,16 @@ def test_reserves_labels_orphans_and_move(api):  # noqa: F811
                              "Basis": "FC", "Rate": 348.73})
     _row(c, "Lease_Events", {"Lease_ID": "L-T", "Event_ID": "LLP", "Unit_ID": "V81003", "Payment_Type": "MR", "Method": "FLAT",
                              "Basis": "FC", "Rate": 348.73})
-    for ev, unit, bal in (("PRSV", None, 2220131.82), ("PRSV", "V81090", 2180057.35), ("LLP", "V81005", 538439.00)):
-        _row(c, "MR_Opening_Balances", {"Lease_ID": "L-T", "Event_ID": ev, "Unit_ID": unit, "As_Of_Date": "2026-10-31",
-                                        "Balance": bal, "Currency": "USD"})
+    _row(c, "MR_Opening_Balances", {"Lease_ID": "L-T", "Event_ID": "LLP", "Unit_ID": "V81005", "As_Of_Date": "2026-10-31",
+                                    "Balance": 538439.00, "Currency": "USD"})
+    # balances with no rate can no longer be typed in the app (plan §1: 400 with the lease's rates) — they come
+    # from an uploaded workbook: written straight to the store here
+    orphan_rows = [{"Lease_ID": "L-T", "Event_ID": "PRSV", "Unit_ID": unit, "As_Of_Date": "2026-10-31", "Balance": bal,
+                    "Currency": "USD"} for unit, bal in ((None, 2220131.82), ("V81090", 2180057.35))]
+    for ob in orphan_rows:
+        r = c.post("/db/table/MR_Opening_Balances/row", json={"row": ob}, headers=A)
+        assert r.status_code == 400 and "is not a rate of lease L-T" in r.json()["detail"]
+    db_routes.get_store().upsert_records(principal("A"), {"MR_Opening_Balances": orphan_rows})
     v = c.get("/db/reserves/L-T", headers=A).json()
     labels = {(i["event_id"], i["unit_id"]): i["label"] for i in v["items"]}
     assert labels[("LLP", None)] == "LLP · RH V81005 (other units)"

@@ -284,7 +284,8 @@ def close_estimates(ds, proj, month, invoice_lines: list[dict], docs: dict | Non
     rows = []
     key = ic._ymd(m)
     for l in fm.leases:
-        if l["owned"] or not (l["delivery"] <= m + pd.offsets.MonthEnd(0) and l["redelivery"] >= m):
+        if l["owned"] or not ((l.get("record_start") or l["delivery"]) <= m + pd.offsets.MonthEnd(0)
+                              and l["redelivery"] >= m):
             continue
         c = ic.Control(ds, proj, l["lease_id"])
         if not c.ok:

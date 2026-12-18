@@ -607,6 +607,36 @@ class Store(ABC):
         return self._write(ctx, {schema.BY_NAME[s].name: mk(r) for s, r in records.items() if r},
                            action=action, dry_run=dry_run)
 
+    def apply_rows(self, ctx, upserts: dict[str, list[dict]] | None = None,
+                   deletes: dict[str, list[dict]] | None = None, action: str = "edit",
+                   dry_run: bool = False) -> dict:
+        """Several sheets in ONE change: ``upserts`` = {sheet: [row dicts]} merged by key (columns sent
+        win, also blanks; columns not sent keep their value), ``deletes`` = {sheet: [key dicts]} (a key
+        that is not there is skipped). Used by the engine / APU replacement and the balance carry."""
+        upserts, deletes = dict(upserts or {}), dict(deletes or {})
+
+        def mk(sheet):
+            recs, gone = upserts.get(sheet) or [], deletes.get(sheet) or []
+
+            def mutate(sp, rows, cols):
+                dels = []
+                for kd in gone:
+                    k = normalize_key(sp, kd)
+                    if k is not None and k in rows:
+                        rows.pop(k)
+                        dels.append(k)
+                file_rows, fcols = [], []
+                for i, rec in enumerate(recs):
+                    r, fcols = self._build_row(sp, rows, fcols, rec, None, i)
+                    file_rows.append(r)
+                ups, cols = self._merge_rows(sp, rows, cols, file_rows, fcols, lambda s, k: True)
+                return ups, dels, cols
+            return mutate
+        sheets = [s for s in dict.fromkeys(list(upserts) + list(deletes)) if upserts.get(s) or deletes.get(s)]
+        if not sheets:
+            raise BadRequest("Nothing to save.")
+        return self._write(ctx, {schema.BY_NAME[s].name: mk(s) for s in sheets}, action=action, dry_run=dry_run)
+
     def set_escalation(self, ctx, lease_id: str, event_id: str, unit_id: str | None, year: int,
                        pct: float | None, onward: bool = False) -> dict:
         """Escalation % for one year ("2027") or from that year onward ("2027+") on a lease event's

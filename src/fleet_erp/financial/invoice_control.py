@@ -205,7 +205,7 @@ class Control:
     # ── columns ──
     def _lev(self, event_id, unit_id):
         levs = [v for v in self.fm.lease_events if v["lease_id"] == self.lease_id and v["event_id"] == event_id
-                and v["unit_id"] in (unit_id, "") and v["payment_type"] == "MR"]
+                and v["unit_id"] in (unit_id, "") and fe.is_mr_rate(v)]
         levs.sort(key=lambda v: 0 if v["unit_id"] == unit_id else 1)
         return levs[0] if levs else None
 
@@ -345,10 +345,11 @@ class Control:
         return self.est.get((m, label))
 
     def months(self, last_invoiced=None) -> list[pd.Timestamp]:
-        """Delivery month → the later of the status month and the last invoiced month (§9.1)."""
+        """Record start (Record_From, else delivery) month → the later of the status month and the last
+        invoiced month (§9.1)."""
         if not self.ok:
             return []
-        a, rdl = _ms(self.lease["delivery"]), _ms(self.lease["redelivery"])
+        a, rdl = _ms(self.lease.get("record_start") or self.lease["delivery"]), _ms(self.lease["redelivery"])
         b = min(self.status_month, rdl) if rdl is not None else self.status_month
         if last_invoiced is not None and last_invoiced > b:
             b = last_invoiced
@@ -1383,6 +1384,8 @@ def grid(control: Control, category: str, lines: list[dict], docs: dict | None =
     if not control.ok:
         return out
     control.control_from = control_from(control.ds, lines, control.status_month)
+    if control.lease.get("record_from") is not None:        # nothing is checked before Record_From
+        control.control_from = max(control.control_from, _ms(control.lease["record_start"]))
     out["control_from"] = _ymd(control.control_from)
     mine = _mine(control, lines, docs)
     by_cell: dict[tuple, list] = {}
@@ -1558,8 +1561,14 @@ def global_candidates(ds, month=None) -> list[dict]:
                         "position": None, "basis": "MONTH"})
         seen = set()
         for v in fm.lease_events:
-            if v["lease_id"] != l["lease_id"] or v["payment_type"] != "MR":
+            if v["lease_id"] != l["lease_id"] or not fe.is_mr_rate(v):
                 continue
+            if m is not None:                    # in force that month: charged and paid as MR on one of its days
+                w = fe.mr_window(v)
+                me = m + pd.offsets.MonthEnd(0)
+                if (w[0] is not None and w[0] > me) or (w[1] is not None and w[1] < m) \
+                        or not fe.rate_in_force(v, m, me):
+                    continue
             e = v["event_id"]
             if v["unit_id"]:
                 units = [v["unit_id"]]

@@ -169,9 +169,34 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
             "lessor_contribution_escalated": str(params.get("lessor_contribution_escalated", True)).lower() not in ("false", "0", "no", "fixed"),
             "revisions": [{"effective_from": _d(h.get("Effective_From")).strftime("%Y-%m-%d"), "table_id": _s(h.get("Rate_Table_ID"))} for h in revisions],
             "applied": applied, "years": [str(y) for y in years], "rows": rows,
+            # when the rate is charged and how it is paid (engine / APU replacement, EOL ↔ MR by date)
+            **rate_window_fields(ev, params),
         })
     return {"lease_id": lease_id, "lease": {k: (None if v is None else str(v)) for k, v in (lease or {}).items() if not str(k).startswith("_")},
             "cards": sorted(cards, key=lambda c: (c["event_id"], c["unit_id"] or ""))}
+
+
+def _ymd(v) -> str | None:
+    d = _d(v)
+    return d.strftime("%Y-%m-%d") if d is not None else None
+
+
+def rate_window_fields(ev: dict, params: dict | None = None) -> dict:
+    """Charge_From_Date / Rate_End_Date and the Params of a payment-type change, for the screens:
+    {charge_from, rate_end, paused [{from, to}], type_change {date, to} | None, type_change_text,
+    eol_to_reserve, eol_paid {amount, date} | None}."""
+    p = params if params is not None else _params(ev.get("Params"))
+    tc_d, tc_to = _ymd(p.get("type_change_date")), _s(p.get("type_change_to")).upper()
+    tc = {"date": tc_d, "to": tc_to} if tc_d and tc_to in ("MR", "EOL") else None
+    paused = [{"from": _ymd(x.get("from")), "to": _ymd(x.get("to"))} for x in (p.get("paused") or [])
+              if isinstance(x, dict) and _ymd(x.get("from")) and _ymd(x.get("to"))] if isinstance(p.get("paused"), list) else []
+    paid = {"amount": _f(p.get("eol_paid_amount")), "date": _ymd(p.get("eol_paid_date"))} \
+        if _f(p.get("eol_paid_amount")) is not None and _ymd(p.get("eol_paid_date")) else None
+    return {"charge_from": _ymd(ev.get("Charge_From_Date")), "rate_end": _ymd(ev.get("Rate_End_Date")),
+            "paused": paused, "type_change": tc,
+            "type_change_text": f"Changes from {pd.Timestamp(tc_d).strftime('%d %b %Y').lstrip('0')} to {tc_to}" if tc else None,
+            "eol_to_reserve": str(p.get("eol_to_reserve")).strip().lower() in ("yes", "y", "true", "1", "on"),
+            "eol_paid": paid}
 
 
 def charged_from_lines(card: dict, lines, today=None, own_units=None) -> None:
