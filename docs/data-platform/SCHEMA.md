@@ -1,6 +1,6 @@
 # FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
 
-Version: v1.17 (2026-12-18). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+Version: v1.18 (2026-12-18). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
 downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 added the TAT
 round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
 overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
@@ -89,9 +89,27 @@ charges from the start dates; no projection without status and `GET /forecast/mi
 backend 16f440f (Components follow Fleet and installations, `POST /db/components/sync`; other
 invoice names, taught names and line order; rate in force beside a rate difference, §B5.16),
 frontend cd88304 and b9afc5f (§B7.5, §B7.7, §B7.8), the live run of migrations 20261217000100 /
-20261217000200 (§B3.6) and the approved roadmap `PLAN_20261218_FULL.md` (§B12).
-It covers both repositories up to backend `16f440f` (`~/fleet-erp`, 2026-10-20 → 2026-12-18) and
-frontend `b9afc5f` (`~/fleet-forecast-ui`, 2026-12-18). Uncommitted working-tree edits are not described.
+20261217000200 (§B3.6) and the approved roadmap `PLAN_20261218_FULL.md` (§B12); v1.18 adds plan
+step 1 (backend 379c565, frontend 5c40a3b; spec `docs/finance/unit_replacement_and_payment_type.md`,
+§B5.19): engine / APU replacement in one change (`POST /db/leases/{id}/replace-unit`, same or new
+rate, the old balance stays unless carried, close, opening balance, dry-run summary), "Carry balance
+to…" (`POST /db/reserves/{id}/carry`), balances and claims only on a rate of the lease, the new
+columns `Leases.Record_From`, `Lease_Events.Charge_From_Date` / `Rate_End_Date`, the Params keys
+`paused`, `type_change_date` / `type_change_to`, `eol_to_reserve`, `eol_paid_amount` /
+`eol_paid_date` (§B3.4, §B3.7), "Record from", rent periods (`/db/leases/{id}/periods`,
+`/record-from`), MR ↔ EOL from a date and "EOL paid becomes MR reserve"
+(`POST /db/rates/{id}/payment-type`), the store's `apply_rows`, the guided "Add an asset" form and
+the on-screen word filter `plainText` (§B6.3, §B7.5, §B7.6, §B9); and the contract-reading schema
+sent with optional fields as strings (backend 86031b5, §B6.3).
+It covers both repositories up to backend `abc6ccd` (`~/fleet-erp`, 2026-10-20 → 2026-12-18; the
+commits after 86031b5 change only `docs/finance/PLAN_20261218_FULL.md` and
+`docs/commercial/COMMERCIAL_SCHEMA.md`) and frontend `5c40a3b` (`~/fleet-forecast-ui`,
+2026-12-18). Uncommitted working-tree edits are not described.
+
+The business side (product, plans and pricing, AI usage and billing, hosting phases, trust,
+moving to Azure / AWS, invoice intake, data levels and onboarding) is a separate document,
+`docs/commercial/COMMERCIAL_SCHEMA.md` (v0.3 at backend 8875af2). It is a reference only and is not
+copied here.
 
 How this document is built:
 - **Part A** is the approved data-platform schema v0.2 of 2026-12-07, kept word for word. It holds
@@ -528,7 +546,14 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   `EnginesApu` (the Engines & APU tab, wrapping the `Installations` panel);
   `src/components/db/ReplaceUnit.tsx` holds `ReplaceUnit` (the Overview's "Replace engine / APU"
   form) and the helpers `dayBefore`, `posLabel`, `clashOf`, `replaceProblem` (frontend 06a770d,
-  §B7.5); since frontend 1077b95 also `parseLife` and the prop `initialPos`.
+  §B7.5); since frontend 1077b95 also `parseLife` and the prop `initialPos`; since frontend
+  5c40a3b also `posCode`, `unitEvents` and the prop `leaseId` (the form calls the replace route).
+  Frontend 5c40a3b adds `src/lib/step1.ts` (types of the step 1 routes, `parseAmount`, `isDay`,
+  `plainText`), `src/components/db/AddAssetGuided.tsx` (`AddAssetGuided`, `assetProblem`,
+  `assetWrites`; Lease Manager "Add an asset"), `RecordFrom`, `periodProblem`, `periodBody` in
+  `LeaseDetails.tsx`, `CarryForm`, `rateName`, `unitsOf`, `carryTargets` in `ReservesClaims.tsx`,
+  `PaymentTypeChange`, `keptParams`, `WIZARD_PARAMS` in `RateTableWizard.tsx` and `windowNotes` in
+  `RatesByAsset.tsx` (§B7.5).
   `src/components/db/OnWingCards.tsx` (1077b95) holds `onWing`, `OnWingCards`, `numOrNull`,
   `lifeTxt` (the on-wing cards of Engines & APU). `src/lib/rateDelete.ts` (1077b95) holds
   `rateDeletePlan`, `deleteRate`, `sameRate` (deleting a rate, §B7.5). `src/lib/format.ts` holds
@@ -581,6 +606,13 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
     rent from the Fleet record `test_blank_lease_rent_uses_the_fleet_record`, all-engines rate on
     the installed engines `test_all_engines_rate_without_projection_uses_installed_engines_minus_own_rate`,
     amended-rate escalation `test_amended_rate_escalates_with_the_contract_from_its_date`)
+  - `tests/finance/test_plan_20261218.py` (backend 379c565, 13 tests): replacement r1–r5,
+    Record_From rf1–rf3, EOL ↔ MR e1–e5 (§B5.19 worked examples);
+    `tests/store/test_plan_20261218_routes.py` (379c565, 9 tests: replace dry run then one change,
+    default stays then carry later, all-units rate with new rate / close / opening, refusals, unit
+    back, balances only on a rate, rent periods, record-from, payment type; §B6.3);
+    `tests/store/test_extraction_schema_limits.py` (86031b5, 3 tests: ≤ 16 union types in the
+    contract and invoice schemas, contract decode)
   - `tests/finance/test_platform_engine.py`: lease periods, rate history, opening balances,
     reimbursement, lessor contribution (since e82fdb1 `test_ob_example1_opening_balance_and_ledger`
     and `test_ob_example3_mid_month_opening_balance` assert the entered-balance rules of §B5.4)
@@ -694,7 +726,33 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   date"). `src/components/db/ReplaceUnit.test.tsx` also (1077b95): opened for APU the position
   is "APU"; "TSN / CSN must be numbers"; the new row carries Installed_TSN 30120.5 /
   Installed_CSN 15200; `parseLife` "" / "45,210.5" / "45 210,5" / "1,5" → null / 45210.5 /
-  45210.5 / 1.5, "abc" → NaN.
+  45210.5 / 1.5, "abc" → NaN. **Since frontend 5c40a3b** (fake data): `ReplaceUnit.test.tsx`
+  rewritten for the route (`posCode` LHENG / RH / APU → LH / RH / APU; `unitEvents` ESN-A2 RHENG →
+  ["LLP", "PRSV"], ESN-A1 LHENG → ["PRSV"], APU-A3 → ["APU"]; the Removed cell "ESN-A1", Removal
+  date shown "2027-02-28" for an installation on 2027-03-01, "Old engine's balance stays with
+  ESN-A1"; Check sends `{position: "RH", old_unit: "ESN-A2", new_unit: "ESN-S1", date:
+  "2027-03-15", …, dry_run: true}` and Save the same with `dry_run: false`; a change after Check
+  needs a new Check; carry line "PRSV: 2,180,057.35 from ESN-A1 → ESN-S1 on 15 Mar 2027"; Close
+  date default "2027-03-14"; "Fill in the new rate"; a backend 400 inline);
+  `ReservesCarry.test.tsx` (`unitsOf`, `carryTargets`; preview "450,280.00 from ESN-A1 → ESN-S1 on
+  14 Mar 2027 · ESN-S1: 0.00 → 450,280.00 on 14 Mar 2027"; "Nothing to carry: …" inline; balance
+  and claim rate dropdowns "PRSV LH ESN-A1", "PRSV LH ESN-S1", "LLP LH ESN-A1");
+  `RentPeriods.test.tsx` (`periodProblem`, `periodBody` → `{start: "2029-10-01", end:
+  "2030-09-30", rent: 240000, esc_pct: null, esc_date: null, esc_freq: "Annual", reason:
+  "Extension", notes: null}`; edit prefilled 270000 / 2.5 / 2025-10-01; delete list "Rate PRSV ·
+  ESN-A1", "Rate change PRSV · ESN-A1 from 1 Jan 2028"; Record from "Delivery" → 2026-03-15 with
+  "Balances dated before 15 Mar 2026: PRSV · ESN-A1 31 Dec 2025 (50,000.00)", and back to
+  delivery); `RateWizardStep1.test.tsx` (`keptParams` keeps paused and the type change; the
+  payment-type call `{event_id: "PRSV", unit_id: null, change_date: "2027-01-01", to: "MR",
+  eol_to_reserve: true, eol_paid_amount: 375000, eol_paid_date: "2027-01-01"}`; no call without a
+  change; a 400 inline; `onBuild` hands the body back); `AddAssetGuided.test.tsx` (aircraft
+  TEST-02: Fleet with MSN 9002, Components type V2527-A5, one installation per unit, reload only on
+  the last write, "Lease and rates" → `{asset: "TEST-02", tab: "rates"}`; spare engine ESN-S7;
+  problems "TEST-01 is already in the fleet", "ESN-BUSY is on TEST-01 on that date", "e1 is
+  entered twice"); `src/lib/step1.test.ts` (`parseAmount` "" / "2,180,057.35" / "450 280,5" /
+  "$1,000" → null / 2180057.35 / 450280.5 / 1000; `plainText`: "Close note: computed 0.00" →
+  "Close note: Balance 0.00; difference 0.00", "A correction was performed on the accrual" → "A
+  change was done on the MR").
 
 ## B3. Data model
 
@@ -712,6 +770,11 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   row. Nothing is deleted unless the user asks (delete row, Erase this tab, replace-the-list for
   the LLP registry).
 - Every change writes one `audit_log` entry with an action name.
+- **Several sheets in one change** (`Store.apply_rows(ctx, upserts, deletes, action, dry_run)`,
+  backend 379c565): `upserts` = {sheet: [rows]} merged by key (columns sent win, also blanks;
+  columns not sent keep their value), `deletes` = {sheet: [key dicts]} (a missing key is skipped);
+  nothing to save → "Nothing to save.". Used by the engine / APU replacement ("replace unit") and
+  the balance carry ("carry balance"): one audit entry, `dry_run` writes nothing (§B6.3).
 - `tenant_sheets` stores each sheet's column order and row count, so an export rebuilds the same
   layout.
 - `tenants.last_updated_at` is "the date of the latest update" shown in the app.
@@ -773,13 +836,13 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 
 | Sheet (table) | Key | Columns | Meaning / allowed values |
 |---|---|---|---|
-| Leases (wb_leases) | Lease_ID | Lease_ID, Asset_Kind, Asset_ID, Asset_Type, Lessor, Leased_Owned, Delivery_Date, Redelivery_Date, Currency, Monthly_Rent, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Notes | One lease per asset. `Asset_Kind` AIRCRAFT / ENGINE / APU. `Asset_ID` = tail for aircraft, serial for engine / APU. New aircraft leases get `Lease_ID` = the tail code after the dash (SX-DVS → DVS), and engines / APUs get the serial. Owned leases produce no lines. `Monthly_Rent` blank (or not a number) = no rent entered: the forecast, the Rent schedule and the Overview use the Fleet record's rent (`Tail` = Asset_ID; Monthly_Rent_USD, else Monthly_Rent_EUR), else none (§B5.8). `Currency` blank = that Fleet column's currency, else USD. Since backend fd2fa77 an optional column `Params` (JSON object; no migration, rows are JSON; not in the sheet's column list) holds lease-wide settings: `claim_balance_at` (return / induction, §B5.4; a rate's own Params win), `rent_grace_days`, `reserve_due_working_day`, `claim_reminder_days` (§B5.17). Text that is not a JSON object → WARNING "Lease <id>: Params is not a valid JSON object — ignored.". |
+| Leases (wb_leases) | Lease_ID | Lease_ID, Asset_Kind, Asset_ID, Asset_Type, Lessor, Leased_Owned, Delivery_Date, Redelivery_Date, Currency, Monthly_Rent, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Notes, Record_From | One lease per asset. `Asset_Kind` AIRCRAFT / ENGINE / APU. `Asset_ID` = tail for aircraft, serial for engine / APU. New aircraft leases get `Lease_ID` = the tail code after the dash (SX-DVS → DVS), and engines / APUs get the serial. Owned leases produce no lines. `Monthly_Rent` blank (or not a number) = no rent entered: the forecast, the Rent schedule and the Overview use the Fleet record's rent (`Tail` = Asset_ID; Monthly_Rent_USD, else Monthly_Rent_EUR), else none (§B5.8). `Currency` blank = that Fleet column's currency, else USD. Since backend fd2fa77 an optional column `Params` (JSON object; no migration, rows are JSON; not in the sheet's column list) holds lease-wide settings: `claim_balance_at` (return / induction, §B5.4; a rate's own Params win), `rent_grace_days`, `reserve_due_working_day`, `claim_reminder_days` (§B5.17). Text that is not a JSON object → WARNING "Lease <id>: Params is not a valid JSON object — ignored.". **`Record_From`** (date, backend 379c565; no migration, rows are JSON; in `financial/loader.py` `SHEET_COLUMNS` and `DATE_COLUMNS`): nothing (rent, MR, ledger rows, claims, balances, invoice checks, Cash Flows) is recorded before it; blank = from delivery. A balance dated on or before it is the opening balance the reserve starts from. A date outside [Delivery_Date, Redelivery_Date] → WARNING "Lease <id>: Record_From <YYYY-MM-DD> is outside the lease (<delivery> to <redelivery>) — ignored.". The loader keeps `record_from` and `record_start` = Record_From when it is after delivery, else Delivery_Date (§B5.19). Set by `POST /db/leases/{id}/record-from` (§B6.3) and the Overview "Record from" (§B7.5); Edit details does not offer it. |
 | Lease_Periods (wb_lease_periods) | Lease_ID, Period_No | Lease_ID, Period_No, Period_Start, Period_End, Monthly_Rent, Currency, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Reason, Notes | `Reason` Original / Extension / Amendment. With no rows, one implicit period runs from Delivery_Date to Redelivery_Date with the lease's rent (blank lease rent: the Fleet record's Monthly_Rent_USD, else Monthly_Rent_EUR — in the forecast §B5.8, the Rent schedule and when a rent step writes Period 1). A blank Monthly_Rent is "no rent" (null), never 0; in the forecast a period row with a blank rent takes the lease's rent (after the Fleet fallback). The rows drive the RENT lines (§B5.8). The Lease overview's Rent schedule writes them through the rent-step routes (§B5.8.1): the first step writes the implicit period out as Period 1 (Reason "Original"), each step splits the period containing its date, and periods are renumbered 1…n in date order. `Rent_Escalation_Pct` blank = no escalation in that period. Rent lines start at Period 1's `Period_Start` (the implicit period: Delivery_Date); since frontend 1077b95 the Rent schedule's "Rent charged from" edits Period 1's `Period_Start` (or writes Period 1 when there are no rows, §B7.5). |
-| Lease_Events (wb_lease_events) | Lease_ID, Event_ID, Unit_ID, Period_No | Lease_ID, Event_ID, Unit_ID, Payment_Type, Method, Basis, Rate, Rate_Table_ID, Rate_Start_Date, Escalation_Pct, Escalation_Date, Escalation_Frequency, Reimbursable, Reimbursement_Cap, Delivery_Condition, EOL_Direction, Adjustment_Method, Adjustment_Date, Params, Period_No, Currency | One rate. `Payment_Type` MR / EOL. `Method`: §B5.2. `Basis` FH / FC / MONTH / APU_HR. Blank `Unit_ID` means every unit carrying the event on the asset. `Currency` is the rate's own currency (blank = the lease currency). `Reimbursable` Yes (blank = Yes) / No. `EOL_Direction` MIRROR / ONE_WAY. `Adjustment_Method` ANNUAL_TRUE_UP or blank. `Params`: JSON, §B3.7. `Period_No` blank = the row governs every lease period; a number = only that period (its own row first, else the blank row; a period with neither gets no MR / EOL). Rent steps shift these numbers, copy a split period's rows to its new part and move a removed period's rows to the period it joins (§B5.8.1). |
+| Lease_Events (wb_lease_events) | Lease_ID, Event_ID, Unit_ID, Period_No | Lease_ID, Event_ID, Unit_ID, Payment_Type, Method, Basis, Rate, Rate_Table_ID, Rate_Start_Date, Escalation_Pct, Escalation_Date, Escalation_Frequency, Reimbursable, Reimbursement_Cap, Delivery_Condition, EOL_Direction, Adjustment_Method, Adjustment_Date, Params, Period_No, Currency, Charge_From_Date, Rate_End_Date | One rate. `Payment_Type` MR / EOL. `Method`: §B5.2. `Basis` FH / FC / MONTH / APU_HR. Blank `Unit_ID` means every unit carrying the event on the asset. `Currency` is the rate's own currency (blank = the lease currency). `Reimbursable` Yes (blank = Yes) / No. `EOL_Direction` MIRROR / ONE_WAY. `Adjustment_Method` ANNUAL_TRUE_UP or blank. `Params`: JSON, §B3.7. `Period_No` blank = the row governs every lease period; a number = only that period (its own row first, else the blank row; a period with neither gets no MR / EOL). Rent steps shift these numbers, copy a split period's rows to its new part and move a removed period's rows to the period it joins (§B5.8.1). **`Charge_From_Date` / `Rate_End_Date`** (dates, backend 379c565; no migration; in `SHEET_COLUMNS` / `DATE_COLUMNS`): the rate is charged only on days inside [Charge_From_Date, Rate_End_Date], both inclusive; blank = the rate start / the lease end. The escalation still runs from `Rate_Start_Date` (a copied rate continues at the same level). Written by an engine / APU replacement (removed unit: Rate_End_Date = removal date; installed unit: Charge_From_Date = installation date, §B5.19) and editable through `POST /db/rates/{lease}/event`. Rate_End_Date before Charge_From_Date → WARNING "<where>: Rate_End_Date before Charge_From_Date — the rate is never charged.". |
 | Rate_History (wb_rate_history) | Lease_ID, Event_ID, Unit_ID, Effective_From | Lease_ID, Event_ID, Unit_ID, Effective_From, Period_No, Rate, Rate_Table_ID, Basis, Currency, Escalation_Frequency, Reason, Source, Notes | Dated rates and tables. `Reason` Contract / Escalation / True-up / Amendment. `Source` Invoice / Letter / Calculated. Notes "Applied rate" marks the applied (billed) rate of a reconciliation year. `Period_No` blank = every period; a row numbered for a period follows the rent steps (§B5.8.1). `Escalation_Frequency` blank = the Lease_Events row's. An Amend row (§B7.5) has blank Period_No and Escalation_Frequency, so it escalates with the Lease_Events row's %, frequency and anniversary dates (§B5.3). |
 | Rate_Tables (wb_rate_tables) | Rate_Table_ID, Ratio, Derate | Rate_Table_ID, Ratio, Derate, Derate_To, Rate | Rate matrices. `Ratio` = FH/FC. `Derate` % (and `Derate_To` for bands). Table IDs written by the app: `<Lease_ID>-<Event_ID>[-<Unit_ID>]-<year>`. |
-| MR_Opening_Balances (wb_mr_opening_balances) | Lease_ID, Event_ID, Unit_ID, As_Of_Date | Lease_ID, Event_ID, Unit_ID, As_Of_Date, Balance, Currency, Notes | Reserve balance at the close of a date (e.g. a lessor statement). Every row resets the running balance from its date, also rows dated after Config As_Of_Date; older rows stay in force for their own date (§B5.4, backend e82fdb1). A row dated before delivery stands at delivery; a row dated after redelivery is not used; a row in another currency than the reserve's is left out (C11). Rows entered with a rate carry Notes "Entered with the rate". |
-| MR_Ledger (wb_mr_ledger) | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference, Amount, Currency, Notes | `Type` Accrual / Payment / Claim / Reimbursement / Adjustment. Each row replaces the computed line of its own month and reserve only, in any month (§B5.4, backend e82fdb1). Claims entered on Reserves & claims are `Claim` rows with a positive `Amount`, `Reference` (typed, else `CLAIM-<date>`) and `Currency` = the form's Currency field upper-cased (blank = null = the lease currency; frontend 1051b48). Invoice Controlling posts `Reference` "<invoice no.>/<line no.>"; since backend fd2fa77 a reopened line adds the reversal "<ref> reopened" (Notes "reopened: <reason>") and a later approval "<ref> (2)", "(3)" …; the engine drops a "<ref> reopened" row together with the rows it takes back (§B5.4, §B5.16). |
+| MR_Opening_Balances (wb_mr_opening_balances) | Lease_ID, Event_ID, Unit_ID, As_Of_Date | Lease_ID, Event_ID, Unit_ID, As_Of_Date, Balance, Currency, Notes | Reserve balance at the close of a date (e.g. a lessor statement). Every row resets the running balance from its date, also rows dated after Config As_Of_Date; older rows stay in force for their own date (§B5.4, backend e82fdb1). A row dated before delivery stands at delivery; a row dated after redelivery is not used; a row in another currency than the reserve's is left out (C11). Rows entered with a rate carry Notes "Entered with the rate". Since backend 379c565: a row dated on or before the lease's Record_From is the opening balance (note "(record start)"); a row added or edited in the app (`POST`/`PUT /db/table/MR_Opening_Balances/row`) must name a rate of the lease (§B5.19 "Balances belong to a rate"); a carry writes two rows on the date (Notes "Carried to <unit> on <D Mon YYYY>" / "Carried from <unit> on <D Mon YYYY>" at a replacement, "<amount> carried from <unit> on <D Mon YYYY>" from Reserves & claims), a close writes Balance 0 (Notes "Balance of <unit> closed (<amount> paid on <D Mon YYYY>)"), an opening balance at a replacement Notes "Opening balance of <unit> at installation". Rows written straight to the store (uploaded workbook) are not checked. |
+| MR_Ledger (wb_mr_ledger) | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference, Amount, Currency, Notes | `Type` Accrual / Payment / Claim / Reimbursement / Adjustment. Each row replaces the computed line of its own month and reserve only, in any month (§B5.4, backend e82fdb1). Claims entered on Reserves & claims are `Claim` rows with a positive `Amount`, `Reference` (typed, else `CLAIM-<date>`) and `Currency` = the form's Currency field upper-cased (blank = null = the lease currency; frontend 1051b48). Invoice Controlling posts `Reference` "<invoice no.>/<line no.>"; since backend fd2fa77 a reopened line adds the reversal "<ref> reopened" (Notes "reopened: <reason>") and a later approval "<ref> (2)", "(3)" …; the engine drops a "<ref> reopened" row together with the rows it takes back (§B5.4, §B5.16). Since backend 379c565: rows dated before the lease's Record_From are not recorded (INFO "Lease <id> <event> <unit>: <n> MR_Ledger row(s) before Record_From <date> — not recorded (the opening balance holds them)."); a row added or edited in the app must name a rate of the lease ("claim" for Type Claim, else "ledger entry"; §B5.19); closing a balance at a replacement writes Type "Claim", Reference `CLOSE-<unit>-<YYYY-MM-DD>`, Notes "Balance of <unit> closed at the replacement". |
 | Lease_Provisions (wb_lease_provisions) — migration 20261213000100 | Lease_ID, Provision_ID | Lease_ID, Provision_ID, Type, Start_Date, End_Date, Params, Notes | `Type` RENT_REDUCTION ("Rent reduction — spare engine / APU installed") / OTHER ("Other provision"). `Provision_ID` = `RR-` or `SP-` + a base-36 time stamp. `Params`: §B3.7. Shown and edited on the Lease Manager Terms tab (§B7.5). |
 
 ### B3.5 Documents, invoices, notifications, workspace
@@ -938,6 +1001,14 @@ costs and the accounting calendar therefore save and load on the live database.
 | llp_reserve | per_llp / pooled | How an LLP reserve pays claims. |
 | llp_escalation | catalog (default) / pct | Escalation of a catalogue LLP rate. |
 | opening_balance | number (legacy) | Still read. New balances go to MR_Opening_Balances. |
+| paused | `[{"from": "YYYY-MM-DD", "to": "YYYY-MM-DD"}]` | Backend 379c565. Days not charged (both inclusive): the unit was off this lease and came back (written by a replacement that puts a unit back, §B5.19). Entries with a missing / unreadable date or `to` < `from` are skipped. |
+| type_change_date, type_change_to | date, MR / EOL | Backend 379c565. From that date the rate is paid the other way ("Changes from <D Mon YYYY> to MR / EOL"). Incomplete (one of the two missing or `to` not MR / EOL) → WARNING "<where>: type_change_date / type_change_to (MR or EOL) incomplete — ignored."; `to` = the row's own Payment_Type → WARNING "<where>: changes to <to> but is already <to> — ignored."; to EOL without Delivery_Condition → WARNING "<where>: changes to EOL from <date> but has no Delivery_Condition — the change is ignored." (§B5.19) |
+| eol_to_reserve | yes / no (also true / 1 / on / y; default no) | Backend 379c565. "EOL paid becomes MR reserve": the rate's EOL payment is added to its MR reserve on the payment date (claimable) instead of a one-off cash item. |
+| eol_paid_amount, eol_paid_date | number, date | Backend 379c565. The EOL amount actually paid and its date; both needed, then it replaces the computed EOL (§B5.19). |
+
+The five keys above are written by `POST /db/rates/{lease}/payment-type` (type change, eol_*) and
+by `POST /db/leases/{lease}/replace-unit` (paused) and are also editable through `POST
+/db/rates/{lease}/event` (§B6.3). The rate wizard keeps them on Edit (`keptParams`, §B7.5).
 
 **Lease_Provisions.Params keys (RENT_REDUCTION):**
 - `positions`: subset of LH, RH, APU.
@@ -1343,6 +1414,10 @@ aircraft_family, family A320ceo}`.
       asserted.
 
 ### B5.4 MR accrual, reserve, claims
+- **When a rate accrues** (since backend 379c565): only inside its MR window — Charge_From_Date /
+  Rate_End_Date, minus `paused` days, and a change of payment type (MR → EOL stops the day before;
+  EOL → MR starts on the change date); nothing before the lease's Record_From; the unit's flying in
+  a month follows its Unit_Movements installation that month. Formulas and examples: §B5.19.
 - **Accrual:**
   - `accrual = units × rate`, where units = FH / FC / APU hours / 1 (MONTH), prorated in boundary
     months.
@@ -1694,8 +1769,14 @@ unchanged: each month's rate is the matrix interpolated at that month's ratio, e
 - An event the projection marks `no_status` (§B4.3, backend e87ecfa): no EOL, WARNING "Lease <id>
   EOL <eid> <uid>: no status for this event (no Unit_Status, Event_History or last shop visit
   date) — EOL not computed.".
+- Since backend 379c565 an EOL rate can change to MR (settled on the change date), an MR rate can
+  change to EOL (only the use since the change is compensated), the amount actually paid can be
+  entered, and the payment can go into the MR reserve (§B5.19).
 
 ### B5.8 Rent and provisions
+- **Record_From** (backend 379c565): rent starts at max(period start, Record_From) and the
+  provisions' rent reductions before the Record_From month are dropped; the escalation still counts
+  from the period's own start (§B5.19).
 - **Rent** per period: `Monthly_Rent × escalation`, prorated by days in the boundary months
   (§B5.3).
   - Periods = the lease's Lease_Periods rows; with none, one implicit period from Delivery_Date to
@@ -3274,6 +3355,240 @@ position + serial. Pure functions over plain rows; never raise. Separator `SEP` 
   (LLP, V1005). Cash Flows of an all-units LLP row plus an E-901 row: {"LLP · LH E-901", "LLP ·
   RH E-902 (other units)"}.
 
+### B5.19 Engine / APU replacement, Record_From, MR ↔ EOL by date (plan step 1, backend 379c565)
+
+Code: `financial/replacement.py` (new; pure functions over plain table rows, `ValueError` text =
+the 400 message), `financial/engine.py`, `financial/loader.py` (`_rate_window`),
+`financial/rates_view.py` (`rate_window_fields`), `financial/invoice_control.py`,
+`financial/accounting_close.py`, `api/db_routes.py`, `store/base.py` (`apply_rows`). Spec
+`docs/finance/unit_replacement_and_payment_type.md`. Tests `tests/finance/test_plan_20261218.py`,
+`tests/store/test_plan_20261218_routes.py` (all data fictional). Plan
+`docs/finance/PLAN_20261218_FULL.md` §1–§3.
+
+**Storage** (no migration: rows are JSON in `data jsonb`, §B3.1):
+
+| What | Where |
+|---|---|
+| Rate charged from a date (installed unit) | `Lease_Events.Charge_From_Date` (escalation still from `Rate_Start_Date`) |
+| Rate ends (removed unit) | `Lease_Events.Rate_End_Date` |
+| Unit back on the lease (gap not charged) | `Params.paused = [{from, to}]` |
+| Payment type changes from a date | `Params.type_change_date`, `Params.type_change_to` (MR / EOL) |
+| "EOL paid becomes MR reserve" | `Params.eol_to_reserve = true` |
+| EOL amount actually paid | `Params.eol_paid_amount`, `Params.eol_paid_date` |
+| Nothing recorded before | `Leases.Record_From` |
+| Carry a balance | two `MR_Opening_Balances` rows on the date (old unit 0, new unit its balance + amount) |
+| Close a balance | `MR_Ledger` Claim, Reference `CLOSE-<unit>-<date>` (the one cash line) + `MR_Opening_Balances` 0 |
+
+**When a rate is charged and how it is paid** (`engine.py`):
+- Loader (`_rate_window`) adds to each Lease_Events row: `charge_from`, `rate_end`, `paused`
+  (sorted (from, to) pairs), `type_change` `{date, to}` or None, `eol_to_reserve` (bool),
+  `eol_paid` `{amount, date}` or None (§B3.7 for the warnings).
+- `mr_window(lev)` = (first day, last day) the rate is paid as MR, open ends None:
+  - lo = charge_from, hi = rate_end;
+  - an MR row changing to EOL on D: hi = min(hi, D − 1 day);
+  - an EOL row: None unless it changes to MR on D, then lo = max(lo, D);
+  - hi < lo → None. `is_mr_rate(lev)` = `mr_window(lev) is not None`.
+- `eol_settlement(lev, lease)`: EOL row changing to MR → ("change", D); plain EOL row →
+  ("redelivery", Redelivery_Date); MR row changing to EOL → ("after_change", Redelivery_Date);
+  plain MR → None.
+- `rate_in_force(lev, a, b)`: at least one day of [a, b] ∩ [charge_from, rate_end] outside
+  `paused`. `_days_charged(a, b, paused)` = days of [a, b] (inclusive) minus the paused days in it.
+- First day charged (`_charge_from`): Charge_From_Date, else Rate_Start_Date, else the first
+  Rate_History Effective_From of the reserve, else delivery. With an MR window start it is
+  max(that, window start).
+- **Day share in a slice:** a slice of month m starting on day `d` with fraction `frac` covers
+  `round(frac × days_in_month)` days from d. When the window has an end or pauses, only
+  `n = _days_charged(d, min(slice end, hi), paused)` days count: `frac = n / days_in_month`; a
+  slice with n = 0 is skipped. Slices now start on their own first day (`d` = the later of the
+  month start, the period start (Period 1: delivery), delivery and Record_From; before 379c565 the
+  start date was not applied to `d`).
+- **Entered balance inside a month** (`accrue`, §B5.4): the share of the slice's own days on or
+  before the balance date D is `max(0, min(D, slice end) − d + 1) / n` (before: the share of the
+  whole month).
+- **Flying of a unit in a month** (`_Ctx.tail_at(unit, m)`): the Unit_Movements installation
+  (Unit_ID, Tail, Installed_Date, Removed_Date; blank removal = open) covering the most days of the
+  month (the first such row on a tie), else the current aircraft (Fleet / Components). Used for
+  the inherited FH / FC and APU hours (`util`, APU hours), so a removed engine's months before the
+  removal still fly with its old aircraft (test r5: E1, no longer on any aircraft, Jan 2026 = 310
+  FH × 100.00 = 31,000.00).
+- `_rate_lines(levs, lease, unit, …)` replaces the old MR / EOL split per unit: the EOL line (if
+  `eol_settlement` gives one; the row of the period at the payment date, carrying the type change)
+  is a one-off cash line, or with `eol_to_reserve` a **deposit** into the reserve; then
+  `_mr_lines` runs when any row is an MR rate or there is a deposit. A deposit is the EOL_COMP
+  line itself, placed in its payment month with `balance_after` = the reserve after it (`move`
+  on its date) and note "…; added to the MR reserve (claimable)". A plain EOL_COMP line has no
+  `balance_after`.
+- **Installed unit's reserve:** when every row of the reserve has a Charge_From_Date, visits that
+  started before the earliest one are not claimed from it.
+- **Reminders:** no rate escalation reminder after a row's Rate_End_Date (the window ends at
+  min(period end, Rate_End_Date); a window ending before the start is skipped).
+
+**EOL compensation by mode** (`_eol_lines(lev, lease, unit, ctx, issues, mode, at)`; the plain
+rule is §B5.7):
+- Payment date P = the change date for "change", else Redelivery_Date. Each line carries `_date` = P.
+- `eol_paid` set → one EOL_COMP line of that amount in the paid month, tag `actual`, cf_source
+  `invoiced`, source HISTORICAL when the month ≤ the As_Of month else PROJECTED, note "EOL paid
+  (entered)" + the mode text; nothing is computed.
+- "change": a change date before the data date → no line, INFO "Lease <id> EOL <eid> <uid>:
+  changed to MR on <date> (before the data date) — enter the EOL amount paid to show it.". The
+  condition is measured at the end of the month of P − 1 day; the rate period runs from the last
+  shop visit of the event inside [delivery, P] (else delivery) and only months before P's month
+  count; derate / escalation / Rate_History at P. Beyond the projection → WARNING "…: the change to
+  MR (<date>) beyond the projection horizon — EOL not computed.". Source HISTORICAL when P's month ≤
+  As_Of month, else PROJECTED. Note "<direction>: used <x> <unit> at the change − delivery condition
+  <dc>; EOL up to the change to MR on <date>".
+- "after_change" (MR → EOL on D): measured at redelivery. When no shop visit of the unit for this
+  event starts in [D, redelivery], `flown` = Σ units of the rate's months from D and
+  `delta = used_at_return − max(Delivery_Condition, used_at_return − flown)`; note adds "; used
+  since the change <flown> <unit>" and "EOL since the change from MR on <D>". With such a visit the
+  normal rule applies (the whole condition).
+- `comp = delta × rate`; ONE_WAY floors at 0.
+
+**Record_From** (`lease["record_start"]` = Record_From when after delivery, else delivery):
+- Rent: each period starts at max(period start, record_start); the escalation still counts from
+  the period's own start (§B5.8). Rent reductions of provisions before the record month are
+  dropped.
+- MR: slices start at record_start; an MR_Opening_Balances row dated before delivery **or on /
+  before Record_From** is the opening balance (balance line note "opening balance <x> entered on
+  <date> (record start)", or "(before delivery)"; the INFO "dated before delivery" only for the
+  latter); MR_Ledger rows before record_start are dropped with an INFO (§B3.4); projected claims
+  with a claim date before record_start are dropped.
+- Invoice Controlling: `Control.months()` starts at the record_start month; the grid's
+  `control_from` = max(control_from, record_start month) when Record_From is set;
+  `close_estimates` includes a lease when record_start ≤ the month end.
+- Invoice Controlling rates follow the payment type: `_lev` and `global_candidates` take a row
+  when `is_mr_rate` (not only Payment_Type MR); with a month, `global_candidates` lists a rate only
+  when its MR window and `rate_in_force` cover a day of that month.
+
+**Balances belong to a rate** (`rate_keys`, `check_rate_key`; plan §1):
+- The (event, unit) pairs a balance / claim of a lease may use: each Lease_Events row with a
+  Unit_ID (label `rate_label(e, u)`); each all-units row (label `label_for_row`) and, unless it is
+  a combined rate (`covers`), the units it covers now (`covered_now`, without units with their own
+  row) and, for an ENGINE / APU event, every unit ever installed on the asset at a matching
+  position (Unit_Movements Tail = Asset_ID; LH / RH for ENGINE, APU for APU), each labelled with
+  `covered=[unit]`.
+- `check_rate_key(lease, event, unit, t, what)` → None, or: blank event "Pick the rate (event) of
+  the <what>."; lease without rates "Lease <id> has no rate yet — add the rate first, then its
+  <what>."; else "<event>[ <unit>] is not a rate of lease <id>. Pick one of its rates: <labels,
+  unique, joined ", ">.". `what` = "balance", "claim" (MR_Ledger Type Claim) or "ledger entry".
+- Applied by `POST` / `PUT /db/table/{MR_Opening_Balances|MR_Ledger}/row` (sheet name any case)
+  when the row has `Event_ID` and a `Lease_ID` of a lease in the database (400 with the text).
+  Rows written straight to the store or uploaded are not checked (they can still become orphans,
+  §B6.3 `GET /db/reserves`).
+
+**Replacement** (`plan_replacement(lease_id, body, t, today)`; route §B6.3):
+- Checks, in order (400 unless noted): lease not found → 404 "Lease <id> not found."; Asset_Kind
+  not AIRCRAFT (blank = AIRCRAFT) → "Replace engine / APU works on an aircraft lease."; position
+  (`norm_position`) not LH / RH / APU → "position must be LH, RH or APU."; no date → "date must be
+  the installation date (YYYY-MM-DD)."; removal date (default the day before) ≥ date → "The removal
+  date must be before the installation date."; date outside the lease → "<D Mon YYYY> is outside
+  lease <id> (<delivery> to <redelivery>)."; nothing fitted → "No unit fitted at <pos> on <tail>.
+  Add the installation in Engines & APU first."; `old_unit` given and not the fitted one → "<x> is
+  not fitted at <pos> on <tail> (<fitted> is)."; no new serial → "Pick or type the new serial.";
+  same serial (any case) → "<old> is already fitted there."; date ≤ the open row's Installed_Date →
+  "Date must be after <old> was installed (<D Mon YYYY>)."; the new serial has a Unit_Movements
+  row with blank Removed_Date or Removed_Date ≥ date → "<new> is on <tail or 'another aircraft'>
+  (<pos>) on that date."; rate_mode not same / new → 'rate_mode must be "same" or "new".'; new
+  without a rate → "New rate: fill in the rate form (rate or table, start date, escalation).".
+- The fitted unit (`current_unit`): the latest open Unit_Movements row (Tail = Asset_ID, position,
+  blank Removed_Date), else the Fleet column (LHENG_ESN / RHENG_ESN / APU_SN) with no row to close.
+- Installations: the open row gets Removed_Date = removal date, Removed_TSN / Removed_CSN; a new
+  row Unit_ID = new, Tail, Position (the old row's, else LH / RH / APU), Installed_Date = date,
+  Installed_TSN / CSN, Notes. Fleet `<column> = new` only when date ≤ today (`fleet_updated`).
+- Rates of the old unit (`unit_rates`): its own rows per event, else the all-units rows (blank
+  Unit_ID, not combined) of events of its kind (ENGINE for LH / RH, APU).
+  - Own rows: Rate_End_Date = min(existing end, removal date).
+  - All-units rows: split — each row is deleted and written again for the old unit with
+    Rate_End_Date = removal date and unchanged for each other unit it covers now; its blank-unit
+    Rate_History rows are copied per unit (old + others); when it covered only the old unit, the
+    blank-unit MR_Opening_Balances / MR_Ledger rows of the event move to the old unit (`split`).
+  - "same": a copy of each old row for the new unit with Charge_From_Date = date, Rate_End_Date
+    blank, Params without `paused` / `eol_paid_amount` / `eol_paid_date` (Rate_Start_Date kept, so
+    the escalation continues); the old unit's Rate_History rows are copied too.
+  - "new": `new_rate` = the Rates form body `{event_id?, tables, links}` (or a list, or
+    `{event: body}`; also `new_rates`). Each Lease_Events link row is written with Lease_ID,
+    Event_ID, Unit_ID = new, Charge_From_Date = date, Rate_End_Date blank, Rate_Start_Date blank →
+    date, Payment_Type blank → MR; Rate_History links are written for the new unit; each table
+    replaces the Rate_Tables rows of its table_id ("New rate <e>: rate table <id> has no rows."
+    when empty). Event unknown → "New rate: say which event it is for (event_id)."; no
+    Lease_Events link → "New rate <e>: the rate row (Lease_Events) is missing.".
+  - **Unit back:** when the new unit already has rows for the event on this lease, they reopen
+    (Rate_End_Date blank) and the gap (old end + 1 day … date − 1 day) is appended to `paused`;
+    mode "back". A new rate for it → "<new> already has a <e> rate on this lease — it continues
+    from <D Mon YYYY>. Change it in Rates.".
+- Balances (default: the old unit's balance stays with it, claimable; the new unit starts at 0):
+  - `opening_balance {amount, date? (default removal date), event_id?}` (or a list) → an
+    MR_Opening_Balances row for the new unit; event required when the new unit has several rates
+    ("Opening balance: say which rate (event_id) — <events>."); amount not a number → "Opening
+    balance: amount must be a number.".
+  - `carry_balance` true (every old event the new unit also has; none → "Carry: <new> has none of
+    <old>'s rates.") or a list of events; an event the new unit lacks → "Carry: <new> has no <e>
+    rate to take the balance."; with an opening balance on the same event → "Either carry <old>'s
+    <e> balance or enter an opening balance, not both.". The amount = `carry_amounts[e]` when sent,
+    else the old unit's end-of-month balance of the removal month from a forecast run on the
+    planned rows (`balance_month_end`); unknown → "The <e> balance of <old> on <D Mon YYYY> is not
+    known — open the database (or type the amount).". Rows: MR_Opening_Balances on the removal
+    date, old 0 and new = amount.
+  - `close_balance {amount, date? (default removal date), event_id?}` → MR_Ledger Claim
+    `CLOSE-<old>-<date>` + MR_Opening_Balances 0 on the date; with a carry of the same event →
+    "Carry <old>'s <e> balance or close it, not both."; negative → "Close balance: the amount paid
+    out cannot be negative.".
+- Summary `{lease_id, tail, position, old_unit, new_unit, removal_date, date, removed_tsn,
+  removed_csn, installed_tsn, installed_csn, rate_mode, rates [{event_id, old_label, new_label,
+  old_end, new_from, mode same|new|back, old_rate, new_rate, split?}], opening_balance, carry_balance,
+  carry [{event_id, amount, from_unit, to_unit, date, text}], close_balance, balances_stay
+  [{event_id, label, unit_id, amount}], fleet_updated, components {added, updated}, texts}`.
+  Rate texts (`_rate_text`): "<rate 2 dp> per <basis>" or "<method> <table> per <basis>".
+- `texts` (shown before Save), in order: "<old> off <tail> <pos> on <removal>; <new> on from
+  <date>."; per rate "<old label>: rate ends <D Mon YYYY>."; "The all-units <e> rate is now one
+  rate per unit (<units>)." (when split into more than one); "<new label>: its own rate and balance
+  continue from <date>." / "<new label>: new rate <rate> from <date>." / "<new label>: same rate as
+  <old> from <date>."; "Balance carried: <amount> from <old> → <new> on <date>."; "<old> <e>
+  balance closed: <amount> paid on <date>; 0 after."; "<label>: <amount> stays with <old>
+  (claimable)." (or "<label>: the balance stays with <old> (claimable)." when unknown); "<new> <e>
+  starts at <amount> on <date>."; "<new> starts at 0." (no opening, no carry); "Fleet shows the new
+  unit from <date>." (date after today). Money "1,234.56", days "15 Mar 2026".
+
+**Carry later** (`POST /db/reserves/{lease}/carry`): `balance_at(lines, lease, event, unit, date)`
+= the month's MR_BALANCE when the date is the month end; else the previous month's MR_BALANCE (0
+if none) + (Σ the month's MR_ACCRUAL and GAP lines) × day / days in the month; None when the
+forecast has no line of that reserve. `carry_rows`: from-unit 0 and to-unit (its own balance at
+the date + amount), both As_Of_Date = the date.
+
+**Worked examples** (spec and tests):
+- *Replacement* (route tests, lease L-RPL on SX-RPL, 1 Jan 2025 – 31 Dec 2027; PRSV FLAT 100.00 /
+  FH, 3 % on 1 Jan 2026; 310 FH a month; E1 (LH) removed 14 Mar 2026, E2 installed 15 Mar 2026;
+  `tests/finance` uses the same numbers one year later on TS-RPL): E1 March 14/31 × 310 = 140 FH ×
+  103.00 = 14,420.00; E2 March 170 FH × 103.00 = 17,510.00; April E2 31,930.00. E1 balance on 14 Mar
+  2026 = 12 × 31,000.00 + 2 × 31,930.00 + 14,420.00 = **450,280.00**. Default: stays with E1, E2
+  starts at 0 (summary "PRSV · LH E1: 450,280.00 stays with E1 (claimable)." and "E2 starts at
+  0."). Carry: E2 = 450,280.00 + 17,510.00 = 467,790.00 (March), 499,720.00 (April); rows (E1,
+  2026-03-14) 0 and (E2, 2026-03-14) 450,280.00. Close: one MR_CLAIM −450,280.00 in March 2026 and
+  E1's balance 0 (note "computed 0.00; difference 0.00"). E1 back on 1 May 2026: paused 15 Mar –
+  30 Apr, May balance 450,280.00 + 31,930.00 = 482,210.00. New rate 120.00 on an all-units row
+  with an opening balance 1,000.00 and a close: "The all-units PRSV rate is now one rate per unit
+  (E1, E9).", E2 March 120.00 × 170 = 20,400.00, balance 21,400.00; E9 31,930.00 unchanged. Later
+  carry from Reserves on 30 Apr 2026: (E1) 0, (E2) 499,720.00; on 31 May 2026 after it → "Nothing
+  to carry: the PRSV balance of E1 on 31 May 2026 is 0.00.". The whole replacement is ONE audit
+  entry; the dry run writes nothing.
+- *Record_From* (spec §2; test L-REC-01, 1 Oct 2024 – 31 Oct 2030, rent 270,000.00, 2.5 % on 1 Oct
+  2025, Record_From 15 Mar 2026, 6Y MONTH 2,000.00, balance 50,000.00 on 15 Mar 2026, a January
+  2026 ledger row): first line month Mar 2026; rent March 276,750.00 × 17/31 = 151,766.13, April
+  276,750.00; MR March 2,000.00 × 17/31 = 1,096.77, balance 51,096.77 (note "(record start)"),
+  April 53,096.77; the January ledger row is not recorded (INFO); invoice checks start Mar 2026.
+  Route test: L-RPL rent 250,000.00 from 15 Mar 2026 → March 250,000.00 × 17/31 = 137,096.77.
+- *EOL ↔ MR* (spec §3; test L-EOL-01, 1 Jan 2025 – 31 Dec 2029, E7 PRSV FLAT 50.00 / FH, delivery
+  condition 2,000 FH, ONE_WAY, condition 9,500 FH at 31 Dec 2026, +310 FH a month): EOL → MR from 1
+  Jan 2027: (9,500 − 2,000) × 50.00 = 375,000.00 settled on 1 Jan 2027, then MR 15,500.00 a month
+  (none in Dec 2026). Switch on: balance 390,500.00 (Jan), 406,000.00 (Feb). Switch off: a one-off
+  cash item and the reserve starts at 15,500.00. EOL paid entered 375,000.00 on 15 Jan 2027 with the
+  switch on: tag `actual`, balances 390,500.00 / 406,000.00 / 421,500.00 (Jan–Mar). MR → EOL from 1
+  Jan 2027: MR stops after Dec 2026 (balance 46,500.00 after Oct–Dec); at redelivery (Dec 2029)
+  20,660 FH used; 36 × 310 = 11,160 FH flown since the change → 558,000.00 (the whole 18,660 FH
+  would be 933,000.00). Invoice candidates: an EOL rate changing to MR on 1 Jan 2027 is not listed
+  for Dec 2026 and is listed for Feb 2027; `mr_window` = (2027-01-01, None), `eol_settlement` =
+  ("change", 2027-01-01).
+
 ## B6. API
 
 All routes need `Authorization: Bearer <Supabase access token>`, except `/` and `/health`. Each user
@@ -3325,25 +3640,32 @@ has an in-memory session bucket.
 | POST | /db/erase {password} | Erase everything; 403 on a wrong login password. [code ≠ doc: Part A §2 and §8 say typed "ERASE" / `{confirm:"ERASE"}`; since abe594c the route requires the login password, checked with Supabase Auth. The store method still checks the word internally.] |
 | POST | /data/source | Switch database ↔ excel |
 | GET | /db/table/{sheet} | Rows of one sheet: `{sheet, key, keys, columns, enums, total, rows: [{_key, …columns}]}` plus `numeric` (sorted column names) for sheets in `NUMERIC_COLUMNS` (Event_Costs). `enums` = static lists + the tenant's `_Lists` + the method registry; for Event_Costs also `Event_ID` = the tenant's Events `Event_ID` values (unique, sheet order; only when Events has any). A later table whose migration has not run reads as empty |
-| POST/PUT/DELETE | /db/table/{sheet}/row | Add / edit (a key change renames) / delete one row. Text typed in a numeric column is stored as a number (§B3.1). Saving to a later table whose migration has not run → error "<Sheet> needs a one-time database update: run supabase/migrations/<file> in the Supabase SQL editor." Since backend 16f440f a POST / PUT on Fleet, Unit_Movements, Components or Thrust_Map (sheet name in any case) then runs `sync_components` (§B3.2 Components) and adds `components: {added: [ids], updated: [ids]}` to the answer; a sync failure leaves the row saved and adds `components_error` (the delete does not sync). Tests `tests/store/test_components_sync.py`: a Fleet row ZZ-FAK (ZZ320, LH QX1001, RH QX1002, APU QA9001; Thrust_Map ZZ320 → V2527-A5) adds the three (ENGINE LH / RH, APU APU, Installed_On_Tail ZZ-FAK); a Unit_Movements row QX7777 ZZ-FAK RHENG from 2020-01-01 adds QX7777 ENGINE RH on ZZ-FAK; a typed Unit_Type "TYPED-X" stays |
+| POST/PUT/DELETE | /db/table/{sheet}/row | Add / edit (a key change renames) / delete one row. Text typed in a numeric column is stored as a number (§B3.1). Saving to a later table whose migration has not run → error "<Sheet> needs a one-time database update: run supabase/migrations/<file> in the Supabase SQL editor." Since backend 16f440f a POST / PUT on Fleet, Unit_Movements, Components or Thrust_Map (sheet name in any case) then runs `sync_components` (§B3.2 Components) and adds `components: {added: [ids], updated: [ids]}` to the answer; a sync failure leaves the row saved and adds `components_error` (the delete does not sync). Tests `tests/store/test_components_sync.py`: a Fleet row ZZ-FAK (ZZ320, LH QX1001, RH QX1002, APU QA9001; Thrust_Map ZZ320 → V2527-A5) adds the three (ENGINE LH / RH, APU APU, Installed_On_Tail ZZ-FAK); a Unit_Movements row QX7777 ZZ-FAK RHENG from 2020-01-01 adds QX7777 ENGINE RH on ZZ-FAK; a typed Unit_Type "TYPED-X" stays. Since backend 379c565 the rows sync_components writes are worked out by `components_changes(rows, today)` (plain rows, also used on the rows a replacement is about to save). Since 379c565 a POST / PUT on MR_Opening_Balances or MR_Ledger whose row has `Event_ID` and the `Lease_ID` of a lease in the database must name a rate of that lease (`_check_balance_row`, §B5.19): else 400 "<event>[ <unit>] is not a rate of lease <id>. Pick one of its rates: <labels>." (test: "PRSV E77 is not a rate of lease L-RPL. Pick one of its rates: PRSV · LH E1, RH E9, PRSV · LH E1, PRSV · RH E9."; an all-units rate's covered unit E9 is accepted). Both routes take `?reload=false` (frontend `dbAddRow` / `dbUpdateRow` send it for all but the last of several writes) |
 | POST | /db/components/sync | Backend 16f440f: runs `sync_components` now → `{ok: true, added: [Component_ID], updated: [Component_ID]}` (one upsert, reason "components follow fleet / installations", only when something changed). Called by the Lease Manager once when a database is open (frontend b9afc5f, §B7.5) |
 | DELETE | /db/table/{sheet}/rows | Erase this tab (every row of one sheet) |
-| GET | /db/rates/{lease} | Rate cards per event and unit (matrix by year, `rate_from` per year, applied, revisions, covers, LLP fields, running and history from the forecast; §B5.13). Since backend e87ecfa it also reads Fleet, Components and Events; each card has `label`, `adjustment.mode`, `rate_charged_now`, `charged_by_year`, `charged_source` and, from the forecast (`charged_from_lines`; the all-units card without the units that have their own card), `running`, `history`, `charged_by_unit_year` |
-| POST | /db/rates/{lease}/event | Edit a rate in place: editable columns + Params keys reimbursement, event_cost, event_cost_escalation_pct, event_cost_date, lessor_contribution, lessor_contribution_escalated, ratio_lookup, initial_ratio, running_rate, running_rate_date, llp_source, llp_reserve, stub_pct, llp_escalation |
+| GET | /db/rates/{lease} | Rate cards per event and unit (matrix by year, `rate_from` per year, applied, revisions, covers, LLP fields, running and history from the forecast; §B5.13). Since backend e87ecfa it also reads Fleet, Components and Events; each card has `label`, `adjustment.mode`, `rate_charged_now`, `charged_by_year`, `charged_source` and, from the forecast (`charged_from_lines`; the all-units card without the units that have their own card), `running`, `history`, `charged_by_unit_year`. Since backend 379c565 each card also has `rate_window_fields`: `charge_from`, `rate_end` (YYYY-MM-DD or null), `paused` [{from, to}], `type_change` {date, to} or null, `type_change_text` ("Changes from 1 Jul 2026 to EOL") or null, `eol_to_reserve` (bool), `eol_paid` {amount, date} or null |
+| POST | /db/rates/{lease}/event | Edit a rate in place: editable columns (Payment_Type, Method, Basis, Rate, Rate_Start_Date, Escalation_Pct, Escalation_Date, Escalation_Frequency, Reimbursable, Reimbursement_Cap, Delivery_Condition, EOL_Direction, Adjustment_Method, Adjustment_Date; since backend 379c565 also Charge_From_Date, Rate_End_Date) + Params keys reimbursement, event_cost, event_cost_escalation_pct, event_cost_date, lessor_contribution, lessor_contribution_escalated, ratio_lookup, initial_ratio, running_rate, running_rate_date, llp_source, llp_reserve, stub_pct, llp_escalation (since 379c565 also type_change_date, type_change_to, eol_to_reserve, eol_paid_amount, eol_paid_date) |
+| POST | /db/rates/{lease}/payment-type?reload=true {event_id, unit_id?, change_date: "YYYY-MM-DD" \| null, to: "MR" \| "EOL", eol_to_reserve?: bool, eol_paid_amount?: number \| null, eol_paid_date?: date \| null} | Backend 379c565 (§B5.19): writes the Params of every Lease_Events row of the rate (all periods; rate found by `_same_rate`, 404 "No such rate.") in one change (`put_rate_table` with links only). Only the keys sent change: `change_date` a date → `type_change_date` / `type_change_to`, null → both removed; `eol_to_reserve` true (also "true", "yes", "Yes", 1) → stored true, else removed; `eol_paid_amount` + `eol_paid_date` both → stored (amount commas removed), both blank → removed. 400: "change_date must be a date (YYYY-MM-DD)."; 'to must be "MR" or "EOL".'; "This rate is already <MR\|EOL>."; change date ≤ delivery or > redelivery → "The change date must be after delivery and by redelivery (<D Mon YYYY> to <D Mon YYYY>)."; to EOL with a row without Delivery_Condition → "Enter the delivery condition first (EOL needs it)."; one of amount / date only → "EOL paid: enter both the amount and the date (or neither)."; "EOL paid: the amount must be a number."; "EOL paid: the date must be a date (YYYY-MM-DD).". → the store answer + `type_change`, `type_change_text`, `eol_to_reserve`, `eol_paid`; then reload. Test: PRSV E1 to EOL from 2026-07-01 with eol_to_reserve → "Changes from 1 Jul 2026 to EOL", last MR_ACCRUAL month 2026-06; `{change_date: null, eol_to_reserve: false}` → `type_change` null, `eol_to_reserve` false |
 | POST | /db/rates/{lease}/setting {mode monthly \| annual_reconciliation} | Rate adjustment (`annual_reconciliation` = ANNUAL_TRUE_UP, §B5.6). This route and `POST …/event` find the rate with ids compared trimmed (`_same_rate`, `_txt_id`: blank / "nan" / "none" = "") since e87ecfa; 404 "No such rate." |
 | POST | /db/rates/{lease}/escalation {year, pct, onward} | One year's or "from year on" escalation; pct null removes it |
 | DELETE | /db/rates/{lease}/event?event_id&unit_id&drop_tables&dry_run (also /db/rates/{lease}/setting, same parameters) | Backend e87ecfa (store `delete_rate`, alignment item 7): ONE write (one audit entry) removes the rate's Lease_Events rows (every period) and Rate_History rows, and with `drop_tables=true` the Rate_Tables rows of the tables (Rate_Table_ID of those rows) that no other Lease_Events / Rate_History row of any lease uses. Ids compared trimmed (a stored Unit_ID "nan" / "none" = blank = all units). → `{ok, removed: {lease_events: n, rate_history: n, rate_tables: [ids]}}`; `dry_run=true` → the same with `dry_run: true`, nothing written. 404 "No rate <event>[ <unit>] on lease <lease>.". Test `test_delete_rate_one_change_trimmed_ids_and_unused_tables`: PRSV "V81003 " (two periods, T-PRSV-A and T-SHARED; Rate_History T-PRSV-B and 251) → removed {2, 2, [T-PRSV-A, T-PRSV-B]} (T-SHARED stays, V81005 uses it); again → 404; `/setting` for V81005 without drop_tables → rate_tables []. Before e87ecfa: two writes, untrimmed ids, no `drop_tables` (the frontend of 1077b95 removed unused tables itself, §B7.5) |
 | POST | /db/rate-table | Save a whole rate table + the Lease_Events / Rate_History row that uses it, in one change |
 | POST | /db/leases/{lease}/rename {new_id} | Rename a Lease_ID everywhere (sheets, table IDs `<id>-…`, documents) |
 | POST | /db/leases/{lease}/rent-steps?reload=true, body `{date, rent, currency?, esc_pct?, esc_date?, esc_freq?, reason = "Amendment", notes?}` | The rent changes from a date: split the Lease_Periods period containing it (first day = update that period), renumber, shift later Period_No of Lease_Events / Rate_History, copy the split period's Lease_Events rows to the new part; a lease with no rent writes the Fleet record's rent into Period 1 (§B5.8.1). 404 unknown lease; 400 bad date, negative rent, no delivery / redelivery dates, date outside the lease |
-| DELETE | /db/leases/{lease}/rent-steps/{period_no}?reload=true | Remove a rent step: the period joins the one before it; its Lease_Events rows move to that period unless it has its own row for the event / unit, and its Rate_History rows move to that period; later Period_No move down by 1 (§B5.8.1). 400 for period 1 or a number beyond the last period |
-| GET | /db/reserves/{lease}?as_of&last_invoice | Reserve per event: entered balance, claims, balance at today / last invoice / a date, next projected claim. Items are keyed by (Event_ID, Unit_ID) from the lease's non-EOL Lease_Events rows (plus claims in MR_Ledger); `balance_now` / `projected_claims` hold one entry per forecast unit. The all-units item (blank Unit_ID) leaves out the units that have their own item for the same event (backend 5376249), so an own-rate engine shows only on its own line. Since backend e87ecfa: each item has `label` (§B5.18) and each `balance_now` entry its `label` (a unit of the all-units item: `rate_label(event, covered=[unit], others=…)`); an MR_Opening_Balances row or MR_Ledger claim goes to its own item, else to the all-units item when that item covers the unit now (`covered_now`; the entry then carries `unit_id`), else to **`orphans`** `[{event_id, unit_id, label, opening, claims}]` (no matching rate; listed apart, never in `items`). Ids compared trimmed. Test `test_reserves_labels_orphans_and_move`: LLP all-units "LLP · RH V81005 (other units)" holds the V81005 balance 538,439.00; PRSV blank 2,220,131.82 and PRSV V81090 2,180,057.35 are orphans |
+| DELETE | /db/leases/{lease}/rent-steps/{period_no}?reload=true | Remove a rent step: the period joins the one before it; its Lease_Events rows move to that period unless it has its own row for the event / unit, and its Rate_History rows move to that period; later Period_No move down by 1 (§B5.8.1). 400 for period 1 or a number beyond the last period. Since frontend 5c40a3b the screens use the period routes below instead (`api.rentStepDelete` is no longer called) |
+| POST | /db/leases/{lease}/periods?reload=true {start, end, rent, currency?, esc_pct?, esc_date?, esc_freq?, reason?, notes?} | Backend 379c565 ("+ Add rent period", plan §2): body fields → Lease_Periods Period_Start, Period_End, Monthly_Rent, Currency, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Reason (default "Extension"), Notes ("" → null). Periods are renumbered 1…n by start date (`_write_periods`, later Period_No of Lease_Events / Rate_History shift up); → `period_no` of the new one. 400: "Enter the monthly rent of the period."; "<start\|end\|esc_date> must be a date (YYYY-MM-DD)."; "A rent period needs a start and an end date."; "The period must end on or after its start."; "The rent cannot be negative."; "The period must be inside the lease (<D Mon YYYY> to <D Mon YYYY>)."; overlap → "Overlaps Period <n> (<D Mon YYYY> – <D Mon YYYY>). Shorten Period <n> first, or use Rent changes from a date." |
+| PUT | /db/leases/{lease}/periods/{period_no}?reload=true (same body) | Edit a period; only the fields sent change. 404 "Lease <id> has no Period <n>."; a start that changes the order → "Period <n> must stay after Period <n−1> and before Period <n+1>." (a middle period) or "Period <n> cannot move past another period."; then the checks above |
+| DELETE | /db/leases/{lease}/periods/{period_no}?dry_run&reload=true | Delete a period: the Lease_Events and Rate_History rows with that Period_No go with it; later periods renumber. → `removed {period {period_no, start, end}, rates [{event_id, unit_id}], rate_history [{event_id, unit_id, effective_from}]}`; `dry_run=true` lists it, nothing written. 404 as above; 400 "A lease keeps at least one rent period.". Route test: Period 1 shortened to 31 Dec 2026, Period 2 2027 at 260,000.00 with 2 % on 1 Jul 2027 → RENT Dec 2026 250,000.00, Jan 2027 260,000.00, Aug 2027 265,200.00; deleting Period 2 removes its PRSV E1 rate |
+| POST | /db/leases/{lease}/record-from?reload=true {date: "YYYY-MM-DD" \| null} | Backend 379c565: sets Leases.Record_From (§B3.4, §B5.19). 404 "Lease <id> not found."; 400 "date must be a date (YYYY-MM-DD)." / "Record from must be inside the lease (<D Mon YYYY> to <D Mon YYYY>).". → the store answer + `record_from`, `balances_before` [{event_id, unit_id, as_of, balance}] (the lease's MR_Opening_Balances dated before it) and `text` "Recorded from <D Mon YYYY>" or "Recorded from delivery" |
+| POST | /db/leases/{lease}/replace-unit?reload=true {position LH\|RH\|APU, old_unit?, new_unit, date, removal_date?, removed_tsn?, removed_csn?, installed_tsn?, installed_csn?, notes?, rate_mode "same"\|"new", new_rate?, opening_balance?, carry_balance?, carry_amounts?, close_balance?, dry_run?} | Backend 379c565 (Overview → Replace engine / APU; rules, texts and errors §B5.19): reads Leases, Fleet, Unit_Movements, Lease_Events, Rate_History, Rate_Tables, Components, Events, MR_Opening_Balances, MR_Ledger, Thrust_Map; builds the rows (`plan_replacement`); runs the forecast on the session data with the planned sheets replaced (`_simulate`, only when the session shows the saved database) to read the old unit's balances at the removal month end; adds the carry rows (`add_carry`), the "stays" lines and the Components rows (`components_changes`); writes everything in ONE change with `apply_rows` (action "replace unit"). → `{ok, dry_run, summary {…, texts}, changes, report}`; not dry → then reload. 404 unknown lease; 400 with the text of the check; "carry_amounts: each amount must be a number." |
+| GET | /db/reserves/{lease}?as_of&last_invoice | Reserve per event: entered balance, claims, balance at today / last invoice / a date, next projected claim. Items are keyed by (Event_ID, Unit_ID) from the lease's non-EOL Lease_Events rows (plus claims in MR_Ledger); `balance_now` / `projected_claims` hold one entry per forecast unit. The all-units item (blank Unit_ID) leaves out the units that have their own item for the same event (backend 5376249), so an own-rate engine shows only on its own line. Since backend e87ecfa: each item has `label` (§B5.18) and each `balance_now` entry its `label` (a unit of the all-units item: `rate_label(event, covered=[unit], others=…)`); an MR_Opening_Balances row or MR_Ledger claim goes to its own item, else to the all-units item when that item covers the unit now (`covered_now`; the entry then carries `unit_id`), else to **`orphans`** `[{event_id, unit_id, label, opening, claims}]` (no matching rate; listed apart, never in `items`). Ids compared trimmed. Test `test_reserves_labels_orphans_and_move`: LLP all-units "LLP · RH V81005 (other units)" holds the V81005 balance 538,439.00; PRSV blank 2,220,131.82 and PRSV V81090 2,180,057.35 are orphans (since 379c565 the test writes the orphan rows straight to the store, because the row route now refuses them with "… is not a rate of lease L-T"). Since backend 379c565: items come from every rate with a reserve — an MR row, or an EOL row that changes to MR or has `eol_to_reserve`; each item adds `payment_type`, `charge_from`, `rate_end`, `type_change`, `type_change_text`, `eol_to_reserve`; the answer adds `record_from` (YYYY-MM-DD or null). Route test after a carried replacement: E1 `rate_end` 2026-03-14 with `balance_now` 0.00, E2 `charge_from` 2026-03-15 with 499,720.00 |
+| POST | /db/reserves/{lease}/carry?reload=true {event_id, from_unit, to_unit, date, amount?, dry_run?} | Backend 379c565, "Carry balance to…" (§B5.19): the from-unit's balance at the close of the date (`balance_at` on the session's forecast lines, or `amount` when sent) moves to the to-unit: two MR_Opening_Balances rows in one change (`apply_rows`, action "carry balance"), currency = the rate's, else the lease's. 400: "date must be a date (YYYY-MM-DD)."; "event_id, from_unit and to_unit are required."; same unit → "Pick another unit to carry the balance to."; either unit not a rate of the lease → the `check_rate_key` text ("balance"); "amount must be a number."; unknown balance → "The <e> balance of <from> on <D Mon YYYY> is not known — open the database (or type the amount)."; zero → "Nothing to carry: the <e> balance of <from> on <D Mon YYYY> is 0.00."; 404 "Lease <id> not found.". → `{ok, dry_run, summary {event_id, from_unit, to_unit, date, amount, to_balance_before, to_balance_after, text "<amount> from <from> → <to> on <D Mon YYYY>"}, changes, report}` |
 | POST | /db/reserves/{lease}/orphans/move {event_id, unit_id, as_of, to_event_id, to_unit_id, dry_run?} | Backend e87ecfa (store `move_opening_balance`): re-keys one MR_Opening_Balances row (same lease, event, unit, As_Of day) to a rate of the lease in one change; Notes get "moved from <event>[ <unit>]". 400 "as_of is required (the balance date).", "to_event_id is required.", "The balance is already on that rate."; 404 "No rate … on lease …" / "No balance <event>[ <unit>] on <date> for lease <lease>."; 409 "The rate … already has a balance on <date> — remove one first.". → `{ok, moved: {from, to}}`. Remove = the usual row delete |
 | GET | /db/claims/check?lease_id&event_id&date&amount&unit_id&currency&invoice&contribution&reference&old_reference | Claim check before saving (reads only, §B5.12); 404 "Lease <id> not found." See below |
 | GET | /db/provisions/{lease} | Provisions, reductions to date, replaced engines, installations |
 | POST | /db/movements/read, /db/movements/save | Installations file for provisions. Since e87ecfa the reader also returns Installed_TSN / Installed_CSN / Removed_TSN / Removed_CSN (§B8); since 16f440f `/save` also runs `sync_components` (`components` in the answer) |
 | GET | /db/movements/template | Backend e87ecfa: `installations_sample.xlsx`, sheet Unit_Movements, every Unit_Movements column, two fictional rows (V10001 TS-ABC LH from 2024-03-15, Part_No V2527-A5, Installed_TSN "35120:00", Installed_CSN 16020, Notes "Example — replace"; V10002 TS-ABC RH 2021-06-02 → 2024-03-14, "28010:30" / 13100 → "33250:15" / 15400) |
-| POST | /contracts/read (file, amendment, lease_id), /contracts/apply | Claude reads a contract → proposal → apply; the file is kept |
+| POST | /contracts/read (file, amendment, lease_id), /contracts/apply | Claude reads a contract → proposal → apply; the file is kept. Since backend 86031b5 (`store/contract_extract.py`) the structured-output schema sent to the API is `API_SCHEMA = _api_schema(SCHEMA)`: the API allows at most 16 optional (union-typed) parameters per schema and SCHEMA has about 40, so every nullable field is sent as a plain string — a number as `{"type": "string", "description": "number, digits only (e.g. 251.5); empty string when not stated"}`, a boolean as the enum "yes" / "no" / "", an enum as its values without null plus "" — and the prompt says a value not stated is an empty string (before: null). The answer is turned back with `_decode(answer, SCHEMA)`: "" / spaces → None; numbers via `_num` (commas removed, then every character except digits, ".", "-" removed; "245,000.00" → 245000.0, "3.5%" → 3.5; unreadable → None); "yes" / "no" → true / false; other strings trimmed; objects and arrays recursively. Test `tests/store/test_extraction_schema_limits.py`: `API_SCHEMA` and every upper-case object schema of `store/extract.py` have ≤ 16 union types; the decode example `{"Monthly_Rent": "245,000.00", "MSN": "", "Rent_Escalation_Frequency": ""}` → 245000.0 / None / None, event Rate "251", Reimbursable "yes", Escalation_Pct "3.5%" → 251.0, true, 3.5, table row Ratio "1.5", Derate "" , Rate "189.21" → 1.5, None, 189.21 |
 | POST/GET/DELETE | /documents, /documents/{id}/file, /documents/{id}, /documents/{id}/extract, /documents/{id}/lines, /approval-preview, /approve, /reject | Documents and invoice workflow (Part A §7.1). Since backend 8480c71 `POST /documents/{id}/lines` (`save_invoice_lines`) refuses with 409 "Lines of this invoice are already approved." once any line is approved |
 | GET | /documents?kind&invoice_no&doc_type&category&from&to&status | Every document (database + this session). Filters (8480c71, plan §8, for the Documents Contracts / Invoices tabs): `kind` Contract / Invoice / Statement / Other (any case; else 400 "kind must be Contract, Invoice, Statement, Other."); `invoice_no` (contains); `doc_type` invoice / credit_note / debit_note (else 400 "doc_type must be invoice, credit_note or debit_note."); `category` rent / maintenance / claims; `from` / `to` YYYY-MM (the invoice's months overlap); `status` board or stored status (an invalid category / from / to / status → 400 "Invalid <key>: <value>."). Invoices carry `doc_type`, `doc_type_label`, `refers_to`, `categories`, `month_from`, `month_to`, `board_status`. No filter → the full list (invoices enriched). Test `test_documents_filters`: a contract, INV-0001 (maintenance, Oct), INV-0002 (rent, Nov, approved with difference), CN-0003 (credit note refers INV-0001) → kind=Contract → [contract]; kind=invoice → the three; invoice_no=CN → [CN-0003]; doc_type=credit_note → [CN-0003]; category=rent → [INV-0002]; from=2026-11&to=2026-12 → [INV-0002]; to=2026-10 → [INV-0001, CN-0003]; status=to_review → [INV-0001, CN-0003]; kind=Fax, doc_type=receipt, category=fuel, from=2026-13, status=lost → 400. Since backend fd2fa77 `status=awaiting_invoice` → 400 "status awaiting_invoice is a board cell status (a month with no invoice yet), not an invoice: open Invoice Controlling to see the awaiting months." |
 | GET/POST | /notifications?today&days&include_dismissed, /notifications/{id}/read, /notifications/{id}/dismiss | Notifications: stored + computed (Track A) + since 8480c71 the Invoice Controlling reminders `invoice_not_received` / `month_close_due` (§B5.17), which keep the keys category, month, close_date, not_received, to_review and are de-duplicated by `id` (other kinds by kind + lease + asset + due date) |
@@ -3615,8 +3937,39 @@ has an in-memory session bucket.
   - "Aircraft / engine / APU" select, grouped Aircraft / Spare engines / APUs / Leases without a
     fleet item.
   - A Lease select, when there is more than one lease.
-  - "Add an asset": Aircraft / Spare engine / APU first, then the fields. Date of manufacture comes
-    after MSN, and Aircraft_Family is a dropdown with "+ New family".
+  - "Add an asset" (since frontend 5c40a3b the guided form `AddAssetGuided.tsx`; before it
+    `AddAssetDialog` in `SheetEditor.tsx`: Aircraft / Spare engine / APU first, then the Fleet
+    fields, Date of manufacture after MSN, Aircraft_Family a dropdown with "+ New family"). Dialog
+    "Add an asset":
+    - Kind pills (radio group, aria-label "Asset kind"): "Aircraft" (default) / "Spare engine" /
+      "Spare APU"; switching clears the form.
+    - Aircraft: "Tail *" (upper-cased), "MSN", "Aircraft type" (placeholder "e.g. A320-214"),
+      "Aircraft family" (placeholder "e.g. A320ceo"), "Delivery *" (date); then a table Position |
+      Serial | Type (ⓘ "Blank: taken from the Thrust map.", placeholder "Thrust map") | TSN at
+      installation | CSN at installation | Installed (date, shows the delivery date until typed),
+      rows "LH engine", "RH engine", "APU" (aria-labels "<LH|RH|APU> serial / type / TSN / CSN /
+      installed").
+    - Spare engine / APU: "<Engine|APU> serial *", "<Engine|APU> type", "Delivery *", and the line
+      "Spare <engine|APU>: no aircraft."
+    - Problems (`assetProblem`, first wins, shown as "Needed: <problem>" in amber,
+      `data-testid="asset-problem"`, once a tail / serial or delivery is typed; Save disabled):
+      "Tail" / "Serial"; "<id> is already in the fleet" (any case); "Delivery date"; per filled
+      unit: "<serial> is entered twice", "<LH engine|RH engine|APU>: installation date", "<…>: TSN /
+      CSN must be numbers", "<serial> is on <tail or "another aircraft"> on that date" (`clashOf`).
+    - Save (`assetWrites`, one request per row, `reload=false` on all but the last): aircraft →
+      Fleet `{Tail, MSN (a number when only digits), Aircraft_Type, Aircraft_Family, Delivery_Date,
+      Asset_Kind "Aircraft", LHENG_ESN / RHENG_ESN / APU_SN}` (Aircraft_Type is not a Fleet column of
+      §B3.2; it is kept as an extra column), then Components `{Component_ID, Unit_Kind ENGINE|APU,
+      Unit_Type}` for each unit with a type typed (update, else add), then one Unit_Movements row
+      per unit `{Unit_ID, Tail, Position LH|RH|APU, Installed_Date (typed, else delivery),
+      Removed_Date null, Installed_TSN, Installed_CSN}`. Spare → Fleet `{Tail = serial, Asset_Kind,
+      Status "SPARE", Aircraft_Family = type (else "APU" for an APU), Delivery_Date}` and Components
+      `{Component_ID, Unit_Kind, Unit_Type}`. [code ≠ plan: plan §1 says one write and an
+      installation date of delivery or Record from; the screen sends several row writes and uses
+      the delivery date.] Errors in red through `plainText`; success toast "<id> added".
+    - After saving: "<id> added" (check icon) with "Still needed" links: "Lease and rates" (Lease
+      Manager, that asset, Rates tab), "Current status (TSN / CSN / last shop visit)" (Engines & APU
+      tab; the unit serials in grey), "Utilisation" (My Database page); footer "Open <id>".
   - "Upload a contract" / "Upload a contract or amendment": "Read a contract with Claude" →
     amendment checkbox → review the proposal → apply. The document is kept as kind Contract.
 - **Empty text:** "Choose an aircraft, spare engine or APU above…".
@@ -3709,79 +4062,125 @@ table, Rent schedule, Maintenance compensation).
     different Fleet value is added as "<label> (fleet)".
 - "Engines & APU on this asset": a heading row (micro label) and the table: Position, Kind,
   Serial, Type, TSN, CSN, and the as-of date.
-- **"Replace engine / APU"** (frontend 06a770d; `ReplaceUnit.tsx`). On the heading row, right
-  aligned, when the asset kind is Aircraft or unknown and the form is closed: an outline button
-  (lucide `Repeat` icon) "Replace engine / APU" followed by an ⓘ with `REPLACE_UNIT_HINT`: "A
-  replacement arrived? Pick the position, the new serial and the date. The old unit is removed the
-  day before, the new one installed on that date. Forecasts and cash flows follow at once." The
-  button opens the form between the heading and the table; Cancel / Close / a successful save
-  closes it.
-  - **Data read:** the Unit_Movements and Components tables (`useEditorTable`), and the asset's
-    Fleet row.
+- **"Replace engine / APU"** (frontend 06a770d; rebuilt on the backend route in frontend 5c40a3b;
+  `ReplaceUnit.tsx`). On the heading row, right aligned, when the asset kind is Aircraft or unknown
+  and the form is closed: an outline button (lucide `Repeat` icon) "Replace engine / APU" followed
+  by an ⓘ with `REPLACE_UNIT_HINT` (since 5c40a3b): "Pick the position, the new serial and the
+  dates. Check shows what changes (rates, balances) before Save." The button opens the form
+  between the heading and the table; Cancel / a successful save closes it. Props `leaseId` (the
+  lease of the asset; also passed from the Engines & APU on-wing cards), `tail`, `fleetRow`,
+  `initialPos`. The form box has aria-label "Replace engine / APU".
+  - **Data read:** the Unit_Movements, Components, Lease_Events and Events tables
+    (`useEditorTable`), and the asset's Fleet row.
+  - **No lease** (blank `leaseId`): "No lease on <tail> yet." with a ghost "Close" button.
   - **Positions on wing** (the "Position" select, aria-label "Replace position", options
     "<position> · <serial>" in the order LHENG, RHENG, APU; default the first): for each open
     Unit_Movements row of this tail (Unit_ID filled, Removed_Date blank), sorted by Installed_Date,
     the latest one per position. Position mapping (`posLabel`, upper-cased): starts "LH" → LHENG,
-    starts "RH" → RHENG, contains "APU" → APU, else the value itself. Fleet column of each
-    position and the Position written in a new row when there is no row to copy: LHENG →
-    `LHENG_ESN` / "LH", RHENG → `RHENG_ESN` / "RH", APU → `APU_SN` / "APU". **Fleet-serial
-    fallback:** a position with no open row but a serial in its Fleet column counts as on wing
-    with that serial (no Installed_Date, no row to close).
-  - **No positions at all:** instead of the form, "No installations on <tail> yet. Add them in
-    Engines & APU." with a ghost "Close" button.
-  - **Fields** (label → control): "Position" (select above; changing it clears New unit); "New
-    unit" (text input, aria-label "New unit", placeholder "Serial", with a suggestions list);
-    "Date" (date input, aria-label "Replacement date"); "Notes" (text input, aria-label
-    "Replacement notes"); since frontend 1077b95 "TSN at install" and "CSN at install" (text
-    inputs, `inputMode="decimal"`, right-aligned, aria-labels the same, blank allowed); buttons
-    "Save" (spinner while saving; disabled while there is a problem or a save runs) and ghost
-    "Cancel".
-  - **Opened for a position** (1077b95, prop `initialPos`): the on-wing card's "Replace" opens the
-    form on that position (LHENG / RHENG / APU); when the asset has no such position, the first
-    one.
+    starts "RH" → RHENG, contains "APU" → APU, else the value itself; `posCode` gives the route's
+    LH / RH / APU. **Fleet-serial fallback:** a position with no open row but a serial in its Fleet
+    column (LHENG_ESN / RHENG_ESN / APU_SN) counts as on wing with that serial (no Installed_Date).
+  - **No positions at all:** "No installations on <tail> yet. Add them in Engines & APU." with a
+    ghost "Close" button.
+  - **Row 1:** "Position" (select; changing it clears the serial); "Removed" (the fitted serial,
+    read-only, `data-testid="old-unit"`); "New serial" (text input, aria-label "New unit",
+    placeholder "Search or type", datalist suggestions); "Removal date" (date, aria-label "Removal
+    date"; shows the day before the installation date until typed); "Installation date" (date,
+    aria-label "Installation date").
+  - **Row 2:** "TSN at removal", "CSN at removal", "TSN at install", "CSN at install" (text inputs,
+    `inputMode="decimal"`, right-aligned, aria-labels the same, blank allowed, read by `parseLife`)
+    and "Notes" (aria-label "Replacement notes").
   - **TSN / CSN typed** (`parseLife`): spaces removed; "," before exactly three digits is a
     thousands separator, another "," is the decimal point ("45,210.5" and "45 210,5" → 45210.5,
     "1,5" → 1.5); blank → null; not a number → NaN.
-  - **Suggestions** (datalist): Components rows whose `Unit_Kind` (upper case) contains "APU"
-    for the APU position, else contains "ENG"; their `Component_ID`, without the unit now at
-    that position and, once the date is a full `YYYY-MM-DD`, without any unit fitted elsewhere
-    on that date (clash below). A serial not in Components can be typed.
-  - **Clash** (`clashOf`): a Unit_Movements row of the same Unit_ID (case-insensitive) whose
-    Removed_Date is blank or on / after the date.
-  - **Validation** (`replaceProblem`, first problem wins; messages verbatim):
+  - **Opened for a position** (1077b95, prop `initialPos`): the on-wing card's "Replace" opens the
+    form on that position (LHENG / RHENG / APU); when the asset has no such position, the first
+    one. The installation row's Position (old row's, else LH / RH / APU) and the Fleet column are
+    now set by the backend (§B5.19).
+  - **"What does the new <engine|APU> get charged?"** (micro label): a two-button radio group
+    (aria-label "New rate or same rate") "Same rate" (default) | "New rate".
+    - Same rate: the line "Same rate as <old serial>[ from <D Mon YYYY>]".
+    - New rate: each rate built shows as "<event> · <rate 2 dp, or "table", or "—"> per <basis,
+      default FH>[ · from <D Mon YYYY>]" with an × (aria-label "Remove new rate"); an outline
+      button "Fill in the new rate" (pencil; "Another event" with a plus once one is there) opens
+      the Rates wizard (`RateTableWizard` with `hasDb`, `initialLeaseId` = the lease, `buildFor` =
+      the new serial, `onBuild`): the wizard does not save; its button reads "Use this rate" and
+      hands the Rates body `{event_id, tables, links}` back (one per event; a second one for the
+      same event replaces the first). In that mode the wizard hides the New rate / Rates change
+      mode pills, the "Applies to" pills (shows "For <serial>" instead; the row's Unit_ID = the new
+      serial) and the "Current reserve balance (optional)" field.
+  - **"Balances"** (micro label):
+    - "Old <engine|APU>'s balance stays with <old serial>" (`data-testid="balance-stays"`) while
+      neither carry nor close is ticked.
+    - Checkbox "Carry the old <word>'s balance to the new <word>" (unticked by default). When
+      ticked and checked, one line per carried event "<event>: <amount> from <old> → <new> on <D
+      Mon YYYY>" (`data-testid="carry-amount"`, from the dry-run summary). Ticking carry hides the
+      two options below.
+    - Checkbox "Close the old <word>'s balance" with ⓘ "Paid out on the date: one cash line, then
+      0." → "Rate" select (only when the old unit has more than one rate; "Choose…"; aria-label
+      "Close rate"), "Amount" (aria-label "Close amount"), "Date" (aria-label "Close date"; shows
+      the removal date until typed).
+    - Checkbox "Opening balance for the new <word>" + grey "(else 0)" → "Rate" select (aria-label
+      "Opening balance rate", when the new unit has more than one rate), "Amount" (aria-label
+      "Opening amount"), "Date" (aria-label "Opening date"; default the removal date).
+    - The rates of a unit (`unitEvents`): the lease's Lease_Events rows with that Unit_ID, plus the
+      all-units rows (blank Unit_ID, no "covers" in Params) whose event is of the position's kind
+      (Events.Unit_Kind containing APU / ENG; without an Events row: APU when the Event_ID contains
+      "APU", ENGINE when it starts with PRSV, LLP, EPR, ENG, EGT, FAN, CORE, HPT or LPT). The new
+      unit's rates = the old unit's + the events of the new rates built.
+  - **Validation** (`replaceProblem`, then the form; first problem wins; messages verbatim):
     1. no position → "Pick a position"
     2. blank serial → "Pick or type the new serial"
-    3. date not `YYYY-MM-DD` → "Pick the date"
+    3. installation date not `YYYY-MM-DD` → "Pick the installation date" (before 5c40a3b "Pick the
+       date")
     4. same serial as now (case-insensitive) → "<serial> is already fitted there"
-    5. date on or before the current row's Installed_Date (when it has one) → "Date must be after
-       <serial> was installed (<D Mon YYYY>)"
-    6. clash → "<serial> is on <tail, or "another aircraft"> (<LHENG|RHENG|APU>) on that date"
-       (the bracket is left out when the clash row has no Position).
-    7. (1077b95) a typed TSN or CSN that is not a number ≥ 0 → "TSN / CSN must be numbers"
-    The message shows in amber (`role="alert"`) once New unit or Date is filled.
-  - **Lines under the form:** when valid, "<old serial> off <D Mon YYYY of date − 1> · <new
-    serial> on <D Mon YYYY>" (the first part only when there is a row to close); when the date is
-    after today, "Fleet shows the new unit from <D Mon YYYY>". Dates by `dayLabel` since frontend
-    1077b95 (e.g. "1 Mar 2027"; before it `en-GB` "01 Mar 2027").
-  - **Save, in this order:**
-    1. When the current position has an open row: `dbUpdateRow({sheet: "Unit_Movements", key:
-       {Unit_ID, Installed_Date}, row: {…the row without "_" columns, Unit_ID, Tail, Installed_Date,
-       Removed_Date: date − 1 day}})` (`dayBefore`, calendar day in UTC, e.g. 2027-03-01 →
-       2027-02-28).
-    2. `dbAddRow({sheet: "Unit_Movements", row: {Unit_ID: new serial (trimmed), Tail, Position:
-       the current row's Position, else "LH" / "RH" / "APU", Installed_Date: date, Removed_Date:
-       null, Installed_TSN, Installed_CSN (typed values, null when blank; since 1077b95), Notes:
-       notes trimmed or null}})`.
-    3. Only when date ≤ today (ISO, UTC): `dbUpdateRow({sheet: "Fleet", key: {Tail}, row: {Tail,
-       <LHENG_ESN|RHENG_ESN|APU_SN>: new serial}})`. A later date leaves Fleet unchanged (the
-       "Fleet shows the new unit from …" note).
-    A result with `ok: false` stops the save with its report messages joined " · " (else "Not
-    saved") as an error toast. On success: `queryClient.invalidateQueries()` (every query, so
-    forecasts and cash flows reload), toast "<serial> installed on <tail>", form closes.
+    5. a typed removal date not `YYYY-MM-DD` → "Pick the removal date"; on / after the installation
+       date → "Removal must be before installation"
+    6. installation date on or before the current row's Installed_Date (when it has one) → "Date
+       must be after <serial> was installed (<D Mon YYYY>)"
+    7. clash (`clashOf`: a Unit_Movements row of the same Unit_ID, any case, whose Removed_Date is
+       blank or on / after the date) → "<serial> is on <tail, or "another aircraft"> (<LHENG|RHENG|APU>)
+       on that date" (bracket left out without a Position)
+    8. a TSN / CSN typed that is not a number ≥ 0 → "TSN / CSN must be numbers"
+    9. New rate without a rate built → "Fill in the new rate"
+    10. close ticked with an amount that is not a number ≥ 0 → "Close: enter the amount"
+    11. opening ticked with an amount that is not a number → "Opening balance: enter the amount"
+    The message shows in amber (`role="alert"`) once a serial or a date is typed; a backend error
+    shows there instead (through `plainText`, §B9).
+  - **Suggestions** (datalist): Components rows whose `Unit_Kind` contains "APU" for the APU
+    position, else "ENG"; their Component_ID, without the fitted unit and, once the date is a full
+    day, without any unit fitted elsewhere on that date.
+  - **Body** (`ReplaceUnitBody`): `{position, old_unit, new_unit (trimmed), date, removal_date (the
+    typed one, else the day before), removed_tsn, removed_csn, installed_tsn, installed_csn (null
+    when blank), notes (trimmed or null), rate_mode, new_rate (list, only for "new"), carry_balance,
+    opening_balance {amount, date?, event_id?} and close_balance {…} (only when ticked and carry is
+    off), dry_run}`.
+  - **Buttons:** outline "Check" (spinner; disabled while there is a problem) → `api.replaceUnit`
+    with `dry_run: true`; the summary list (aria-label "Summary", bullet list of `summary.texts`
+    through `plainText`) shows under the form. "Save" (spinner) is enabled only when the shown
+    summary belongs to the current form (any change asks for Check again) → the same body with
+    `dry_run: false`. Ghost "Cancel". A result with `ok: false` shows its report messages joined
+    " · " (else "Not saved"); on success every query is refreshed, toast "<serial> installed on
+    <tail>", the form closes. Before 5c40a3b the form wrote the rows itself (close the old
+    Unit_Movements row, add the new one, Fleet when the date ≤ today) and had no rates or balances.
 - **Rent schedule** (`RentSchedule`, frontend cb0d8f9; hidden when the asset has no lease):
   - Heading "Rent schedule" with ⓘ: "Each line is the rent from one date to another. A change
     from a date (amendment, step-up, reduced rent until a date) adds a line and keeps the older
     rent for history and past invoices. Example: 200,000 until 28 Feb 2027, then 180,000."
+    On the heading row, right: ghost buttons "+ Rent changes from a date" and (frontend 5c40a3b)
+    "+ Add rent period"; opening one closes the other's form.
+  - **"Record from"** (frontend 5c40a3b, `RecordFrom` in `LeaseDetails.tsx`; first line under the
+    heading): "Record from" with ⓘ "Rent, MR, balances and invoice checks start on this date.
+    Opening balances are dated on it.", then the saved date in bold (`data-testid="record-from"`,
+    "D Mon YYYY") or "Delivery" when blank, and a pencil (aria-label "Edit record from"). Editing:
+    date input (aria-label "Record from"), "Save" (spinner; disabled when the value is neither
+    blank nor a full day), ghost "From delivery" (only when a date is saved; saves null), ghost
+    "Cancel". Save → `api.recordFrom(leaseId, date | null)` (`POST /db/leases/{id}/record-from`);
+    every query refreshed, toast = the answer's `text` ("Recorded from 15 Mar 2026" / "Recorded
+    from delivery"); errors in red (`role="alert"`, through `plainText`). When the answer lists
+    balances dated before the date: an amber box (`data-testid="balances-before"`) "Balances dated
+    before <D Mon YYYY>: <event>[ · <unit>] <D Mon YYYY>[ (<balance 2 dp>)] · …". Record_From is
+    not shown in the Overview details grid nor in Edit details (both skip the column).
   - **"Rent charged from"** (frontend 1077b95; alignment round item 4): a line above the table
     "Rent charged from <D Mon YYYY>" (bold, `data-testid="rent-charged-from"`) with a pencil
     button (aria-label "Edit rent charged from"). The date = the first rent row's start (Period
@@ -3811,16 +4210,38 @@ table, Rent schedule, Maintenance compensation).
     (§B5.8.1).
   - A blank or non-numeric rent (header or Lease_Periods row) is null and shows "—", never $0
     (`amt`).
-  - Columns: From, Until (`dayOrDash` since frontend 1077b95, "1 Mar 2027"; before it `en-GB` "01
+  - Columns (since frontend 5c40a3b the first column is "Period" = Period_No): From, Until (`dayOrDash` since frontend 1077b95, "1 Mar 2027"; before it `en-GB` "01
     Mar 2027"; "—" when blank), Monthly rent (right-aligned,
     `en-US` currency, no decimals; currency = the row's, else the lease's, else USD), Escalation
     ("<pct>% <frequency in lower case>", frequency blank = annual; "None" when the % is 0 / blank),
     Reason ("—" when blank), Notes (truncated, full text on hover; "—" when blank).
   - The row in force today is highlighted and its Reason cell gets a small "now" badge; rows that
     ended before today are greyed.
-  - Every row except the first has a bin icon (title "Remove this step (the rent before it carries
-    on)", aria-label "Remove step") → inline "Remove this step?" with "Remove" (red) / "Cancel" →
-    `api.rentStepDelete(leaseId, Period_No)`; toast "Rent step removed".
+  - **Row actions** (frontend 5c40a3b; before it only a bin on every row except the first with
+    "Remove this step?" → `api.rentStepDelete`, toast "Rent step removed"): a pencil (aria-label
+    "Edit period <n>") opens the period form for that row; a bin (aria-label "Delete period <n>",
+    only when there is more than one period) first asks the backend what goes
+    (`api.periodDelete(leaseId, n, true)`), then shows a red box (`role="alertdialog"`, aria-label
+    "Delete rent period"): "Delete Period <n> (<D Mon YYYY> – <D Mon YYYY>)?", a list
+    (`data-testid="period-goes"`) "Rate <event>[ · <unit>]" and "Rate change <event>[ · <unit>][
+    from <D Mon YYYY>]", or "No rates set for this period only."; "Delete" (red, spinner) →
+    `api.periodDelete(leaseId, n)`, toast "Rent period deleted"; "Cancel".
+  - **Period form** ("+ Add rent period", or a row's pencil; box aria-label "New rent period" /
+    "Period <n>", title the same): "Start *" (date, aria "Period start"), "End *" (aria "Period
+    end"), "Monthly rent *" (aria "Period rent"), "Escalation %" (aria "Period escalation %",
+    placeholder "none"), "Frequency" (Annual / Semi-annual / Quarterly / Monthly; default Annual;
+    aria "Period escalation frequency"), "First escalation" (date, aria "Period first escalation"),
+    "Reason" (Extension / Amendment / Original; new period default Extension, an edited row keeps
+    its Reason when it is one of these, else Original; aria "Period reason"), "Notes" (aria "Period
+    notes"); "Save period" (spinner) and ghost "Cancel". An edited row starts with its own values
+    (Rent_Escalation_Pct, Escalation_Frequency, Rent_Escalation_Date; the header row's for a lease
+    without periods). Problems (`periodProblem`, amber, shown once a start, end or rent is typed;
+    Save disabled): "Start and end dates", "End must be on or after start", "Monthly rent", "The
+    rent cannot be negative", "Escalation %" (typed and not a number). Amounts read by
+    `parseAmount` (§B9). Save → `api.periodAdd(leaseId, body)` or `api.periodEdit(leaseId, n,
+    body)` with `{start, end, rent, esc_pct (null when blank), esc_date (null when blank), esc_freq,
+    reason, notes (null when blank)}`; toast "Rent period added" / "Period <n> saved". Overlaps and
+    the lease dates are the backend's check (§B6.3); its message shows in red under the table.
   - Button "+ Rent changes from a date" opens a form: "From *" (date, aria "Rent from"), "New
     monthly rent *" (aria "New monthly rent"), "Escalation %" (placeholder "none"), "Frequency"
     (Annual / Semi-annual / Quarterly / Monthly; default Annual), "First escalation" (date),
@@ -3849,6 +4270,12 @@ table, Rent schedule, Maintenance compensation).
     "Amend: new rates from a date (the older rate is kept for history)" (lucide `CalendarClock`,
     aria-label "Amend", frontend cb0d8f9); "Copy this rate to another engine or event". Each
     opens the card and toggles its wizard panel (Edit / Amend / Copy) inside it.
+    **Window notes** (frontend 5c40a3b, `windowNotes(card)`): under the event a small grey line
+    (`data-testid="rate-window"`) joining with " · ": "Charged from <D Mon YYYY>", "Ends <D Mon
+    YYYY>", "Paused <D Mon YYYY> – <D Mon YYYY>" (each), the card's `type_change_text` ("Changes
+    from 1 Jan 2027 to MR"), and "EOL paid <amount in the card currency> on <D Mon YYYY>[ →
+    reserve]" or, without a paid amount, "EOL paid → reserve" when the switch is on. No line when
+    none applies.
   - Type, Paid per.
   - Source: "FH/FC matrix [× derate]", "LLP catalogue · stub x%" or "Single rate".
   - Escalation.
@@ -3967,7 +4394,28 @@ new rates from a date (the older rate is kept)"). Field labels with a `RATE_HINT
   - Lessor contribution + escalated?.
   - "Different escalation in some years" ("Add a year").
   - Rate running now / Took effect on / As of.
-- **Footer:** "Needed: …" lists the missing fields.
+- **Payment type change** (frontend 5c40a3b, `PaymentTypeChange`; only when editing a rate — not
+  Copy, Amend or the Replace engine / APU "New rate"): a bordered box (aria-label "Payment type
+  change") with "Changes from · to <MR|EOL>" (date, aria-label "Changes to <MR|EOL> from"; the
+  other type than the rate's Payment_Type), then, when a date is set, "Changes from <D Mon YYYY>
+  to <type>" and a ghost "No change" (clears the date). For a change to MR (or when the switch is
+  on or an amount is typed): a switch "EOL paid becomes MR reserve" (aria-label the same) with ⓘ
+  "On: the EOL amount paid is added to this rate's reserve on the payment date (claimable). Off: a
+  one-off cash item.", "EOL paid" (amount, aria-label "EOL paid amount") and "Paid on" (date,
+  aria-label "EOL paid date"). Opens with the card's `type_change`, `eol_to_reserve`, `eol_paid`.
+  Missing-field words added to "Needed: …": "the change date" (typed, not a full day), "EOL paid:
+  amount and date" (one without the other), "EOL paid: a number". After the rate is saved and
+  only when one of these changed: `api.ratesPaymentType(lease, {event_id, unit_id, change_date
+  (null = no change), to, eol_to_reserve, eol_paid_amount (null when blank), eol_paid_date (null
+  when blank)})` (`POST /db/rates/{lease}/payment-type`); its error shows in red under the box.
+- **Params kept on Edit** (frontend 5c40a3b, `keptParams`): an edited rate's own Params are kept
+  except the keys the wizard sets itself (`WIZARD_PARAMS`: ratio_lookup, covers, llp_source,
+  llp_reserve, stub_pct, llp_escalation, escalation_schedule, initial_ratio, running_rate,
+  running_rate_date, reimbursement, event_cost, lessor_contribution, lessor_contribution_escalated),
+  so `paused`, the type change and EOL paid keys survive an Edit; Copy and the replacement "New
+  rate" start without them.
+- **Footer:** "Needed: …" lists the missing fields. The save button reads "Use this rate" inside
+  Replace engine / APU (`onBuild`), else "Save" / "Save rate table" / "Save rate".
 - **Method mapping:** single → FLAT; table without derate → RATIO_CURVE; derate bands →
   RATIO_DERATE_BANDS; else RATIO_DERATE_POINTS.
 - **Copy** is refused for the same event and unit.
@@ -3980,12 +4428,33 @@ new rates from a date (the older rate is kept)"). Field labels with a `RATE_HINT
   Unit_ID → "Unit <Unit_ID>"; the all-units row → its serials, i.e. the distinct `unit_id`s of
   its `balance_now` entries, leaving out blanks and the lease's Asset_ID: one → "Unit V13100",
   more → "Units <a>, <b>"; "each unit" only when there are none.
+- **Rows** come from `GET /db/reserves` (since backend 379c565 also an EOL rate that changes to
+  MR or whose EOL payment goes to the reserve; a removed unit's rate stays as its own row with its
+  balance, an installed unit's rate has its own row).
+- **"Carry balance to…"** (frontend 5c40a3b; ghost button per row, shown when a unit of the row
+  has another unit with a rate of the same event to carry to): opens the panel "Carry balance ·
+  <rate name>" (aria-label "Carry balance", close ✕) — `CarryForm`. Units of a row (`unitsOf`):
+  its Unit_ID, else the units in its `balance_now` (not blank, not the asset). Fields: "From"
+  (select of the row's units that have a target; aria "Carry from"), "To" (select "Choose…" + the
+  other units of rows with the same event, sorted; preselected when only one; aria "Carry to"),
+  "On" (date, aria "Carry date"), "Amount" with ⓘ "Blank: the balance on that date."
+  (placeholder "balance", aria "Carry amount"). "Preview" (outline, spinner) → `api.reservesCarry`
+  with `dry_run: true` → line (`data-testid="carry-preview"`) "<summary text> · <to>: <before 2
+  dp> → <after 2 dp> on <D Mon YYYY>"; "Confirm" is enabled only for the previewed values → the
+  same with `dry_run: false`, toast "Carried: <summary text>", panel closes, all queries refresh.
+  Errors in red (through `plainText`). A rate name (`rateName`) = the backend `label`, else
+  "<event>[ · <unit>]".
 - **"Enter balance" / "Update balance"** (button per row; "Update balance" when the row has an
-  entered balance). Opens the panel **"Reserve balance · <Event_ID>[ · <Unit_ID>]"** with a close
+  entered balance). Opens the panel **"Reserve balance · <Event_ID>[ · <Unit_ID>]"** (since
+  frontend 5c40a3b the title is "Reserve balance" and a "Rate" select, aria-label "Balance rate",
+  lists every row of the lease by `rateName`; picking another row loads its latest entry; save
+  errors show in red under the form through `plainText` instead of a toast) with a close
   ✕ (aria-label "Close") — `BalanceForm` in `src/components/db/ReservesClaims.tsx` (frontend
   e906052).
   - Text: "The balance the reserve held on a date (e.g. from the lessor's statement). The reserve
-    builds up from the latest one; claims and accruals up to that date are already in it."
+    builds up from the latest one; claims and MR up to that date are already in it." ("accruals"
+    → "MR" since frontend 5c40a3b; the "Balance today" cell title likewise reads "From the
+    forecast on the saved database: entered balance + MR − claims.")
     [code ≠ doc since backend e82fdb1: the engine now resets the reserve at **every** entered
     balance from its own date (§B5.4 Entered balances), so older entries still count for their
     dates; the panel's text and the "used" / "history" labels still describe the old
@@ -4017,7 +4486,8 @@ new rates from a date (the older rate is kept)"). Field labels with a `RATE_HINT
     recalculated"; errors toast the message.
   - The engine uses the entry with the latest As_Of_Date (§B5.4).
 - **"Add a claim":** upload a claim invoice that Claude reads (`/claims/read`), or type it.
-  - Fields: Event (`<event> · <unit>`), Claim date, Amount, **Currency** (3 letters, shown upper
+  - Fields: Event (`<event> · <unit>`; since frontend 5c40a3b the rate name `rateName`, i.e. the
+    backend label), Claim date, Amount, **Currency** (3 letters, shown upper
     case, placeholder "lease", aria-label "Claim currency", frontend 1051b48), "Invoice total" (ⓘ,
     placeholder "optional", frontend 2d76e4d), Reference, Notes, button "Save claim".
   - Reading an invoice fills Claim date, Amount, Reference, Currency (when the read gives one)
@@ -4042,7 +4512,9 @@ new rates from a date (the older rate is kept)"). Field labels with a `RATE_HINT
     (typed, else "CLAIM-<date>"), Amount, Currency (upper-cased, blank = null), Notes (blank =
     null)}`; editing a claim deletes the old row first.
   - The claims table shows Date, Event, Amount, Reference, Notes.
-  - Toast: "Claim saved — reserve balance recalculated".
+  - Toast: "Claim saved — reserve balance recalculated". Since frontend 5c40a3b a refused save
+    (e.g. a claim on an event / unit that is not a rate of the lease, §B5.19) shows the backend
+    text in red under the form.
 - **Empty state:** "No maintenance-reserve rates on this asset yet. Add a rate first (Rates tab)."
 
 **Engines & APU** (`?tab=engines`, `EnginesApu` in `SpecialProvisions.tsx`, frontend 06a770d).
@@ -4355,10 +4827,18 @@ fd2fa77 have no hover text yet.)
   "Cost of one shop visit. Used in Cash Flows at each projected visit, escalated to the visit
   year."; Accounting_Calendar (30c95bc) → "Close date for a given month. Wins over
   Close_Working_Day for that month."
-- **`REPLACE_UNIT_HINT`** (frontend 06a770d): ⓘ after the "Replace engine / APU" button on the
-  Lease overview (§B7.5): "A replacement arrived? Pick the position, the new serial and the date.
-  The old unit is removed the day before, the new one installed on that date. Forecasts and cash
-  flows follow at once."
+- **`REPLACE_UNIT_HINT`** (frontend 06a770d; text since 5c40a3b): ⓘ after the "Replace engine /
+  APU" button on the Lease overview (§B7.5): "Pick the position, the new serial and the dates.
+  Check shows what changes (rates, balances) before Save." (Before 5c40a3b: "A replacement
+  arrived? Pick the position, the new serial and the date. The old unit is removed the day before,
+  the new one installed on that date. Forecasts and cash flows follow at once.")
+- **Step 1 hover texts** (frontend 5c40a3b, inline in the components, §B7.5): Replace engine /
+  APU "Close the old <word>'s balance" → "Paid out on the date: one cash line, then 0."; Rent
+  schedule "Record from" → "Rent, MR, balances and invoice checks start on this date. Opening
+  balances are dated on it."; rate wizard "EOL paid becomes MR reserve" → "On: the EOL amount paid
+  is added to this rate's reserve on the payment date (claimable). Off: a one-off cash item.";
+  Reserves "Carry balance" Amount → "Blank: the balance on that date."; Add an asset Type column →
+  "Blank: taken from the Thrust map."
 - **Other hover texts:** event tables "Back in service" header (§B7.2); Lease overview "Rent
   schedule" ⓘ (text inline in `LeaseDetails.tsx`, §B7.5); button titles on the rate cards
   ("Edit this rate", "Amend: new rates from a date (the older rate is kept for history)", "Copy
@@ -5262,6 +5742,16 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   Controlling hover texts are tested to contain none of accrual / computed / performed /
   correction (§B7.6). Money back (claims) is shown negative everywhere on the Cash Flows page
   (KPI, Monthly table, Shop visits, End of lease; frontend 30c95bc).
+  **Word filter** (frontend 5c40a3b, `plainText` in `src/lib/step1.ts`): backend texts shown by the
+  step 1 screens (Replace engine / APU summary and errors, Carry, Record from, rent periods, rate
+  payment type, balance / claim errors, Add an asset) pass through it, in this order: "computed
+  0.00" → "Balance 0.00; difference 0.00"; "correction(s)" → "change"; "computed" → "worked out";
+  "performed" → "done"; "accrual(s)" → "MR" (whole words, any case). The mock reason texts of
+  `src/lib/mock.ts` read "Done earlier with PRSV — hard link" / "Done earlier with FIV — soft link
+  (within 12 months of its limit)" (before "Performed earlier …"; the backend reason text of §B4.3
+  is unchanged). **Amounts typed** (`parseAmount`, same file): spaces, "$" and "€" removed; blank →
+  null; "12,345.6" (commas as thousands groups) → 12345.6, otherwise the first "," is the decimal
+  point ("12 345,6" → 12345.6); not a number → NaN.
 - **Dates on screen.** Months "Mon YYYY"; days "D Mon YYYY" without a leading zero everywhere:
   the backend texts since 7f1f4e0 ("7 Dec 2026", month-close title; the cash-flow notes "30 Jun
   2026") and the frontend since 1077b95 (`dayLabel` / `dayOrDash` in `src/lib/format.ts`, used by
@@ -5309,6 +5799,67 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   charged from"; MR: the rate's start); nothing is projected without a status.
 
 ## B10. Change log (newest first)
+
+### 2026-12-18 — v1.18 (plan step 1: backend 379c565, frontend 5c40a3b; contract reading 86031b5)
+- **Backend 379c565** — engine / APU replacement, carry, balances tied to rates, Record_From, rent
+  periods, MR ↔ EOL by date (plan `PLAN_20261218_FULL.md` §1–§3; spec
+  `docs/finance/unit_replacement_and_payment_type.md`). Why: a replaced engine must keep its own
+  balance unless the user moves it, the new one must be charged from its installation (same or new
+  rate), leases taken over mid-way need a record start, and rates can switch between EOL and MR.
+  - New columns (no migration): `Leases.Record_From`, `Lease_Events.Charge_From_Date`,
+    `Lease_Events.Rate_End_Date`; Params keys `paused`, `type_change_date` / `type_change_to`,
+    `eol_to_reserve`, `eol_paid_amount` / `eol_paid_date` (§B3.4, §B3.7).
+  - Engine: `mr_window`, `is_mr_rate`, `eol_settlement`, `rate_in_force`, day share inside slices,
+    `tail_at` (flying from Unit_Movements), `_rate_lines` (EOL as cash or as a reserve deposit),
+    EOL modes change / after_change / paid, Record_From in rent, MR, ledger, claims, provisions,
+    reminders after Rate_End_Date; Invoice Controlling and accounting close follow Record_From and
+    the payment type (§B5.4, §B5.7, §B5.8, §B5.19).
+  - New `financial/replacement.py`; routes `POST /db/leases/{id}/replace-unit`, `POST
+    /db/reserves/{id}/carry`, `POST/PUT/DELETE /db/leases/{id}/periods`, `POST
+    /db/leases/{id}/record-from`, `POST /db/rates/{id}/payment-type`; balance-row validation on the
+    MR_Opening_Balances / MR_Ledger row routes; `GET /db/reserves` and `GET /db/rates` new keys;
+    `POST /db/rates/{id}/event` new editable columns and Params; `components_changes`;
+    `Store.apply_rows` (§B3.1, §B6.3).
+  - Files: `api/db_routes.py`, `src/fleet_erp/financial/{replacement (new), engine, loader,
+    rates_view, invoice_control, accounting_close}.py`, `src/fleet_erp/store/base.py`,
+    `docs/finance/unit_replacement_and_payment_type.md` (new); tests
+    `tests/finance/test_plan_20261218.py` (new: r1–r5, rf1–rf3, e1–e5),
+    `tests/store/test_plan_20261218_routes.py` (new), `tests/store/test_alignment_routes.py`
+    (orphan rows written straight to the store).
+- **Backend 86031b5** — contract reading sends optional fields as strings. Why: the API allows at
+  most 16 optional parameters per structured-output schema (the contract schema has about 40).
+  `API_SCHEMA` / `_decode` in `src/fleet_erp/store/contract_extract.py`; test
+  `tests/store/test_extraction_schema_limits.py` (both the contract and the invoice schemas ≤ 16)
+  (§B6.3 `/contracts/read`).
+- **Frontend 5c40a3b** — step 1 screens (§B7.5, §B7.6, §B9):
+  - `ReplaceUnit.tsx` rebuilt on `POST …/replace-unit`: removal and installation dates, TSN / CSN
+    at removal and install, Same rate | New rate (the Rates wizard in `onBuild` mode), Balances
+    (stays / carry / close / opening), Check (dry run, summary) then Save; `REPLACE_UNIT_HINT` new
+    text; `leaseId` passed from the Overview and the Engines & APU cards.
+  - `ReservesClaims.tsx`: "Carry balance to…" (Preview / Confirm), rate select in the balance
+    form, rate names from the backend label in balance and claim forms, errors in the form; panel
+    text and cell title say "MR" instead of "accruals".
+  - `LeaseDetails.tsx`: "Record from" (`RecordFrom`), Period column, edit / delete per period with
+    the list of what goes, "+ Add rent period" form; Record_From left out of Edit details and the
+    Overview details grid (`data-editor.tsx`).
+  - `RateTableWizard.tsx`: `PaymentTypeChange` (Changes from · to MR / EOL, "EOL paid becomes MR
+    reserve", EOL paid / Paid on), `keptParams` / `WIZARD_PARAMS`, `onBuild` / `buildFor`;
+    `RatesByAsset.tsx`: `windowNotes` under the event, card type keys.
+  - `AddAssetGuided.tsx` (new) replaces `AddAssetDialog` in Lease Manager: aircraft basics +
+    engines / APU table, then "Still needed" links.
+  - `src/lib/step1.ts` (new: route types, `parseAmount`, `isDay`, `plainText` word filter);
+    `src/lib/api.ts` (`replaceUnit`, `reservesCarry`, `recordFrom`, `periodAdd`, `periodEdit`,
+    `periodDelete`, `ratesPaymentType`; `dbAddRow` / `dbUpdateRow` take `reload`); `src/lib/mock.ts`
+    "Done earlier with …".
+  - Tests: `AddAssetGuided.test.tsx`, `RateWizardStep1.test.tsx`, `RentPeriods.test.tsx`,
+    `ReservesCarry.test.tsx`, `step1.test.ts` (new); `ReplaceUnit.test.tsx`,
+    `RatesByAsset.test.tsx`, `src/test/lease-manager-tabs.test.tsx` updated.
+- **Docs only after 86031b5** (backend 54bed04, 8875af2, abc6ccd): plan §14 working with incomplete
+  data, §15 new contract → whole lease filled by Claude, "Save updates fleet, components,
+  movements, status"; `docs/commercial/COMMERCIAL_SCHEMA.md` v0.2 (data levels and onboarding) and
+  v0.3 (differentiators) — a separate business document, reference only (header, §B12).
+- This document: header v1.18; §B3.1, §B3.4, §B3.7, §B5.4, §B5.7, §B5.8, new §B5.19, §B6.3, §B7.5,
+  §B7.6, §B9, §B12 updated.
 
 ### 2026-12-18 — v1.17 (alignment backend e87ecfa; other invoice names and Components sync 16f440f; frontend cd88304, b9afc5f; live migrations)
 - **Backend e87ecfa** (alignment round items 2, 4, 5, 6, 7, 8, 10, 12; spec
@@ -6368,7 +6919,8 @@ frontend 30c95bc:
   still reads "The balance the reserve held on a date (e.g. from the lessor's statement). The
   reserve builds up from the latest one; claims and accruals up to that date are already in it."
   (`ReservesClaims.tsx`; "builds up from the latest one" is no longer true and "accruals" breaks
-  the word rule, §B9); the old page helpers `filterLines`, `monthlyTagged`, `tagOf` … are still in
+  the word rule, §B9; since frontend 5c40a3b "accruals" reads "MR", "builds up from the latest
+  one" remains); the old page helpers `filterLines`, `monthlyTagged`, `tagOf` … are still in
   `src/lib/db.ts` with their tests.
 
 **8. Alignment round 18 Dec 2026 — backend built (e87ecfa, 16f440f); frontend partly** (`docs/finance/ALIGNMENT_ROUND_20261218.md`,
@@ -6406,7 +6958,7 @@ fd2fa77, still listed); "[frontend] dayLabel "07 Dec 2026" → "7 Dec 2026" ever
 month_close_due (done in frontend 44d3b98, still listed in the committed file) and label
 invoice_pending_approval "Invoice to review" (open: the kind word is still "Invoice to approve");
 open: the ReservesClaims balance panel text without "builds up from the latest
-one" and "accruals"; remove the unused helpers in `src/lib/db.ts` (filterLines, monthlyTagged,
+one" and "accruals" ("accruals" done in frontend 5c40a3b); remove the unused helpers in `src/lib/db.ts` (filterLines, monthlyTagged,
 tagOf …) and their tests; `IC_HINTS.lessor` example with a fictional lessor name (it reads "Part of
 the lessor name. Example: Aercap."); show or delete the unused hints (CASHFLOW_HINTS mode / rates /
 ownShare / inShop; CF_TIPS entered / diff).
@@ -6414,11 +6966,23 @@ ownShare / inShop; CF_TIPS entered / diff).
 Since backend e87ecfa `FIX_QUEUE.md` also lists "[frontend] Manual entry: invoice total and per-line
 type/rate/currency fields; inbox table: show lease reason on screen." (open).
 
-**10. Full plan of 18 Dec 2026 — the roadmap, not built yet** (`docs/finance/PLAN_20261218_FULL.md`,
-approved by the user 2026-12-18 ("GO"); in the backend working tree, not yet committed). Rules: no
+**10. Full plan of 18 Dec 2026 — the roadmap** (`docs/finance/PLAN_20261218_FULL.md`,
+approved by the user 2026-12-18 ("GO"); committed with backend 288a0fa and extended up to abc6ccd:
+§4 annual adjustment (live, kept), §5 thrust tables, §6 Cash Flows rebuilt, §7 invoice memory, §8
+asset recognised from the invoice, §9 Engines & APU tab, §10 notifications and e-mails, build
+order, §11 AI usage counter, §12 customer's own AI, §13 Copilot / Claude connector, later, §14
+working with incomplete data, §15 new contract → whole lease filled by Claude, Save updates fleet,
+components, movements and status). **Step 1 (§1–§3) is built**: backend 379c565 and frontend
+5c40a3b (§B5.19, §B6.3, §B7.5) — engine / APU replacement with same / new rate, balance stays /
+carry / close / opening, summary before Save, "Carry balance to…", balance and claim entry only on
+a rate of the lease, the guided "Add an asset", "Record from", "+ Add rent period", MR ↔ EOL from a
+date and "EOL paid becomes MR reserve". Not built from §1: a rate moved to another unit taking its
+balances and claims with it (preview), the "Balances without a rate" block with Move to rate on
+screen (the backend `orphans` / `orphans/move` exist, §B6.3), and the add-asset single write.
+Sections §4–§15 are not built unless described elsewhere in this document. Rules: no
 hard-coded or prefilled data, minimal text, never the word "correction", on screen no "computed" /
 "performed" / "accrual"; agents never touch deployed sites or the live database. Sections start
 with: 1. balances and claims always tied to a rate, including engine / APU replacement (same or new
 rate, the old balance stays with the old engine by default, optional carry / close); 2. Overview
-"Record from" date and rent periods (+ Add rent period); further sections follow in the file. None
-of it is described as built in this document until committed.
+"Record from" date and rent periods (+ Add rent period); further sections follow in the file.
+Nothing of it is described as built in this document until committed.
