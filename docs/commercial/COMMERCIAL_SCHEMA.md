@@ -204,6 +204,39 @@ Rules for both:
 
 ---
 
+## 7a. Data levels and onboarding
+
+Many airlines cannot give full maintenance status on day one. The product must sell at every level:
+
+| Level | Customer provides | Value |
+|---|---|---|
+| 1. Contracts | Lease PDFs (Claude reads them) | Rent / MR rates, escalation reminders, **invoice controlling**, actual cash flows, month-close estimates |
+| 2. + Utilisation | Monthly FH / FC per aircraft (already reported to lessors) | MR estimates, invoice quantity checks, projected MR paid, reserve balances |
+| 3. + Fleet status | TSN / CSN, last shop visits per engine / APU / LLP | Shop-visit projection, claims, event costs, EOL, full projected cash flow |
+
+Sales message: **"Start with your contracts and invoices; the forecast grows as your data does."**
+Level 1 alone justifies the subscription through invoice controlling.
+
+Where missing data usually is: MR invoices (FH / FC per engine, sometimes TSN / CSN); monthly
+utilisation and status reports sent to lessors; delivery / redelivery and shop-visit reports; the
+airline's maintenance system (one-off export); the lessor's technical status report.
+
+Product support (plan §14): data completeness checklist per aircraft, "Assumed status" entries
+clearly marked, utilisation rebuilt from past MR invoices, Claude-read status documents with user
+review.
+
+**Onboarding service** (paid, separate from the subscription): we load contracts, invoices and
+status documents with Claude, the customer reviews, then we reconcile 2–3 aircraft against their own
+Excel model.
+
+| Package | Scope | Proposed price |
+|---|---|---|
+| Starter | Up to 10 aircraft, Level 1–2 | €3–5k one-off |
+| Full | Up to 30 aircraft, Level 1–3, reconciliation of 2–3 aircraft | €8–15k one-off |
+| Large | 30+ aircraft | Quote |
+
+In the pilot, onboarding is included (and is the accuracy proof).
+
 ## 8. Open business decisions
 1. Pilot customers and pilot terms.
 2. Plan prices and invoice limits (§2).
@@ -216,3 +249,4 @@ Rules for both:
 | Version | Date | Change |
 |---|---|---|
 | 0.1 | 2026-12-18 | First draft: product, plans, AI billing, own AI, connector, hosting, certification, Azure / AWS, inbox intake |
+| 0.2 | 2026-12-18 | §7a data levels and paid onboarding service |
