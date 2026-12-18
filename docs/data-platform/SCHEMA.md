@@ -1,6 +1,6 @@
 # FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
 
-Version: v1.13 (2026-12-18). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+Version: v1.14 (2026-12-18). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
 downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 added the TAT
 round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
 overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
@@ -54,9 +54,21 @@ cash-flow review fixes (installed units fly with their aircraft in the technical
 APU hours for APU_HR rates, shop days off inherited history, no "ratio undefined" on FLAT / APU_HR
 rates, `missing_status.details`, totals before the rate filter, new keys `hidden_rates`,
 `utilisation`, `end_of_lease`, `lines.period_no`, `visits.claim_date`, notes in screen words, the
-four-sheet Excel export, the `GET /finance/methods` import fix; §B4.1, §B5.1, §B5.4, §B5.15).
-It covers both repositories up to backend `8480c71` (`~/fleet-erp`, 2026-10-20 → 2026-12-18) and
-frontend `06a770d` (`~/fleet-forecast-ui`, 2026-12-18). Uncommitted working-tree edits are not described.
+four-sheet Excel export, the `GET /finance/methods` import fix; §B4.1, §B5.1, §B5.4, §B5.15);
+v1.14 adds the **frontend** of Invoice Controlling (frontend 30c95bc, §B7.8): the Lease Manager
+tab "Invoice Controlling" (`?tab=invoices`) with Monthly board / Find invoices / Estimates for
+close, the review drawer with the PDF, the header button "Upload invoice", Documents → Contracts |
+Invoices, the bell texts and links of `invoice_not_received` / `month_close_due` /
+`invoice_pending_approval`, My Database → Config → Settings | Accounting calendar, the hover texts
+`IC_HINTS` / `SETTING_HINTS` (§B7.6); the Cash Flows update of the same commit (utilisation chart
+from the API `utilisation`, own share per visit, month total columns Rent / MR paid / End of lease
+/ Event costs / Claims / Total, End of lease panel and KPI tiles, visit dates, missing-status
+details, Lines Flags / Note, quick picks from the status month, `CF_TIPS`, claims negative
+everywhere; §B7.6, §B7.7); and backend 7f1f4e0 (month-close wording "1 invoice" / "2 invoices"
+with the day without a leading zero, the claim basis "claim worked out for the shop visit <id>",
+the migrations README; §B3.6, §B5.17).
+It covers both repositories up to backend `7f1f4e0` (`~/fleet-erp`, 2026-10-20 → 2026-12-18) and
+frontend `30c95bc` (`~/fleet-forecast-ui`, 2026-12-18). Uncommitted working-tree edits are not described.
 
 How this document is built:
 - **Part A** is the approved data-platform schema v0.2 of 2026-12-07, kept word for word. It holds
@@ -463,10 +475,10 @@ fleet-forecast-ui (React SPA, Vercel)  ──HTTPS + user's Supabase JWT──�
 - `docs/finance/*.md`: the analyst specs. Each one's worked example is a test.
   `docs/finance/CASHFLOW_INVOICE_PLAN.md` and `docs/finance/specs/cashflow_by_asset.md` are the
   approved plan and spec of the Cash Flows rebuild (built: backend e82fdb1, frontend 964445f) and
-  of Invoice Controlling (backend built in 8480c71, frontend in progress, §B12).
+  of Invoice Controlling (backend built in 8480c71, frontend in 30c95bc, §B7.8, §B12).
   `docs/finance/specs/cashflow_by_asset_IMPLEMENTED.md` lists what was built (since 8480c71 also
   the Invoice Controlling and product-review sections); `docs/finance/specs/FIX_QUEUE.md` holds
-  small open items; `docs/qa/PRODUCT_REVIEW_CASHFLOWS_20261217_1657.md` is the Cash Flows product
+  small open items (since 7f1f4e0 one item, §B12); `docs/qa/PRODUCT_REVIEW_CASHFLOWS_20261217_1657.md` is the Cash Flows product
   review the 8480c71 fixes come from.
 
 **Frontend `~/fleet-forecast-ui`** (TypeScript, React 19, TanStack Start / Router, TanStack Query,
@@ -487,7 +499,19 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 - `src/components/cashflow/` (frontend 964445f): the Cash Flows page — `AssetCashFlow.tsx` (page,
   filter bar, KPI strip, missing status, Notes), `CashFlowCharts.tsx` (cash, reserve-balance and
   utilisation charts), `CashFlowTable.tsx` (Monthly table, Shop visits, source markers),
-  `CashFlowLines.tsx` (Lines table); pure helpers in `src/lib/cashflow-asset.ts` (§B7.7).
+  `CashFlowLines.tsx` (Lines table); pure helpers in `src/lib/cashflow-asset.ts` (§B7.7). Since
+  frontend 30c95bc `CashFlowTable.tsx` also holds `EndOfLeaseTable` and exports `FlagBadge`, and
+  `cashflow-asset.ts` holds the page's hover texts `CF_TIPS`.
+- `src/components/invoices/` (frontend 30c95bc): Invoice Controlling (§B7.8) —
+  `InvoiceControl.tsx` (the tab: view switch, `IC_VIEWS`, `IcState`), `MonthlyBoard.tsx`
+  (`MonthlyBoard`, `BoardCell`, "Lines without a rate" / "Invoices on this lease"),
+  `ReviewDrawer.tsx` (`ReviewDrawer`, `ReviewPanel`), `FindInvoices.tsx`, `CloseEstimates.tsx`,
+  `UploadInvoice.tsx` (`GlobalUploadInvoice` in the header, `UploadInvoiceDialog`,
+  `reviewSearch`), `InvoiceDocuments.tsx` (Documents → Invoices), `parts.tsx` (`StatusChip`,
+  `DocTypeChip`, `DuplicateBadge`, `Field`, `LeasePicker`, `Segmented`, `selCls`, `inputCls`);
+  types and pure helpers in `src/lib/invoice-control.ts`; hover texts `IC_HINTS` and
+  `SETTING_HINTS` in `src/lib/hints.ts`; notification words and links in `src/lib/db.ts`
+  (`notificationText`, `notificationTarget`).
 
 **Run locally.**
 - Backend:
@@ -527,7 +551,9 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
     grid, flags and explanations, matching, candidates, claims, lease resolution, invoice list and
     search, credit / debit notes, duplicates, replacements, ledger rows (§B5.16)
   - `tests/finance/test_accounting_close.py` (8480c71, 4 tests): close dates, reminders,
-    Estimates for close (§B5.17)
+    Estimates for close (§B5.17); since 7f1f4e0 it asserts the plural wording ("2 invoices not
+    received", "1 invoice to review"), the close day "7 Dec 2026" and the claim basis "claim
+    worked out for the shop visit …"
   - `tests/store/test_invoice_control_api.py` (8480c71, 15 tests; SQLite + fake Supabase, the
     extraction always stubbed): the `/db/invoice-control` routes, `/documents` filters and the
     reminders (§B6.3)
@@ -568,11 +594,22 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   `src/components/db/SpecialProvisions.test.tsx` (Terms heading without the installations panel;
   `EnginesApu` shows "Engine & APU installations · SX-DVS", "Upload file", "Add installation";
   removal date of a spare saved from the Engines & APU tab),
-  `src/test/lease-manager-tabs.test.tsx` (frontend 06a770d, 4 tests: tab labels in order, the
-  Engines & APU tab shows the installations panel, Terms does not, the Overview has the
-  "Replace engine / APU" button with its ⓘ and opens the form),
-  `src/components/cashflow/AssetCashFlow.test.tsx` (frontend 964445f, 13 tests: the Cash Flows
-  page and its helpers, §B7.7),
+  `src/test/lease-manager-tabs.test.tsx` (frontend 06a770d, 4 tests; 6 since 30c95bc: tab labels
+  in order incl. "Invoice Controlling" with id `invoices`, the Engines & APU tab shows the
+  installations panel, Terms does not, the Overview has the "Replace engine / APU" button with
+  its ⓘ and opens the form, `?tab=invoices` renders the control for the lease, Documents has the
+  tabs Contracts | Invoices and Contracts leaves invoices out),
+  `src/components/cashflow/AssetCashFlow.test.tsx` (frontend 964445f, 13 tests; 23 since
+  30c95bc: the Cash Flows page and its helpers, §B7.7),
+  `src/components/invoices/InvoiceControl.test.tsx` (frontend 30c95bc, 20 tests: views, board,
+  review drawer, decisions, assign, duplicates, lease pick, header upload, Find invoices,
+  describe-to-Claude chips, Estimates for close, Documents → Invoices, tip rules; §B7.8),
+  `src/test/invoice-control-api.test.ts` (30c95bc, 6 tests: exact paths, form fields and bodies
+  of every Invoice Controlling call, §B7.8),
+  `src/test/invoice-reminders-config.test.tsx` (30c95bc, 5 tests: notification texts and links,
+  the Config setting tips, Accounting calendar as a Config sub-tab; §B7.2, §B7.4),
+  `src/test/db.test.ts` (the `invoice_pending_approval` target is now the review in Lease
+  Manager; 24 tests). The six suites of 30c95bc run 84 tests, all pass,
   `src/components/db/SheetParts.test.tsx` (Events sub-tabs: opens on "Events", "Event costs"
   shows its note and rows, a load error shows the backend's message as an alert, Event_Costs is
   never its own chip; every Event_Costs hint has "Example:", is under 160 characters and avoids
@@ -619,7 +656,7 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 | Sheet (table) | Key | Columns | Meaning / allowed values |
 |---|---|---|---|
 | Config (wb_config) | Setting | Setting, Value, Notes | One setting per row. `As_Of_Date`: the snapshot date. Blank means today; the engine uses its month end. `LLP_Prorate_By_Aircraft`: Yes/No, default off (§B4.6). `MR_Without_Utilisation`: Yes keeps MONTH-basis MR accruing in months without utilisation; default off. `Close_Working_Day` (backend 8480c71): the close of month M = working day N of month M+1 (Saturday / Sunday are not working days; no holidays), default 5, minimum 1 (§B5.17). `Close_Reminder_Working_Days` (8480c71): the month-close reminder starts this many working days before the close date, default 3. A value that is not a number ≥ 0 is ignored (default used). |
-| Accounting_Calendar (wb_accounting_calendar) — migration 20261217000200 (not run on the live database yet; backend 8480c71) | Month | Month, Close_Date, Notes | Optional per-month close date. `Month` YYYY-MM (the first 10 characters are read, so a date also works); `Close_Date` a date. A row wins over `Close_Working_Day` for its month; rows with an unreadable Month or Close_Date are ignored. Group "status". No upload tab and no screen yet: typed in the workbook (or My Database once the frontend shows it). |
+| Accounting_Calendar (wb_accounting_calendar) — migration 20261217000200 (not run on the live database yet; backend 8480c71) | Month | Month, Close_Date, Notes | Optional per-month close date. `Month` YYYY-MM (the first 10 characters are read, so a date also works); `Close_Date` a date. A row wins over `Close_Working_Day` for its month; rows with an unreadable Month or Close_Date are ignored. Group "status". No upload tab; typed in the workbook or, since frontend 30c95bc, in My Database → Config → "Accounting calendar" (§B7.4). |
 | Unit_Types (wb_unit_types) | Unit_Kind, Unit_Type | Unit_Kind, Unit_Type, LLP_Driver, LLP_Link_To_Event, LLP_Soft_Threshold_Years, Notes | `LLP_Driver` FC / FH / NONE. `LLP_Link_To_Event` is chosen from that unit type's events, and together with `LLP_Soft_Threshold_Years` it soft-bundles LLPs with that event. |
 | Events (wb_events) | Unit_Kind, Unit_Type, Event_ID | Unit_Kind, Unit_Type, Event_ID, Event_Name, Driver, Hard_Limit, Soft_Threshold_Years, Workscope_Class, TAT_Days (+ read: Redelivery_Min_Remaining, legacy Redelivery_Min_Life_Years) | `Driver` FH / FC / CALENDAR_MONTHS / APU hours (`APUH`, `APU_HR`, `APU_HOURS`, `APU_HRS`), always a pick-list. `_Lists.Driver` replaces the built-in list. `Hard_Limit` is in the driver's unit. `TAT_Days`: turnaround time in days, from the start of the shop visit until the unit is back in service; blank (or negative) = none; rounded to whole days (§B4.9). No migration needed: the column lives in `data jsonb`. |
 | Event_Costs (wb_event_costs) — migration 20261217000100 (not run on the live database yet) | Unit_Kind, Unit_Type, Event_ID, Active_From_Year | Unit_Kind, Unit_Type, Event_ID, Cost, Currency, Cost_Year, Escalation_Pct, Active_From_Year, Notes | Cost of one shop visit per unit kind / type / event, with a yearly escalation. Group "status". For a visit in year Y the row with the largest `Active_From_Year` ≤ Y applies (older rows are the history; none active = no cost). Cost in Y = `Cost` × (1 + `Escalation_Pct`/100)^(Y − `Cost_Year`), exact, rounded half-up to the cent; `Cost_Year` blank = `Active_From_Year`. Blank `Unit_Type` = every type of that kind; an active row for the exact type wins. MR claims take the visit cost from Event_History, else the lease's Params `event_cost`, else this table (§B5.4, §B5.14). Numeric columns (§B3.1): Cost, Cost_Year, Escalation_Pct, Active_From_Year. Field details below the table. |
@@ -779,7 +816,12 @@ runs the sheet reads as empty and saving to it says to run it):
   'consistency_error', 'invoice_not_received', 'month_close_due'))`.
 - `erase_tenant()`: as in 20261217000100 plus `delete from public.wb_accounting_calendar` (after
   wb_event_costs, before invoice_lines); same owner check, audit row and grants.
-- `supabase/migrations/README.md` does not list this file (nor 20261215000100) [code ≠ doc].
+- `supabase/migrations/README.md` lists this file since backend 7f1f4e0 ("`wb_accounting_calendar`
+  (month close dates), notification kinds `invoice_not_received` and `month_close_due`,
+  `erase_tenant()` covering it. Until it runs, Accounting_Calendar reads as empty") and also
+  `20261215000100_llp_catalog.sql` ("`wb_llp_catalog`, `wb_thrust_map` (LLP catalogue, thrust
+  map) + `erase_tenant()` covering them"). Both rows sit above the `20261207000500_storage.sql`
+  row, out of date order, like the Event_Costs row.
 - `tests/store/test_migrations.py` now accepts a notification kind found either in the
   `notifications` create statement or in a later `add constraint notifications_kind_check`.
 
@@ -2208,7 +2250,8 @@ estimate; the user approves or rejects per line or per invoice. It reuses the do
 (store the file → `extract.extract_invoice_lines` → `_process_invoice` → Invoice_Lines →
 `approval_ledger_rows` → MR_Ledger); there is no second pipeline. Database mode only for writing
 (routes §B6.3). Utilisation is never changed by an approval. Pure functions; never raises on
-absent finance data (`Control.ok` False → an idle grid). The frontend is in progress (§B12).
+absent finance data (`Control.ok` False → an idle grid). The screens are built in frontend
+30c95bc (§B7.8).
 
 **Estimates of one lease** (`Control(ds, proj, lease_id)`):
 - The per-asset cash flow (§B5.15), mode **combined**, on a copy of the dataset **without
@@ -2562,14 +2605,19 @@ Plan §6. Words: "Estimate", "Not received", "To review" (never the reserve-buil
   the close date of the month closing next up to the close date (inclusive), when that month has
   any not-received item or any document with a pending line needing a decision: `{id
   "month_close_due:<YYYY-MM>", severity warning, due_date = close date, title "Month close <Mon
-  YYYY> on <DD Mon YYYY>: <n> invoice(s) not received", message "<n> invoice(s) not received[; <m>
-  invoice(s) to review]." , month, close_date, not_received, to_review}`.
+  YYYY> on <D Mon YYYY>: <n> invoice[s] not received", message "<n> invoice[s] not received[; <m>
+  invoice[s] to review]." , month, close_date, not_received, to_review}`. Since backend 7f1f4e0
+  the day has no leading zero (`cd.day`, "7 Dec 2026") and the noun follows the number: "invoice"
+  when n = 1, else "invoices" (also for 0); before it the text read "<n> invoice(s) …" with
+  "07 Dec 2026".
 - Tests (I1, today 3 Dec 2026, INV-0001 lines in Oct): not received = maintenance Sep, maintenance
   Nov, rent Sep, rent Nov (Oct received); rent Nov: title "Invoice not received: Rent Nov 2026 ·
   L-INV", due 2026-11-30, asset TS-INV, message "No rent invoice for Nov 2026 (estimate 300,000.00
-  USD)."; close: "Month close Nov 2026 on 07 Dec 2026: 2 invoice(s) not received", not_received 2,
+  USD)."; close: "Month close Nov 2026 on 7 Dec 2026: 2 invoices not received", not_received 2,
   to_review 0; none on 1 Dec or 8 Dec; December never "not received" before it ends; pending Nov
-  lines → not_received 0, to_review 1, message "0 invoice(s) not received; 1 invoice(s) to review.".
+  lines → not_received 0, to_review 1, title "Month close Nov 2026 on 7 Dec 2026: 0 invoices not
+  received", message "0 invoices not received; 1 invoice to review.". The Notifications page
+  shows its own one-line text for this kind instead of the title (§B7.2).
 - In the API (`GET /notifications`) both kinds are computed when the session has an active finance
   result, keep the extra keys category, month, close_date, not_received, to_review, are
   de-duplicated by id, and are stored only when marked read / dismissed. They work in database
@@ -2583,8 +2631,9 @@ Plan §6. Words: "Estimate", "Not received", "To review" (never the reserve-buil
   except approved ones and empty ones: `{lease_id, asset_id, serial (the column's, else Asset_ID),
   category, rate_label, quantity, quantity_unit, rate, estimate, currency, status (not_received |
   to_review | approved_with_difference; awaiting / none / rejected → not_received), invoiced,
-  difference (null when not_received), doc_ids, note}`; note (basis) = "computed claim of the shop
-  visit <visit id>" (claims), "rent schedule" (rent), "monthly rate <rate>[ × <q>]" (MONTH),
+  difference (null when not_received), doc_ids, note}`; note (basis) = "claim worked out for the
+  shop visit <visit id>" (claims; backend 7f1f4e0, before it "computed claim of the shop visit
+  <visit id>"), "rent schedule" (rent), "monthly rate <rate>[ × <q>]" (MONTH),
   "<q 1 dp> <unit> × <rate 2 dp>" (else), "estimate" (no quantity / rate), + "; invoice rejected"
   for a rejected cell. Totals per currency = Σ estimate. Response `{month, close_date, lines,
   totals: [{currency, estimate}]}`.
@@ -2603,8 +2652,10 @@ Plan §6. Words: "Estimate", "Not received", "To review" (never the reserve-buil
   PRSV 2 × 300 FH × 104 + APU 300 h × 30, the aircraft's hours). The CSV header is exactly
   "Lease,Asset,Serial,Category,Line,Quantity,Unit,Rate,Estimate,Currency,Status,Invoiced,Difference,Basis".
   Claims (`test_estimates_for_close_include_claims`, Aug 2026): one claims line PRSV ESN 900111,
-  estimate = |the visit's claim|, not_received, note "computed claim of the shop visit
+  estimate = |the visit's claim|, not_received, note "claim worked out for the shop visit
   900111|2026-06-10".
+- **Screen:** Lease Manager → Invoice Controlling → "Estimates for close" (frontend 30c95bc,
+  §B7.8).
 
 ## B6. API
 
@@ -2728,6 +2779,11 @@ has an in-memory session bucket.
 - **Source switch** (Overview only): "Showing my database" / "Showing the Excel file".
 - **Assistant:** a discreet header button (⌘J) opens the side panel. It knows the page and the
   lease, and offers suggestions.
+- **Header, right side** (`AppShell.tsx`, frontend 30c95bc), in this order: **"Upload invoice"**
+  (`GlobalUploadInvoice`, not in mock mode), the assistant button, the notification bell (not in
+  mock mode). "Upload invoice" is an outline button (file-up icon; the word shows from the md
+  width up; hover title = `IC_HINTS.upload`), shown only when `GET /db/status` says
+  `has_database`; flow in §B7.8.
 - **Database settings:**
   - Shows the updated date, the as-of date and the row counts.
   - "Download everything (Excel)".
@@ -2757,13 +2813,33 @@ has an in-memory session bucket.
   `GET /finance/cashflows/assets`, `/finance/cashflows/asset` and `/asset/export` (§B5.15); the
   old lease / asset / Tag page on `GET /finance/cashflows` is gone (the route itself stays, used
   by other screens).
-- **Notifications:** bell and page. Since backend 8480c71 the list also holds the Invoice
-  Controlling reminders `invoice_not_received` ("Invoice not received: Rent Nov 2026 · L-INV") and
-  `month_close_due` ("Month close Nov 2026 on 07 Dec 2026: 2 invoice(s) not received"), severity
-  warning (texts §B5.17). The committed frontend (06a770d) shows them like any other kind: the
-  Kind column falls back to the kind with "_" → " " ("invoice not received", "month close due"),
-  then the title and message; mark read / dismiss store them. No link to Invoice Controlling yet
-  (frontend in progress, §B12).
+- **Notifications:** bell and page. The bell (`NotificationBell`) is a link to `/notifications`
+  with the unread count ("99+" above 99; aria-label "Notifications · <n> unread"); the list, texts
+  and "Open" links are on the page. Since backend 8480c71 the list also holds the Invoice
+  Controlling reminders `invoice_not_received` and `month_close_due`, severity warning (backend
+  titles and messages §B5.17). Since frontend 30c95bc (`src/lib/db.ts`):
+  - Kind words (`NOTIFICATION_KINDS`): … `invoice_pending_approval` "Invoice to approve",
+    `invoice_not_received` "Invoice not received", `month_close_due` "Month close" (the others
+    unchanged: off_lease_gap "Off-lease gap", escalation_due "Escalation due", adjustment_due
+    "Adjustment due", redelivery_due "Redelivery due", period_ending "Period ending",
+    invoice_difference "Invoice difference", consistency_error "Consistency error",
+    rent_reduction "Rent reduction").
+  - Text column (and the export's Title column) = `notificationText(n)`: for
+    `invoice_not_received` "Invoice not received: <lease_id or —> <Rent | Maintenance reserves |
+    Maintenance claims> <Mon YYYY of month, else due_date>"; for `month_close_due` "Month close
+    <Mon YYYY> on <DD Mon YYYY of close_date, else due_date>: <not_received or 0> not received,
+    <to_review or 0> to review"; every other kind its `title`. The backend `message` stays as
+    the grey second line. Tests: "Invoice not received: L-T1 Maintenance reserves Oct 2026",
+    "Invoice not received: L-T1 Rent Oct 2026", "Month close Nov 2026 on 07 Dec 2026: 4 not
+    received, 2 to review".
+  - "Open" (`notificationTarget`): `invoice_pending_approval` with a doc_id →
+    `/data-editor?tab=invoices&review=<doc_id>[&asset=<asset_id>][&lease=<lease_id>]` (the review
+    drawer of §B7.8), without one → `/documents`; `invoice_not_received` →
+    `/data-editor?tab=invoices&view=board[&asset][&lease][&cat=<category>][&from=<YYYY-MM>&to=<YYYY-MM>]`
+    (that month only); `month_close_due` → `/data-editor?tab=invoices&view=close[&month=<YYYY-MM>]`.
+    Other kinds unchanged.
+  - `AppNotification` gains the optional keys category, month, close_date, not_received,
+    to_review.
 - **Every table** has ExportMenu (CSV / Excel / PNG).
 
 ### B7.3 Data pages
@@ -2788,11 +2864,13 @@ has an in-memory session bucket.
     `KNOWN_SHEETS`) after `groupSheets`, and `fleetWideChips(all)` = the `FLEET_WIDE` names present
     in `all`, minus `DB_SUB_SHEETS`.
   - `FLEET_WIDE` (`src/lib/db.ts`) = Events, Event_Costs, Unit_Types, Event_Links, LLP_Registry,
-    LLP_Catalog, Thrust_Map, Config, Settings, _Lists. These sheets are never shown per asset in
-    Lease Manager (`SHARED`).
-  - `DB_SUB_SHEETS` = { Event_Costs }: shown inside another tab, never as its own chip.
+    LLP_Catalog, Thrust_Map, Config, Accounting_Calendar (since frontend 30c95bc), Settings,
+    _Lists. These sheets are never shown per asset in Lease Manager (`SHARED`).
+  - `DB_SUB_SHEETS` = { Event_Costs, Accounting_Calendar (30c95bc) }: shown inside another tab,
+    never as its own chip.
   - `EDITOR_GROUP_DEFS` "Assets" group: Fleet, Components, LLP_Registry, LLP_Catalog,
-    Thrust_Map, Unit_Types, Events, Event_Costs, Event_Links.
+    Thrust_Map, Unit_Types, Events, Event_Costs, Event_Links; "Status" group: Unit_Status,
+    Utilization, Config, Accounting_Calendar (30c95bc), Settings, _Lists.
 - Column headers of the SheetEditor tables carry an ⓘ InfoTip when `COLUMN_HINTS` has a text for
   that sheet and column (list in §B7.6).
 - Each upload tab (Utilisation, Derate, Engines location, LLP registry, LLP catalogue, Thrust map)
@@ -2822,7 +2900,18 @@ has an in-memory session bucket.
     Active_From_Year; numeric Cost, Cost_Year, Escalation_Pct, Active_From_Year; columns
     Unit_Kind, Unit_Type, Event_ID, Cost, Currency, Cost_Year, Escalation_Pct, Active_From_Year,
     Notes.
-- **Events / Unit Types / Event Links / Config / Settings / Lists:** SheetEditor.
+  - **Config** (frontend 30c95bc): parts `CONFIG_PARTS` = [["Config", "Settings"],
+    ["Accounting_Calendar", "Accounting calendar"]] (`SheetParts.tsx`; `database.tsx` renders
+    `<SheetParts key="Config" parts={CONFIG_PARTS} />` for the Config chip).
+    - "Settings": the Config SheetEditor. A row whose `Setting` is `Close_Working_Day` or
+      `Close_Reminder_Working_Days` shows an ⓘ after the setting name in the table cell
+      (`settingHint(sheet, setting)` → `SETTING_HINTS`, §B7.6; only on sheet Config).
+    - "Accounting calendar": the note "Close date for a given month. Wins over Close_Working_Day
+      for that month." (`PART_NOTE.Accounting_Calendar`) and the Accounting_Calendar SheetEditor
+      (column hovers §B7.6). `SHEET_SPEC.Accounting_Calendar`: key Month; columns Month,
+      Close_Date, Notes (no numeric column). Until migration 20261217000200 has run (live
+      database) the table reads as empty.
+- **Events / Unit Types / Event Links / Settings / Lists:** SheetEditor.
   - Driver and LLP Driver are pick-lists.
   - The LLP link event is chosen from that unit type's events.
 - **Utilisation and Derate:**
@@ -2891,13 +2980,23 @@ has an in-memory session bucket.
   - "Upload a contract" / "Upload a contract or amendment": "Read a contract with Claude" →
     amendment checkbox → review the proposal → apply. The document is kept as kind Contract.
 - **Empty text:** "Choose an aircraft, spare engine or APU above…".
-- **Tabs** (`ASSET_TABS` in `data-editor.tsx`, id = URL `?tab=` → label; frontend 06a770d):
-  `overview` Overview, `rates` Rates, `engines` Engines & APU, `claims` Reserves & claims,
-  `provisions` Terms (renamed from "Special provisions"; the id stays `provisions`), `documents`
-  Documents (Files + Invoice reconciliation). Any other or missing `?tab=` opens Overview;
-  changing tab clears `?sheet=`. Rates, Engines & APU, Reserves & claims and Terms show, when the
-  asset has no lease, "No lease on <asset> yet. Upload its contract or add one in Tables →
-  Leases." ("Upload its contract" is a link button opening the contract upload).
+- **Tabs** (`ASSET_TABS` in `data-editor.tsx`, id = URL `?tab=` → label; frontend 06a770d, the
+  Invoice Controlling tab added in 30c95bc): `overview` Overview, `rates` Rates, `engines`
+  Engines & APU, `claims` Reserves & claims, `invoices` Invoice Controlling (§B7.8), `provisions`
+  Terms (renamed from "Special provisions"; the id stays `provisions`), `documents` Documents
+  (Contracts | Invoices, below). Any other or missing `?tab=` opens Overview; changing tab clears
+  `?sheet=`. Rates, Engines & APU, Reserves & claims and Terms show, when the asset has no lease,
+  "No lease on <asset> yet. Upload its contract or add one in Tables → Leases." ("Upload its
+  contract" is a link button opening the contract upload); Invoice Controlling shows the same
+  text unless `?view=find` or `?view=close`.
+- **URL search params** (`validateSearch`, frontend 30c95bc): asset, lease, tab, sheet, q, doc,
+  and for Invoice Controlling view (`board` | `find` | `close`), cat (`rent` | `maintenance` |
+  `claims`), from, to (YYYY-MM, board range), month (YYYY-MM, Estimates for close), review
+  (doc ids joined by ","). Only non-empty strings are kept. The tab's state lives in these params
+  (`AssetView` props `ic` / `onIc`; without them it keeps its own state).
+- **No asset chosen:** with `?tab=invoices` or `?review=` the page shows Invoice Controlling
+  without an asset (opens on Find invoices, §B7.8); else with `?doc=` the panel "Document"
+  (`DocumentFiles` focused on that document); else the empty text below.
 - **Footer:** a link to My Database.
 
 **Overview** (panel "Lease overview"; order: Edit details form when open, header, Engines & APU
@@ -3290,9 +3389,16 @@ the installations panel moved to Engines & APU).
   The "Engine & APU installations · <tail>" panel is no longer here (Engines & APU tab).
 - **Empty state:** "No terms on this lease yet."
 
-**Documents.**
-- Files by kind.
-- Invoice reconciliation, with the approval workflow of Part A §7.1.
+**Documents** (`?tab=documents`; since frontend 30c95bc two inner tabs, tab list aria-label
+"Document kind": **Contracts** (default) | **Invoices**; the choice is local state, not in the
+URL).
+- **Contracts:** panel "Files" = `DocumentFiles` with `fixedLease`, `fixedAsset`, `focusDoc` and
+  `notKind="Invoice"`: the list leaves out documents of kind Invoice, and the upload's "Kind"
+  select offers Contract / Statement / Other (default Contract). Without `notKind` (elsewhere)
+  the select keeps all four kinds (Contract, Invoice, Statement, Other) with default Invoice.
+- **Invoices:** panel "Invoices" = `InvoiceDocuments` (§B7.8), then, when the asset has a lease,
+  panel "Invoice reconciliation" (`Reconciliation`, the approval workflow of Part A §7.1; moved
+  here from the single Documents page).
 
 **Visual polish** (frontend 524012e; same layout, quieter and more even colours). The page root
 has class `lm`, the filter bar `lm-bar`, the maintenance chips `lm-chip`. Panels are the shared
@@ -3364,6 +3470,9 @@ figures; chips are pills with a primary-tinted border (28%) and background (8%).
 | Event_Costs | Escalation_Pct | Yearly increase after the cost year, in %. Example: 3 → 2027 cost = 2025 cost × 1.03². |
 | Event_Costs | Active_From_Year | First year this cost applies. Add a new row with a later year when the price changes; older rows stay as history. Example: 2027. |
 | Event_Costs | Notes | Free text, e.g. the quote it comes from. Example: Shop quote Q3 2025. |
+| Accounting_Calendar | Month | Month you close, as YYYY-MM. Example: 2026-12. |
+| Accounting_Calendar | Close_Date | Day that month closes. Wins over Close_Working_Day. Example: 2027-01-08. |
+| Accounting_Calendar | Notes | Free text. Example: Moved for the holidays. |
 | LLP_Registry | SLSV | Cycles the part has used (CSN). Example: 14200. |
 | LLP_Registry | Limit_Cycles | Life limit of this part in cycles. Leave blank to use the LLP catalogue limit. |
 | LLP_Registry | ToGo | Cycles left = limit − cycles used. |
@@ -3436,22 +3545,97 @@ exactly; Reserves & claims "Balance as of", "Invoice total", "Max claimable"):
 | LLP catalogue, switch "Prorate LLP life by thrust" | Counts each cycle against the limit of the thrust the engine flew at (from Engines location and the Thrust map). Example: cycles flown on an A321neo use the 33K limit. |
 | Thrust map | Which thrust an engine type runs at on each aircraft type; it picks the LLP limit. Example: PW1100G-JM on A321neo = 33K. |
 
-**`CASHFLOW_HINTS`** (Cash Flows page, §B7.7; frontend 964445f):
+**`CASHFLOW_HINTS`** (`src/lib/hints.ts`, Cash Flows page, §B7.7; frontend 964445f). Since
+frontend 30c95bc the page takes its hover texts from `CF_TIPS` (below); of `CASHFLOW_HINTS` only
+`source` and `gap` are still shown, the other four keys are defined but unused:
+
+| Key | Where (since 30c95bc) | Hover text |
+|---|---|---|
+| mode | unused (was the Mode ⓘ) | Actual: past only — reported utilisation × rates. Projected: future only — starts from your current status. Actual & projected: past, then future; balances carry over. |
+| rates | unused (was the Rates ⓘ) | Show or hide a reserve. Totals never change. |
+| ownShare | unused (was on Own share) | What the shop visit costs you: cost minus the claim back. |
+| source | ⓘ after the marker legend under the Monthly table | Green check = Approved: invoice checked and approved in Invoice Controlling. Dotted = Estimate · not checked yet: utilisation × rate. Blue ring = Projected. Underlined amount: hover to see our estimate. |
+| inShop | unused (was on "Shaded = in shop") | Shaded months: unit in the shop. No flying, no MR for those days; rent continues. |
+| gap | the start of the Gap chip hover in the Monthly table (30c95bc) | Flying since the last report, found by the status TSN/CSN. Billed once, in the status month. |
+
+**`CF_TIPS`** (`src/lib/cashflow-asset.ts`, frontend 30c95bc; "One move, one example"):
 
 | Key | Where | Hover text |
 |---|---|---|
-| mode | ⓘ after the Mode switch | Actual: past only — reported utilisation × rates. Projected: future only — starts from your current status. Actual & projected: past, then future; balances carry over. |
-| rates | ⓘ after the "Rates" label of the rate chips | Show or hide a reserve. Totals never change. |
-| ownShare | KPI "Own share", Monthly table header "Own share", Shop visits header "Own share" | What the shop visit costs you: cost minus the claim back. |
-| source | ⓘ after the marker legend under the Monthly table | Green check = Approved: invoice checked and approved in Invoice Controlling. Dotted = Estimate · not checked yet: utilisation × rate. Blue ring = Projected. Underlined amount: hover to see our estimate. |
-| inShop | ⓘ after "Shaded = in shop" on the Utilisation chart | Shaded months: unit in the shop. No flying, no MR for those days; rent continues. |
-| gap | not shown anywhere yet (defined only) | Flying since the last report, found by the status TSN/CSN. Billed once, in the status month. |
+| kind | ⓘ after the Asset kind switch | Pick Aircraft, Engine or APU. An aircraft also shows its installed engines and APU. |
+| asset | ⓘ after the asset picker | The asset to show. Type to search, e.g. “TS-QAX” or “ESN QE101”. |
+| mode | ⓘ after the Mode switch | Actual = past months from reported flying. Projected = future from your current status. Actual & projected joins both and carries the balances. |
+| window | ⓘ after the From → To inputs | Limits the months shown; balances never change. Quick picks count from the status month. |
+| rates | ⓘ after the "Rates" label | Click a reserve to hide it from charts and table. Totals stay for the whole asset. |
+| filter | ⓘ after the Event / Asset / serial multi-selects (when one shows) | Keeps only the reserves of these events or units. Example: PRSV on QE101 only. |
+| export | hover title of the Export button | Excel = this screen plus every line; CSV = every line. Uses the same filters. |
+| rentMr | KPI "Rent + MR paid" | Rent and maintenance reserves billed in the window. Approved invoice amounts win over estimates. |
+| claims | KPI "Claims back" | Money the lessor pays back for shop visits in the window. Negative = money back, as in the table. |
+| costs | KPI "Event costs" | Shop visit costs starting in the window, priced in the visit year. Example: 5.0 M × 1.04² = 5.41 M in 2027. |
+| own | KPI "Own share", Shop visits header "Own share" | Cost minus claim, per visit starting in the window. What the shop visit really costs you. |
+| balance | KPI "Reserve balance[ at <Mon YYYY>]" | Sum of reserve balances at the last month shown. At redelivery it is what the lessor keeps. |
+| retained | KPI "Retained by lessor at redelivery" | Reserve balances left with the lessor at redelivery, whole lease. |
+| eol | KPI "End of lease" | End-of-lease compensation in the window. |
+| checked | KPI "Checked" | Past months where every rent and MR figure comes from an approved invoice. |
+| cash | ⓘ in the "Cash per month" panel header | Bars = cash per month: up is paid out, down is received. Hatched = projected; click a bar to open the month. |
+| balances | ⓘ in the "Reserve balances" panel header | One line per reserve. Drops to zero at a claim, then builds again; an entered balance resets it from its date. |
+| util | ⓘ after "Shaded = in shop" (Utilisation chart) | Aircraft flying per month. Shaded months = a unit in the shop. |
+| entered | defined, not used on screen (same text as the `balance_entered` flag) | Balance reset to the figure you entered. Example: 1,200,000 on 30 Jun 2026. |
+| diff | defined, not used on screen (same text as the `invoice_difference` flag) | Approved invoice differs from our estimate. Hover the amount to see our figure. |
+| tat | Shop visits header "TAT days" | Days in the shop. No flying and no hourly MR for those days; rent continues. |
+| claim | Shop visits header "Claim date" | Claim is paid the month the unit comes back. Back after redelivery = claimed at redelivery. |
+| source | Lines table header "Source" | Approved = invoice approved; Estimate = utilisation × rate; Projected = future; Recorded visit = from Event History. |
+| missing | ⓘ after the "Missing status" heading | A reserve without current TSN/CSN gets no projected shop visit. Add Unit_Status to fix. |
+| endOfLease | ⓘ in the "End of lease" panel header | Per reserve at redelivery: MR paid, claims back, balance and what the lessor keeps. |
 
-The flag badges of the Monthly table have their own hover texts (`FLAG_TEXT`, §B7.7).
+The flag badges of the Monthly table, Shop visits and Lines table have their own hover texts
+(`FLAG_TEXT`, §B7.7).
+
+**`IC_HINTS`** (`src/lib/hints.ts`, Lease Manager → Invoice Controlling, §B7.8; frontend
+30c95bc; "One move, one example". Test: every text contains "Example", is under 170 characters
+and contains none of accrual / computed / performed / correction):
+
+| Key | Where | Hover text |
+|---|---|---|
+| board | ⓘ of the view button "Monthly board" | Month by month: our estimate, what the lessor invoiced, the difference. Click a cell to review it. Example: Nov 2026 PRSV. |
+| find | ⓘ of the view button "Find invoices" | Every invoice, all leases. Filter, or describe what you need. Example: PRSV claims for SX-DVS in H1 2026. |
+| close | ⓘ of the view button "Estimates for close" | Lines without an approved invoice for the month you close. Example: Nov 2026 → book these estimates. |
+| category | "Category" (board switch, Find, upload dialog, Documents → Invoices) | Rent, Maintenance reserves (monthly MR) or Maintenance claims (money back after a shop visit). Example: PRSV claim → Maintenance claims. |
+| from | "From" (board, Find, Documents → Invoices) | First month shown. Example: 2026-01. |
+| to | "To" (board, Find, Documents → Invoices) | Last month shown. Example: 2026-12. |
+| upload | ⓘ after the board's "Upload invoice", title of the header button, upload dialog title and "File (PDF)" | Drop the lessor's PDF. Claude reads it, finds the lease and fills Invoiced. Example: INV-2611.pdf. |
+| uploadMonth | upload dialog "Month" | Month the invoice covers. Example: 2026-11. |
+| cell | board header "Month" | Top: estimate. Middle: invoiced. Bottom: difference. Red = over the limit, amber = approved anyway. Example: 1,000.00 / 1,200.00 / +200.00. |
+| rate | review table header "Rate" | Which rate this line pays. Change it if Claude picked wrong. Example: “Eng #2 Perf. Restoration” → PRSV ESN 123. |
+| approve | hover title of a line's "Approve" | Accept this line. MR lines go to the reserve ledger; utilisation never changes. Example: PRSV Nov 2026 → reserve +31,000.00. |
+| reject | hover title of a line's "Reject" | Refuse this line. Give a short reason. Example: Wrong FH. |
+| approveAll | ⓘ after "Approve all" | Approve every open line that has a rate. Example: 4 lines matched → 4 approved. |
+| rejectAll | ⓘ after "Reject all" | Reject every open line. Give one reason. Example: Sent twice. |
+| duplicate | ⓘ after "Approve as additional" / "Reject as duplicate" | Same item and month as an earlier invoice. Additional = count both; Duplicate = drop this one. Example: INV-2611 sent twice. |
+| pickLease | "Lease" of the lease picker | Claude was not sure. Pick the lease this invoice belongs to. Example: DVS · SX-DVS. |
+| allAssets | ⓘ after the "All assets" switch | Off = only this asset. On = every asset. Example: on → all lessors' invoices. |
+| describe | "Describe what you need" | Type what you want in plain words; Claude turns it into filters you can remove. Example: rejected rent invoices 2026. |
+| lessor | Find "Lessor" | Part of the lessor name. Example: Aercap. |
+| status | "Status" (Find, Documents → Invoices) | Where the invoice stands. Example: To review. |
+| type | "Type" (Find, Documents → Invoices) | Invoice, credit note (money back) or debit note (extra charge). Example: CN-12 → Credit note. |
+| amount | Find "Min amount" / "Max amount" | Total of the invoice, sign ignored. Example: min 10000. |
+| invoiceNo | "Invoice no." (Find, Documents → Invoices) | Any part of the number. Example: 2611. |
+| text | Find "Text" | Words found in the invoice or its lines. Example: APU. |
+| closeMonth | Estimates for close "Month" | Month you are closing. Blank = the next one to close. Example: 2026-11. |
+| export | ⓘ after the Estimates for close "Export Excel" / "CSV" buttons | Download the list for your books. Example: Excel for the month-end file. |
+
+**`SETTING_HINTS`** (`src/lib/hints.ts`, frontend 30c95bc; ⓘ in the Setting cell of My Database
+→ Config → Settings, `settingHint(sheet, setting)` only for sheet "Config"):
+
+| Setting | Hover text |
+|---|---|
+| Close_Working_Day | Month M closes on this working day of month M+1 (Sat/Sun skipped). Example: 5 → Nov 2026 closes on 07 Dec 2026. |
+| Close_Reminder_Working_Days | The bell starts warning this many working days before the close. Example: 3 → from 02 Dec 2026. |
 
 - **Sub-tab notes** (`PART_NOTE`, `SheetParts.tsx`; a plain line, not a hover): Event_Costs →
   "Cost of one shop visit. Used in Cash Flows at each projected visit, escalated to the visit
-  year."
+  year."; Accounting_Calendar (30c95bc) → "Close date for a given month. Wins over
+  Close_Working_Day for that month."
 - **`REPLACE_UNIT_HINT`** (frontend 06a770d): ⓘ after the "Replace engine / APU" button on the
   Lease overview (§B7.5): "A replacement arrived? Pick the position, the new serial and the date.
   The old unit is removed the day before, the new one installed on that date. Forecasts and cash
@@ -3478,8 +3662,12 @@ hides and formats.
   `fullCashFlow`, `ym`, `monthLabel`, `thisMonth`, `QUICK_PICKS`, `quickRange`, `STATUS_LABEL`,
   `monthRows`, `checkedMonths`, `chartMonths`, `kpis`, `rateLabels`, `visitSort`, `FLAG_TEXT`,
   `BADGE_FLAGS`, `TYPE_LABEL`, `typeLabel`, `sourceLabel`, `serialOf`, `eventOf`, `LINE_COLS`,
-  `lineValue`, `lineOptions`, `filterSortLines`, `NO_LINE_FILTER`, `KIND_LABEL`, `MODES`).
-- `src/lib/hints.ts` `CASHFLOW_HINTS` (§B7.6).
+  `lineValue`, `lineOptions`, `filterSortLines`, `NO_LINE_FILTER`, `KIND_LABEL`, `MODES`; since
+  frontend 30c95bc also `dayLabel` ("2026-12-15" → "15 Dec 2026", day with two digits, no time
+  zone shift), `anchorMonth`, `unitSerials`, `eolRows`, `visitSourceLabel`, `missingDetailText`,
+  `MISSING_REASON`, `flagWords`, `CF_TIPS`).
+- `src/lib/hints.ts` `CASHFLOW_HINTS` and, since 30c95bc, `CF_TIPS` in `cashflow-asset.ts`
+  (§B7.6).
 - `src/types.ts`: `CfAssetKind` = AIRCRAFT | ENGINE | APU; `CfMode` = performed | projection |
   combined; `CfAsset {kind, id, label, lease_ids, first_month, last_month, has_status}`; `CfRate
   {rate_label, unit_id, serial, event_id, currency}`; `CfSource` = invoiced | estimate | projected
@@ -3487,10 +3675,16 @@ hides and formats.
   `CfTotal {month, currency, rent, mr, eol, event_costs, claims, own_share, total}`;
   `CfMissingStatus {unit_id, serial, unit_kind, event_ids, text}`; `AssetCashFlow` (the response
   keys of §B5.15); `CfParams {kind, asset, mode, from, to}` (from / to = YYYY-MM, blank = all).
+  Since 30c95bc (merged interface declarations): `AssetCashFlow` + `hidden_rates: string[]`,
+  `utilisation: CfUtilMonth[]`, `end_of_lease: CfEndOfLease[]`; `CfUtilMonth {month, fh, fc,
+  apu_hours, in_shop_days_by_unit}`; `CfEndOfLease {lease_id, rate_label, unit_id, serial,
+  event_id, currency, redelivery, mr_paid, claims_paid, balance_at_redelivery,
+  retained_by_lessor, eol}`; `CfMissingStatus` + `details?: {event_ids, reason, text}[]`;
+  `CfVisit` + `claim_date?`.
 - The old page (filters Lease / Asset / From / To / Tag on `GET /finance/cashflows`, tags actual /
   computed / projected) is removed. Its helpers in `src/lib/db.ts` (`filterLines`,
   `monthlyTagged`, `tagOf`, `assetOptions`, `EMPTY_CF_FILTER`) remain, used only by
-  `src/test/db.test.ts`.
+  `src/test/db.test.ts` (still there at 30c95bc).
 
 **Data calls** (`src/lib/api.ts`, `src/lib/queries.ts`):
 - `api.cashflowAssets()` → `GET /finance/cashflows/assets` (null → `[]`; mock mode `[]`). Query
@@ -3498,7 +3692,10 @@ hides and formats.
 - `api.cashflowAsset(p)` → `GET /finance/cashflows/asset?<cfQuery(p)>`, the answer passed through
   `fullCashFlow(r, p)`: asset / kind / mode default to the params, `status_month` and
   `last_utilisation_month` to null, every list to `[]`, each line's `flags` to `[]` and `note` to
-  "", each visit's `flags` and `event_ids` to `[]`. Query `q.cashflowAsset(p, enabled)`: key
+  "", each visit's `flags` and `event_ids` to `[]`; since 30c95bc also each missing-status
+  entry's `event_ids` and `details` to `[]`, `hidden_rates` and `end_of_lease` to `[]`,
+  `utilisation` to `[]` with each month's `in_shop_days_by_unit` to `{}` (test: "fills the new API
+  keys when an older backend leaves them out"). Query `q.cashflowAsset(p, enabled)`: key
   `["finance", "cashflows", "asset", kind, asset, mode, from, to]`, enabled only with an asset, no
   retry, `placeholderData` = the previous answer (the page uses an answer only when its `asset`
   equals the chosen asset).
@@ -3540,14 +3737,15 @@ hides and formats.
     to the first kind (order Aircraft, Engine, APU) that has assets, then to that kind's first
     asset (API order: AIRCRAFT, ENGINE, APU, then id). Changing the kind picks the kind's first
     asset and resets the rate filters (hidden chips, Event, Asset / serial, selected month); From,
-    To and mode are kept.
+    To and mode are kept. Followed by an ⓘ (`CF_TIPS.kind`, 30c95bc).
   - **Asset picker** (aria-label "Asset"; options = the `label` of each asset of the kind, e.g.
     "TS-EXA (A320)", "ESN 900111 (CFM56-5B4)"): fewer than 15 assets → a plain drop-down; 15 or
     more → a searchable list (button showing the label or "Choose…", search box "Search…",
     empty result "Nothing found.", matching on "<label> <id>", a check mark on the current
-    asset). Changing the asset resets the rate filters as above.
-  - **Mode** switch (segmented, group "Mode") + ⓘ (`mode` hint), exactly three buttons in this
-    order:
+    asset). Changing the asset resets the rate filters as above. Followed by an ⓘ
+    (`CF_TIPS.asset`).
+  - **Mode** switch (segmented, group "Mode") + ⓘ (`CF_TIPS.mode` since 30c95bc; before it
+    `CASHFLOW_HINTS.mode`), exactly three buttons in this order:
 
     | Label | API `mode` |
     |---|---|
@@ -3556,13 +3754,16 @@ hides and formats.
     | Projected | projection |
 
   - Right side: a spinner (aria-label "Updating") while the cash flow refetches, and **Export**
-    (outline button with a download icon, aria-label "Export cash flow", disabled without an
-    asset) → menu "Excel (.xlsx)" / "CSV".
+    (outline button with a download icon, aria-label "Export cash flow", hover title
+    `CF_TIPS.export`, disabled without an asset) → menu "Excel (.xlsx)" / "CSV".
 - Row 2:
   - **From** → **To**: two month inputs (aria-labels "From" / "To"), blank at start (= the whole
-    result), separated by "→".
-  - **Quick picks** (pill buttons; a pick shows pressed when From and To equal its range),
-    `quickRange(pick, asset, now)` with M = the current month of the browser clock:
+    result), separated by "→", then an ⓘ (`CF_TIPS.window`).
+  - **Quick picks** (pill buttons; a pick shows pressed when From and To equal its range; since
+    30c95bc each pill's hover title is "<Mon YYYY> – <Mon YYYY>" of its range),
+    `quickRange(pick, asset, anchor)` with M = the anchor month: since frontend 30c95bc
+    `anchorMonth(status_month)` = the result's status month (YYYY-MM), else the browser's current
+    month (before 30c95bc always the browser month). "This year" = the anchor's year:
 
     | Label | From | To |
     |---|---|---|
@@ -3573,17 +3774,21 @@ hides and formats.
 
     Test (now = 17 Dec 2026): Last 12 months 2026-01 → 2026-12; This year 2026-01 → 2026-12; Next 5
     years 2026-12 → 2031-11; Full lease of TS-EXA (first 2026-01-01, last 2029-12-01) 2026-01 →
-    2029-12.
+    2029-12. Anchor tests (30c95bc): anchor "2025-11-01" → Last 12 months 2024-12 → 2025-11;
+    "2025-11" → This year 2025-01 → 2025-12, Next 5 years 2025-11 → 2030-10; `anchorMonth("2025-11-01")`
+    = "2025-11", `anchorMonth(null)` = the current month; on the page (status month Nov 2026)
+    "Last 12 months" sends from 2025-12, to 2026-11.
   - **Chart currency** switch (segmented, group "Chart currency", right aligned), only when the
     month totals hold more than one currency; default = the currency of the first RENT line, else
     the first currency in alphabetical order.
 - Row 3 (only when the result has at least one reserve rate):
   - **Event** multi-select (only when the rates have more than one event) and **Asset / serial**
-    multi-select (only when they have more than one serial). Options come from `rates` without
+    multi-select (only when they have more than one serial), followed by an ⓘ (`CF_TIPS.filter`)
+    when either shows. Options come from `rates` without
     Rent: event = `event_id`, else "—"; serial = `serial`, else `unit_id`; sorted. Multi-select
     button text: "All" / the one value / "<n> selected"; its list starts with "Clear selection"
     when something is ticked. They narrow which rate chips are offered.
-  - **Rates** label + ⓘ (`rates` hint), then one chip per reserve rate label (`rateLabels` =
+  - **Rates** label + ⓘ (`CF_TIPS.rates` since 30c95bc), then one chip per reserve rate label (`rateLabels` =
     `rates[].rate_label` without "Rent", in API order, e.g. "PRSV ESN 900111", "LLP ESN 900111",
     "6Y") that passes Event and Asset / serial. A chip on: solid border, filled dot in the rate's
     colour; off (clicked): dashed border, label struck through, hollow dot. "Show all" (link)
@@ -3607,32 +3812,42 @@ the `rates` filter, so they equal the screen's (D1 of "Cash flow" names the hidd
 "Month totals still include every rate."); the earlier note that an export with hidden rates had
 smaller month totals no longer applies. The backend also returns `period_no` on every line now
 (the Lines table's Period column had shown "—"), `hidden_rates`, `utilisation`, `end_of_lease`,
-`visits[].claim_date` and `missing_status[].details`; the committed page (964445f) now shows the
-period numbers in its Lines table and does not use the other new keys yet.
+`visits[].claim_date` and `missing_status[].details`. Since frontend 30c95bc the page uses
+`utilisation` (Utilisation chart, shop days), `end_of_lease` (End of lease panel and KPI tiles),
+`claim_date` (Shop visits), `details` (Missing status) and shows `period_no` in the Lines table;
+`hidden_rates` is read into the response but not shown.
 
 **No-status note** (mode is not Actual and the chosen asset has `has_status` false; amber,
 `role="note"`): "No current status for <asset label>. Upload Unit_Status (TSN, CSN, as-of date) to
 project. “Actual” works without it." Switching to Actual hides it (test).
 
-**KPI strip** (six tiles, 2 / 3 / 6 per row by width). `kpis(cf)` works per currency on the API
-`totals` (every rate, inside the window); each tile shows one line per currency in compact form
-"USD 1.5M" (up to 2 decimals), hover = the exact figure "1,500,000.00 USD"; "—" when empty.
+**KPI strip** (since frontend 30c95bc six to eight tiles; grid 2 per row, 4 from md, from xl
+`repeat(auto-fit, minmax(150px, 1fr))`; before it six tiles 2 / 3 / 6 per row).
+`kpis(cf, {from, to})` works per currency; each tile shows one line per currency in compact form
+"USD 1.5M" (up to 2 decimals), hover = the exact figure "1,500,000.00 USD"; "—" when empty. Sign
+rule as in the table (30c95bc): money out positive, money back (claims) negative. Every tile has
+an ⓘ (`CF_TIPS`, §B7.6). Tiles in order:
 
-| Tile (accent) | Value per currency |
-|---|---|
-| Rent + MR paid (blue) | Σ (rent + mr + eol) |
-| Claims back (green) | Σ \|claims\| |
-| Event costs (pink) | Σ event_costs |
-| Own share (amber) + ⓘ `ownShare` | Σ own_share |
-| Reserve balance (teal) | for each reserve rate label, the `balance_after` of its last non-rent line in the window that has one; summed per currency |
-| Checked (green) | "X of Y months", hover "Months whose figures are all approved"; "—" when Y = 0 |
+| Tile (accent) | Value per currency | Shown |
+|---|---|---|
+| Rent + MR paid (blue) | Σ (rent + mr) of the API `totals` (before 30c95bc Σ (rent + mr + eol)) | always |
+| End of lease (amber) | Σ eol of the `totals`; a currency with \|Σ\| < 0.005 shows no line | only when some currency has \|eol\| ≥ 0.005 |
+| Claims back (green) | Σ claims of the `totals`, negative (before 30c95bc Σ \|claims\|) | always |
+| Event costs (pink) | Σ event_costs of the `totals` | always |
+| Own share (amber) | Σ `own_share` of the **visits** whose month (`visit_month`, else `start`) is inside From / To (blank = open); null (—) when none; never split per month (before 30c95bc Σ own_share of the month totals) | always |
+| Reserve balance[ at <Mon YYYY>] (teal) | for each reserve rate label, the `balance_after` of its last non-rent line in the window that has one; summed per currency; the label adds " at <Mon YYYY>" = the latest of those lines' months | always |
+| Retained by lessor at redelivery (red) | Σ `end_of_lease[].retained_by_lessor` (whole lease, not the window) | only when some entry has a value |
+| Checked (green) | "X of Y months", hover "Months whose figures are all approved"; "—" when Y = 0 | always |
 
 Checked rule (`checkedMonths`): Y = month rows of the window that are not projected (month ≤ the
 status month); X = those whose status is "approved" (below). Test fixture (fictional TS-EXA, ESN
 900111, status month Nov 2026; lines Sep 2026 – Feb 2027): Rent + MR paid = 1,500,000 + 37,800 +
-13,252.50 + 74,400 + 16,800 + 6,000 + 21,600 + 15,390; Claims back 950,600; Event costs 5,408,000;
-Own share 4,457,400 (5,408,000 − 950,600); Reserve balance 434,642.50 (PRSV 0 + LLP 434,642.50);
-Checked "1 of 3 months" (Sep approved; Oct, Nov estimate).
+13,252.50 + 74,400 + 16,800 + 6,000 + 21,600 + 15,390; Claims back −950,600 (tile "-950.6K");
+Event costs 5,408,000; Own share 4,457,400 (5,408,000 − 950,600; the visit starts 15 Dec 2026:
+window from 2027-01 → null, window 2026-12 → 4,457,400); Reserve balance 434,642.50 (PRSV 0 + LLP
+434,642.50), label "Reserve balance at Feb 2027"; Retained by lessor 1,452,000 (812,000 + 640,000,
+tile "1.45M"); no End of lease tile; Checked "1 of 3 months" (Sep approved; Oct, Nov estimate).
+Without `end_of_lease` in the response, retained is null and the tile is hidden.
 
 **Month rows** (`monthRows(cf)`; one row per month with a line or a total, ascending):
 - Rent = Σ RENT + RENT_REDUCTION amounts; "rent approved" when any of them has source invoiced;
@@ -3643,17 +3858,30 @@ Checked "1 of 3 months" (Sep approved; Oct, Nov estimate).
   MR_ACCRUAL `in_shop_days`; Gap = the GAP line; Amount = Σ MR_ACCRUAL + GAP + ADJ_DEBIT +
   ADJ_CREDIT + EOL_COMP (no such line → no amount); Balance = the last `balance_after` of the
   label in the month; flags = the union of its lines' flags.
-- FH / FC / APU h of the month = the largest MR_ACCRUAL quantity with that unit (MONTH ignored);
-  month in-shop days = the largest MR_ACCRUAL `in_shop_days`.
+- Since frontend 30c95bc a per-month rate (MR_ACCRUAL with `quantity_unit` MONTH) runs on in the
+  shop: its in-shop days are not counted and its `in_shop` flag is dropped (no "·<n>d", no Shop
+  mark on that rate). Month in-shop days = the largest MR_ACCRUAL `in_shop_days` of the non-MONTH
+  rates, raised to the largest day count of any unit in the API `utilisation[].in_shop_days_by_unit`
+  of that month (every unit, airframe checks too). Test: a "6Y TS-EXA" MONTH line with 17 shop
+  days and flag in_shop in Dec 2026 → that cell 0 days, no in_shop flag; PRSV cell 17; month 17.
+- Before 30c95bc the rows also held FH / FC / APU h = the largest MR_ACCRUAL quantity of each unit
+  (MONTH ignored); since 30c95bc the flying comes from the API `utilisation` (charts, below).
 - Month status: month after the status month → **projected**; else, over the month's RENT,
   RENT_REDUCTION and MR_ACCRUAL lines: all with source invoiced → **approved**, some → **part
   approved**, none → **estimate**. Words (`STATUS_LABEL`): approved "Approved", part approved
   "Partly approved", estimate "Estimate · not checked yet", projected "Projected".
 
 **Missing status** (`missing_status` non-empty; amber, `role="note"`, aria-label "Missing
-status"): heading "Missing status", one line per unit "<serial or unit_id> · <event_ids joined ",
-"> — <API text>", e.g. "900222 · PRSV, LLP — ESN 900222: no current status for PRSV, LLP — shop
-visits not projected." When `skipped` is non-empty a small grey "<n> skipped" sits beside it, its
+status"): heading "Missing status" + ⓘ (`CF_TIPS.missing`). Since frontend 30c95bc: one entry per
+unit with its serial (else unit_id) printed once, then one sub-line per `details[]` item (when the
+API sends none: one sub-line from `event_ids` / `text`): a small amber reason tag (`MISSING_REASON`:
+no_status "No status", no_llp_list "No LLP list", not_in_events "Not in Events"; no tag for
+another reason) and the detail text without its leading "<…serial…>: " (`missingDetailText`:
+when the part before the first ": " contains the serial, it is cut and the first letter is
+capitalised; else the text as given). Test: unit 900222 named once, two details; no_status reads
+"No status" + "No current status for PRSV — shop visits not projected."; "ESN 900222: no LLP list
+— LLP replacements not projected." → "No LLP list — LLP replacements not projected.". (Before
+30c95bc one line per unit "<serial> · <event_ids> — <API text>".) When `skipped` is non-empty a small grey "<n> skipped" sits beside it, its
 hover listing "<unit_id>[ <event_id>]: <reason>" one per line.
 
 **Charts.** All three: x-axis months "Mon YYYY", y-axis compact numbers, no animation. A click on
@@ -3683,25 +3911,39 @@ zero; "Nothing this month" when none.
    (`cashTipItems(d, ccy)`): each non-zero series "<amount 2 dp> <ccy>" with its colour; "MR
    paid" is followed by one indented line per rate label with a non-zero amount (no currency).
    Export (icon menu) `cashflow_monthly`: Month, Status, Rent paid, MR paid, End of lease, Event
-   costs out, Claims back (+ PNG of the chart). Tests: Oct 2026 → items ["Rent paid"] and header
+   costs out, Claims back (+ PNG of the chart). Since 30c95bc an ⓘ (`CF_TIPS.cash`) sits before
+   the export menu. Tests: Oct 2026 → items ["Rent paid"] and header
    word "Estimate · not checked yet"; Feb 2027 → status projected, items ["Rent paid", "MR paid",
    "PRSV ESN 900111", "LLP ESN 900111", "Claims back"]; Sep 2026 → approved.
 2. **"Reserve balances"** (+ " · <ccy>"), left half: one line per shown rate label that has a
    balance (with a chart currency, only rates in that currency), in the rate colour; a month without a balance keeps the previous one (carried forward;
    blank before the first). Tooltip: each label's balance (2 dp). Empty: "No reserve balance."
-   Export `cashflow_balances`: Month + one column per label.
+   Export `cashflow_balances`: Month + one column per label. Header: ⓘ (`CF_TIPS.balances`, 30c95bc)
+   always, then the export menu when a line is shown.
 3. **"Utilisation"**, right half: lines FH #3987e5, FC #17b3a3, APU h #e0a458 (only those that
-   have values); in-shop months shaded amber (12 %) as runs of consecutive months. Header text
-   "Shaded = in shop" + ⓘ (`inShop` hint). Tooltip: FH / FC / APU h (1 dp) and "In shop <n> d" when
-   in shop. Empty: "No utilisation." Export `cashflow_utilisation`: Month, the shown of FH / FC /
-   APU h, In shop days.
+   have values); in-shop months shaded amber (12 %) as runs of consecutive months. Since frontend
+   30c95bc the values are the API `utilisation[]` of the month (`fh`, `fc`, `apu_hours`: the
+   aircraft's or unit's flying; before it the largest MR quantity per unit), and the shop days come
+   from `in_shop_days_by_unit` (units with > 0 days, keyed by serial via `unitSerials` — the first
+   serial seen for the unit_id in rates, visits, lines; else the id); month in-shop days = the
+   most of them. Header text "Shaded = in shop" + ⓘ (`CF_TIPS.util`; before 30c95bc `inShop`).
+   Tooltip (`utilTipItems`): FH / FC / APU h (1 dp), then, when any unit is in the shop, "In shop
+   <n> d" and one indented line per serial "<serial> <n> d". Empty: "No utilisation." Export
+   `cashflow_utilisation`: Month, the shown of FH / FC / APU h, "In shop days", "In shop" (e.g.
+   "900111 17 d, APU-7 13 d"). Test: Dec 2026 FH 300, FC 150, APU h 190, shop {900111: 17}; Feb
+   2027 in shop 13 d, tooltip items FH, FC, APU h, In shop, 900111, APU-7; Sep 2026 0.
 
 **Monthly table** (panel "Monthly", max height 68 % of the window, sticky header, first column and
 footer):
 - Header row 1: "Month" (over both header rows), one group per shown rate label (four columns,
-  label as the API gives it), "Month total" (five columns). Header row 2: per rate the unit ("FH",
-  "FC", "APU h", "Month"; "Qty" when unknown), "Rate", "Amount", "Balance"; then "Rent", "Event
-  costs", "Claims", "Own share" (+ ⓘ `ownShare`), "Total".
+  label as the API gives it), "Month total". Header row 2: per rate the unit ("FH", "FC", "APU h",
+  "Month"; "Qty" when unknown), "Rate", "Amount", "Balance"; then the Month total columns
+  (`TOT_KEYS`, since frontend 30c95bc): "Rent", "MR paid", "End of lease" (only when some month
+  total has |eol| ≥ 0.005), "Event costs", "Claims", "Total" — Rent + MR paid (+ End of lease) +
+  Event costs + Claims = Total; no "Own share" column any more (own share is per visit: KPI and
+  Shop visits). Before 30c95bc: "Rent", "Event costs", "Claims", "Own share" (+ ⓘ), "Total". Test:
+  the last five headers are Rent, MR paid, Event costs, Claims, Total; Feb 2027 MR paid = 21,600 +
+  15,390, Claims −950,600, 300,000 + MR paid + Event costs + Claims = Total.
 - Month cell: status marker (Approved = green check; Partly approved = faded green check;
   Estimate · not checked yet = small dotted grey circle; Projected = small blue ring; hover = the
   word), the month, and an amber "Shop" tag (hover "In shop <n> days") when in shop.
@@ -3710,26 +3952,27 @@ footer):
   check when approved, blue ring when projected, else dotted) + amount (2 dp; negative green;
   "—" when the rate had no amount that month). When an approved amount differs from our estimate
   by 0.01 or more the amount is dotted-underlined with hover "Estimate <estimate 2 dp>". A Gap
-  adds an amber "Gap" chip (hover "<gap note> · <qty 1 dp> × <rate 2 dp> = <amount 2 dp>", e.g.
+  adds an amber "Gap" chip (hover since 30c95bc "<`CASHFLOW_HINTS.gap`> [<gap note> · ]<qty 1
+  dp> × <rate 2 dp> = <amount 2 dp>"; before it "<gap note> · <qty> × <rate> = <amount>"; e.g.
   note "status TSN 45,670.0 − expected 45,050.0") and tints the amount cell amber; then the flag
   badges (below); Balance (2 dp, else "—").
 - Month total: Rent = the month's rent with its marker (approved when any rent line is approved;
-  hover estimate when different), "—" when zero and not approved; Event costs, Claims, Own share,
-  Total = the API totals of the month (one figure per currency, each followed by its small
+  hover estimate when different), "—" when zero and not approved; MR paid, (End of lease), Event
+  costs, Claims, Total = the API totals of the month (cells carry `data-tot="<key>"`) (one figure per currency, each followed by its small
   currency code when there is more than one currency; "—" when zero; negatives green; Total
   medium weight).
 - Rows: click = select (highlighted with an outline; no scroll); projected rows slightly dimmer;
   a month with a Gap has the whole row tinted amber.
 - Footer "Total": per rate Σ Qty (1 dp, "—" when 0), blank, Σ Amount, closing balance (last
   balance in the window); Month total columns = Σ of the API totals of all rows, per currency.
-- Under the table, the marker legend (`data-testid="source-legend"`) + ⓘ (`source` hint), each
-  item = marker icon + word + text: [green check] "Approved" " — invoice checked in Invoice
-  Controlling"; [dotted circle] "Estimate · not checked yet" " — utilisation × rate"; [blue ring]
-  "Projected".
+- Under the table, the marker legend (`data-testid="source-legend"`) + ⓘ (`CASHFLOW_HINTS.source`),
+  each item = marker icon + word + text: [green check] "Approved" " — invoice approved in Invoice
+  Controlling" (30c95bc; before it "— invoice checked in Invoice Controlling"); [dotted circle]
+  "Estimate · not checked yet" " — utilisation × rate"; [blue ring] "Projected".
 - Export (icon menu) `cashflow_table`: "Month", "Status" (the word), per shown rate "<label>
-  <unit|Qty>", "<label> Rate", "<label> Amount", "<label> Balance", then "Rent", "Event costs",
-  "Claims", "Own share", "Total" from the API totals (with more than one currency: each of the five
-  per currency, "<name> <ccy>"); PNG of the table.
+  <unit|Qty>", "<label> Rate", "<label> Amount", "<label> Balance", then the Month total columns
+  as shown ("Rent", "MR paid", ["End of lease",] "Event costs", "Claims", "Total") from the API
+  totals (with more than one currency: each per currency, "<name> <ccy>"); PNG of the table.
 - **Flag badges** (`FLAG_TEXT` [short, hover]; only the flags in `BADGE_FLAGS` show as badges in
   the Amount cell; the others have texts but no badge):
 
@@ -3737,15 +3980,16 @@ footer):
   |---|---|---|---|
   | no_utilisation | No util. | No utilisation reported for this month: no MR. | yes |
   | gap_negative | Gap − | Status is below the reported utilisation: flagged, not credited. | yes |
-  | gap_unknown | Gap ? | No TSN/CSN reading to compute the gap. | yes |
-  | balance_entered | Entered | Balance reset to the figure you entered. | yes |
-  | invoice_difference | Diff | Invoice differs from our estimate. | yes |
+  | gap_unknown | Gap ? | No TSN/CSN reading: gap unknown. (before 30c95bc "No TSN/CSN reading to compute the gap.") | yes |
+  | balance_entered | Entered | Balance reset to the figure you entered. Example: 1,200,000 on 30 Jun 2026. (example added in 30c95bc) | yes |
+  | invoice_difference | Diff | Approved invoice differs from our estimate. Hover the amount to see our figure. (before 30c95bc "Invoice differs from our estimate.") | yes |
   | cap_binding | Cap | Claim limited by the cap. | yes |
   | above_cap_forfeited | Forfeit | Balance above the cap forfeited. | yes |
   | claimed_at_redelivery | Redel. | Back after redelivery: claimed at redelivery. | yes |
   | no_opening_balance | No open. | No opening balance: starts at 0. | yes |
   | opening_from_history | Hist. | Opening balance taken from the actual history. | yes |
   | cost_currency_differs | Ccy | Event cost in another currency than the reserve. | yes |
+  | own_share_negative | Claim > cost | Claim back above the cost. (30c95bc) | yes |
   | in_shop | Shop | Unit in the shop part of the month: less flying, less MR. | no (shown as "·<n>d") |
   | part_month | Part | Delivery or redelivery inside the month: prorated. | no |
   | ratio_undefined | Ratio | No cycles this month: previous FH/FC ratio used. | no |
@@ -3754,13 +3998,42 @@ footer):
 
   An unknown flag would show its name with "_" as spaces.
 
-**Shop visits** (panel "Shop visits · <n>", only when the result has visits; sorted by `start`):
-columns Visit month (a link "Mon YYYY" that selects and scrolls to that month in the Monthly table;
-a projected visit adds the blue ring), Unit (serial, else unit_id), Events (joined ", "), TAT days
-("—"), Return (return month "Mon YYYY", else "—"), Cost, Claim (green), Own share (+ ⓘ `ownShare`;
-medium weight, followed by the small currency code). Projected visits slightly dimmer. Export
-`cashflow_visits`: Visit month, Unit, Events, TAT days, Return month, Cost, Claim, Own share,
-Currency, Source (the API source value, e.g. projected / actual_visit).
+**Shop visits** (panel "Shop visits · <n>", only when the result has visits; sorted by `start`).
+Since frontend 30c95bc (exact dates, `dayLabel` "DD Mon YYYY"; claims negative):
+- Columns: **Start** (a link showing the visit's `start` date, else its month "Mon YYYY";
+  aria-label = the visit month "Mon YYYY"; click selects and scrolls to that month in the Monthly
+  table), **Unit** (serial, else unit_id), **Events** (joined ", "), **TAT days** + ⓘ
+  (`CF_TIPS.tat`; "—" when none), **Return** (`return` date, else the return month, else "—"),
+  **Claim date** + ⓘ (`CF_TIPS.claim`; `claim_date`, else the claim month, else "—"), **Cost**,
+  **Claim**, **Lessor contr.** (only when some visit has |lessor_contribution| ≥ 0.005), **Own
+  share** + ⓘ (`CF_TIPS.own`; medium weight, followed by the small currency code), **Flags** (the
+  `FLAG_TEXT` badges of the visit's flags), **Source** (marker + word, `visitSourceLabel`:
+  projected "Projected" (blue ring), actual_visit "Recorded visit", invoiced "Approved" (green
+  check), else "Estimate"; dotted marker for the last two).
+- Amounts (Cost, Claim, Lessor contr., Own share) with 2 dp, "—" when null; negative amounts green
+  (a claim back is negative). Rows carry `data-visit=<visit_id>`; projected visits slightly
+  dimmer.
+- Export `cashflow_visits`: Start, Unit, Events, TAT days, Return, Claim date (`claim_date`, else
+  `claim_month`), Cost, Claim, Lessor contribution, Own share, Currency, Flags (short flag words
+  joined ", "), Source (the words above).
+- Test: the one projected visit shows "15 Dec 2026", "13 Feb 2027", a `cap_binding` badge,
+  "Projected", "-950,600.00" and "4,457,400.00".
+- Before 30c95bc: Visit month (link "Mon YYYY", blue ring when projected), Unit, Events, TAT days,
+  Return (month), Cost, Claim (green), Own share (+ ⓘ `ownShare`); export Visit month … Source
+  (API value).
+
+**End of lease** (since frontend 30c95bc; `EndOfLeaseTable`, panel "End of lease" with an ⓘ
+(`CF_TIPS.endOfLease`) and export, `data-testid="end-of-lease"`; only when `end_of_lease` is not
+empty; placed after Shop visits): one row per reserve (`eolRows`: sorted by redelivery, then
+lease, then reserve). Columns: Lease (only when more than one lease), Reserve (`rate_label`),
+Redelivery (`dayLabel`, "—"), MR paid, Claims (= −`claims_paid`, money back negative), Balance at
+redelivery, Retained by lessor (medium weight + small currency code), End of lease (`eol`; only
+when some row has |eol| ≥ 0.005). Amounts 2 dp, negatives green, "—" when null. Footer per
+currency "Total[ <ccy>]": Σ MR paid, −Σ claims_paid, Σ balance at redelivery, Σ retained
+(`data-eol-total=<ccy>`), Σ eol. Export `cashflow_end_of_lease`: Lease, Reserve, Redelivery, MR
+paid, Claims (negative), Balance at redelivery, Retained by lessor, [End of lease,] Currency. Test:
+two rows, the first redelivery "31 Dec 2029", the second shows "-950,600.00", USD retained total
+"1,452,000.00".
 
 **Notes** (`issues` non-empty): a closed fold-out "Notes · <n>"; each line "<LEVEL> <message>",
 ERROR red, WARNING amber, e.g. "WARNING TS-EXA: utilisation after the status month ignored."
@@ -3778,7 +4051,10 @@ rate chips and the bar's Event / Asset filters — with its own filters:
   third off; blanks last; equal values keep the API order): Month ("Mon YYYY"), Lease ("—"),
   Asset · serial ("<asset> · <serial>" when they differ, else the asset), Event ("—"), Period
   (`period_no`, "—"), Type, Qty ("<1 dp> <FH | FC | APU h | MONTH>", "—"), Rate (2 dp, "—"),
-  Amount (2 dp; negative green; MR balance lines grey), Ccy, Balance after (2 dp, "—"), Source.
+  Amount (2 dp; negative green; MR balance lines grey), Ccy, Balance after (2 dp, "—"), Source
+  (+ ⓘ `CF_TIPS.source`, 30c95bc), and since 30c95bc **Flags** (the line's `FLAG_TEXT` badges;
+  sorted by the short words joined ", ", `flagWords`) and **Note** (the line's note, grey, cut to
+  one line with the full note as hover; sorted by text).
 - Type words (`TYPE_LABEL`): RENT and RENT_REDUCTION "Rent", MR_ACCRUAL "MR paid", GAP "Gap",
   MR_BALANCE "MR balance", MR_CLAIM "Claim", LESSOR_CONTRIBUTION "Lessor contribution",
   EVENT_COST "Event cost", ADJ_DEBIT and ADJ_CREDIT "Adjustment", EOL_COMP "End of lease",
@@ -3787,21 +4063,24 @@ rate chips and the bar's Event / Asset filters — with its own filters:
 - Source words (`sourceLabel`): a GAP line → "Gap" (amber chip); source invoiced → "Approved"
   (green check); projected → "Projected" (blue ring); actual_visit → "Recorded visit" (dotted
   marker); estimate → "Estimate" (dotted marker).
-- Row hover = the line's note; GAP rows tinted amber; projected rows slightly dimmer.
+- GAP rows tinted amber; projected rows slightly dimmer. (Before 30c95bc the row hover was the
+  note; now the note has its own column.)
 - At most 1,000 rows drawn; then "First 1,000 shown · export for all."; no match → "No lines
   match."
 - Export (icon menu, disabled when no line matches) `cashflow_lines` = exactly the filtered and
   sorted lines, columns Month (YYYY-MM), Lease, Asset · serial ("<asset> · <serial>"), Event,
-  Period, Type, Qty, Rate, Amount, Ccy, Balance after, Source.
+  Period, Type, Qty, Rate, Amount, Ccy, Balance after, Source and, since 30c95bc, Flags (short
+  words) and Note.
 - Test (18 fixture lines): "Lines · 18 of 18"; Type "MR paid" → 10 of 18; + Source "Approved" →
   2; Clear, Source "Gap" → 1; Clear, search "45,670" → 1; Event "PRSV" → 8; Amount sorted
   ascending → first −950,600.00, descending → first 5,408,000.00; "MR paid", "Event cost" and
-  "Claim" appear; CSV export has those 12 columns, 8 rows, first Amount 5408000, every Event PRSV.
+  "Claim" appear; CSV export has those 14 columns (12 before 30c95bc), 8 rows, first Amount
+  5408000, every Event PRSV; the headers "Flags" and "Note" are sort buttons.
 
 **Words on this page** (§B9): never "computed", "performed", "accrual" or "correction" on screen;
 the test asserts the page text contains none of "performed", "computed", "accrual" and no "Tag".
 
-**Tests** (`src/components/cashflow/AssetCashFlow.test.tsx`, 13, all pass; fictional fleet
+**Tests** (`src/components/cashflow/AssetCashFlow.test.tsx`, 13; 23 since 30c95bc, all pass; fictional fleet
 TS-EXA / ESN 900111 / 900222; the API and the file export are mocked; charts get a fixed size):
 - Page: "sends every filter to the API and refetches on change" (first call `{kind AIRCRAFT,
   asset TS-EXA, mode combined, from "", to ""}`; From 2026-10, To 2027-03; "Full lease" → 2026-01
@@ -3809,8 +4088,8 @@ TS-EXA / ESN 900111 / 900222; the API and the file export are mocked; charts get
   with user words and maps them to the API mode"; "hiding a rate hides its columns but never
   changes totals"; "clicking a month in the chart or the visits list scrolls the table there and
   highlights it" (first bar → Sep 2026 selected and scrolled; visit link "Dec 2026" → Dec
-  selected, Sep not); "names missing status calmly and keeps issues under Notes" ("Notes · 1"
-  closed); "exports with the same params (shown rates only when some are hidden)"; "highlights the
+  selected, Sep not); "names missing status once per unit, each detail with its reason, and keeps
+  issues under Notes" (30c95bc; "Notes · 1" closed); "exports with the same params (shown rates only when some are hidden)"; "highlights the
   gap line amber with its note, and shows flags and sources" (Nov 2026 row `data-gap`, Gap chip
   label contains "status TSN 45,670.0", Oct has a `no_utilisation` badge, Sep has "Approved"
   markers and the hover "Estimate 37,200.00", legend contains "Estimate · not checked yet",
@@ -3818,7 +4097,208 @@ TS-EXA / ESN 900111 / 900222; the API and the file export are mocked; charts get
   "Lines table: filters, search, sort, count and export of exactly the filtered lines"; "shows
   short empty states: no assets, projection without status".
 - Helpers: "tooltip lists only non-zero series, status once in the header word"; "KPIs come from
-  every rate; balances close per rate; checked months count past months"; "quick picks".
+  every rate, signs as in the table; own share per visit; balance with its month"; "quick picks
+  count from the status month, else today".
+- Added in 30c95bc ("Cash Flows page — review follow-up" and helpers): "month totals: Rent + MR
+  paid + Event costs + Claims = Total, no mixed own share column"; "KPI tiles: claims negative
+  (money back), balance with its month, retained by lessor"; "visits table: exact dates, claim
+  date, flags, source"; "end-of-lease panel: per reserve balance, claims back, retained by
+  lessor"; "quick picks count from the status month"; "legend says Approved = invoice approved";
+  "utilisation chart uses the asset's flying from the API, shop days per serial"; "no shop mark on
+  a per-month rate; the asset row still shows the shop days"; "fills the new API keys when an
+  older backend leaves them out"; "missing-status detail drops the repeated serial; flag words
+  avoid engine words" (the `gap_unknown` text has no "comput…"). Figures are in the sections
+  above.
+
+### B7.8 Invoice Controlling (Lease Manager `?tab=invoices`, frontend 30c95bc)
+The screens of the backend of §B5.16 / §B5.17 (routes §B6.3). The page never recalculates money:
+estimates, invoiced amounts, differences, flags, statuses and explanations come from the API.
+Words on screen: Estimate, Invoiced, Difference, Why, To review, Not received, Approved,
+Approved with difference, Rejected, Awaiting invoice (never "accrual", "computed", "performed",
+"correction"; §B9). Months "Mon YYYY" and days "DD Mon YYYY" with fixed English month names
+(`monLabel` / `dayLabel` in `src/lib/invoice-control.ts`: Jan … Dec, the same as the backend,
+whatever the browser locale); money 2 dp with separators (`money2`, "—" when null); signed
+differences "+200.00" / "−1,200.00" (`signedMoney`, real minus sign; 0 has no sign).
+
+**Data calls** (`src/lib/api.ts`; queries in `src/lib/queries.ts`, all `retry: false`; every
+query key starts with "invoice-control" except the Documents list):
+- `icGrid(leaseId, category, from?, to?)` → `GET /db/invoice-control/{lease}?category=<c>[&from][&to]`
+  (empty values dropped; tests: `L%20T1?category=claims&from=2026-01&to=2026-06`,
+  `L-T1?category=rent`). Query `q.icGrid` key ["invoice-control", "grid", lease, category, from,
+  to], enabled only with a lease, previous answer kept while refetching.
+- `icUpload(file, hints?)` → `POST /db/invoice-control/upload` (form: file, then lease_id, month,
+  category only when given). `icUploadLease(lease, file, {category, month?})` → `POST
+  /db/invoice-control/{lease}/upload` (form: file, category, month when given).
+- `icSetLease(doc, {lease_id, month?, category?})` → `POST /db/invoice-control/documents/{doc}/lease`
+  (test body `{lease_id: "L-T2"}`).
+- `icDocument(doc)` → `GET /db/invoice-control/documents/{doc}`; `icDocumentFile(file_url)` = the
+  file fetched with the user's token as a Blob (an iframe cannot carry the bearer token), shown
+  through `URL.createObjectURL` (revoked on change / unmount).
+- `icAssign(lease, {doc_id, line_no, rate_label, month?})` → `POST /db/invoice-control/{lease}/assign`.
+- `icDecide(lease, {doc_id, line_nos: string[] | "all", decision, reason?})` → `POST
+  /db/invoice-control/{lease}/decide`; decision approve | reject | approve_additional |
+  reject_duplicate.
+- `icInvoices(filters)` → `GET /db/invoice-control/invoices?<filterQuery>`: keys in the order
+  category, lease_id, asset, lessor, from, to, status, doc_type, min_amount, max_amount,
+  invoice_no, text; null / "" left out (test: `?category=claims&asset=SX-T1&from=2026-01&to=2026-06&doc_type=credit_note&min_amount=100`).
+- `icParse(text)` → `POST /db/invoice-control/search/parse {text}` → `{filters, model}`.
+- `icCloseEstimates(month?)` → `GET /db/invoice-control/close-estimates[?month=YYYY-MM]`;
+  `icCloseExport(month, "xlsx" | "csv")` downloads `…/close-estimates?month=<m>&format=<f>` as
+  `estimates_for_close_<m>.<f>`.
+- `documentsFiltered(f)` → `GET /documents?kind&invoice_no&doc_type&category&from&to&status`
+  (empty left out; test `?kind=Invoice&invoice_no=0826&status=approved`); query `q.invoiceDocs`.
+- After an upload, set lease, assign or decision the queries "invoice-control", "documents",
+  "finance", "notifications" and "db" are refreshed (upload: "invoice-control" and "documents").
+
+**Tab layout** (`InvoiceControl`, props asset, leaseId, state = the URL params of §B7.5, onState
+= merge into the URL):
+- Top row: a segmented switch (aria-label "Invoice Controlling view", `IC_VIEWS`) **Monthly
+  board** | **Find invoices** | **Estimates for close**, each button followed by its ⓘ
+  (`IC_HINTS.board` / `find` / `close`, §B7.6); then, with an asset and a lease, the grey text
+  "Lease <lease> · <asset>". `?view=` = board | find | close; any other value → board when there
+  is a lease, else find.
+- One panel with the chosen view. Monthly board without a lease: "Choose an asset with a lease to
+  see its board.". Find invoices is re-mounted when the asset changes.
+- The review drawer opens for the doc ids in `?review=` (comma-separated); closing it clears
+  `review`.
+
+**Monthly board** (`MonthlyBoard`):
+- Controls: "Category" + ⓘ (`category`) — a small segmented switch **Rent** | **Maintenance
+  reserves** | **Maintenance claims** (`cat` = rent | maintenance | claims; default maintenance);
+  "From" / "To" month inputs (ⓘ `from` / `to`; aria-labels "Board from" / "Board to"; blank = the
+  API's full range); "All months" (ghost button, only when From or To is set) clears both. Right
+  side: "Flag over <threshold>" (the grid's `threshold` text; only when the grid is not idle), the
+  export menu (file `invoice_board_<lease>_<category>`, PNG of the table; disabled without rows),
+  "Upload invoice" (file-up icon) + ⓘ (`upload`) → the upload dialog with the category, no month.
+- States: loading → table skeleton (6 rows); error → the message in red (`role="alert"`); no grid,
+  idle grid or no columns → EmptyState "No <rent | maintenance reserves | maintenance claims> on
+  lease <lease> to check."; no rows → "No months in this range.".
+- Table (max height 65 % of the window): header "Month" + ⓘ (`cell`), one column per grid
+  column (label, plus the serial in grey when it differs from the unit id; header hover title =
+  event name · serial · position · "per <basis>" · currency, the present ones), and "Total" for
+  Maintenance reserves / claims when there is more than one column. Rows newest month first.
+- Month cell: a button "Mon YYYY" (aria-label "Open <Mon YYYY>"): opens the review of every
+  document of that month's cells; none → the upload dialog with that month and category.
+- Board cell (`BoardCell`, a button, aria-label "<Mon YYYY> <column label>"; "—" when the month
+  has no cell): line 1 Estimate (title "Estimate"; "—"), line 2 Invoiced (title "Invoiced"; "·"
+  when none), line 3 Difference (title "Difference"; signed, + " (+x.x%)" when |difference| ≥
+  0.005 and a % exists), line 4 only when credit or debit notes exist: "Inv <invoices>[ · CN
+  <signed>][ · DN <signed>]", then the status chip and "Possible duplicate" when flagged. Colour
+  (`diffTone`): flagged and not approved_with_difference → red text and red-tinted cell; flagged
+  and approved_with_difference → amber; else grey. Hover title "Why: <explanation text>" (also
+  read by screen readers). Click: the cell's documents → review; none → upload dialog with the
+  month and category.
+- Total cell: per currency the estimate + currency, the invoiced (when not null) and the
+  difference (when |difference| ≥ 0.005).
+- Export columns: Month, then per column "<label> estimate", "<label> invoiced", "<label>
+  difference", "<label> status" (status word without ✓ / ⚠; blank for none).
+- Under the table (when present): "Lines without a rate" — one link per `other_lines` row
+  "<invoice no or —> · line <n> · <description or line type> · <amount>" (opens its review) — and
+  "Invoices on this lease" — one chip per document (invoice no, else file name, else id, + status
+  chip) opening its review.
+
+**Status chips** (`StatusChip`; `STATUS_LABEL`): awaiting_invoice "Awaiting invoice" (grey),
+to_review "To review" (blue), approved "✓ Approved" (green), approved_with_difference "⚠ Approved
+with difference" (amber), rejected "Rejected" (red); stored document statuses pending_approval /
+read / uploaded read "To review" (blue); not_received (Estimates for close) grey; none → no chip;
+any other status: "_" → " ". Document type chip (`DocTypeChip`): "Invoice" (grey), "Credit note"
+(green), "Debit note" (amber), + " · refers to <no.>" when known. "Possible duplicate": red chip.
+
+**Review drawer** (`ReviewDrawer`; a right-side sheet, title "Invoice review", width up to
+min(1500px, 96vw)). With several documents, tabs "Document 1", "Document 2", … (aria-label
+"Invoices"); the first is open. Per document (`ReviewPanel`):
+- Left (from the lg width): the file in an iframe (title "Invoice <no. or file name>"), a spinner
+  while loading, "File not available." on error.
+- Header facts: Invoice (no., else file name), Lessor, Date (`dayLabel`), Total ("<amount>
+  <currency>"), Lease ("<lease> · <asset>", "—"), Category (word, "—"); the type chip (from the
+  document Notes "credit_note | debit_note | invoice" and "refers to <no.>", else the lines'
+  doc_type, else invoice) and the status chip (board status, else stored status).
+- No lease known (`needs_lease`): an amber box with the lease picker (`LeasePicker`: "Lease" + ⓘ
+  `pickLease`, aria-label "Pick lease", first option "Choose…" or "No lease found" when there is
+  no candidate, options = the candidate label, else "<lease> · <asset>", the reason below in
+  grey) and "Use this lease" → set lease, toast "Lease set".
+- Bar: "<n> lines · <m> to review"; export menu (file `invoice_<no. or doc id>`, columns Line,
+  Description, Month, Amount, Rate, Estimate, Invoiced, Difference, Why, Status); **Approve all**
+  + ⓘ (`approveAll`; enabled with a lease when some open line is assigned) → decide all /
+  approve; **Reject all** + ⓘ (`rejectAll`; enabled with a lease and an open line) → the reject
+  box.
+- Reject box (red): "Reject all open lines" or "Reject line <n>", a "Reason" input (required),
+  "Confirm reject" → decide reject with the trimmed reason, "Cancel".
+- Lines table: **Line as written** (description, else line type; under it "#<n> · <Mon YYYY>[ ·
+  <quantity> <unit>][ × <rate>] · <amount>", and the type chip for a credit / debit note line),
+  **Rate** + ⓘ (`rate`) — a select (aria-label "Rate for line <n>") with "Assign…" and the rate
+  labels (the grid columns of the document's first month, "Rent" for a maintenance / claims
+  document, and the lines' own labels); choosing one posts assign with the line's month; disabled
+  for an approved line; without a lease the cell reads "Pick the lease" —, **Estimate**,
+  **Invoiced**, **Difference** (red / amber as on the board) of the line's grid cell, **Why** (the
+  cell's explanation, else the line's role note, else the match note when not assigned), **Status**
+  (pending → "To review", approved, rejected; + "Possible duplicate" when the line's role is
+  possible_duplicate), and the actions for a pending line with a lease: a possible duplicate gets
+  "Approve as additional" / "Reject as duplicate" (reason "duplicate") + ⓘ (`duplicate`); any
+  other line "Approve" (title `approve`; needs an assigned line) / "Reject" (title `reject`; opens
+  the reject box).
+- After a decision a toast "Approved" / "Rejected" / "Saved" (by the returned status); errors as
+  toasts. Footer line: "Approving never changes utilisation."
+
+**Upload** (two ways; accepted files: PDF, PNG, JPEG):
+- **Header "Upload invoice"** (`GlobalUploadInvoice`, §B7.1): picks a file → `icUpload` (button
+  reads "Reading…" with a spinner). Lease found → toast "Read <invoice no. or file name or
+  'invoice'>" and navigation to `/data-editor?tab=invoices&review=<doc>[&asset=<asset>][&lease=<lease>]`
+  (`reviewSearch`; the review inside the detected asset's Invoice Controlling). Lease not sure
+  (`needs_lease`) → dialog "Which lease?" with "<invoice no. or file name>[ · <lessor>]", the lease
+  picker (first candidate preselected, the reason below), **Later** (closes and opens the review
+  without a lease) and **Open review** (set lease, then navigate). Closing the dialog = Later.
+- **Board upload** (`UploadInvoiceDialog`, title "Upload invoice · <lease>" + ⓘ `upload`):
+  "Category" (select, prefilled), "Month" (month input, prefilled from the clicked month, ⓘ
+  `uploadMonth`), "File (PDF)" (ⓘ `upload`); "Cancel" / "Upload & read" ("Reading…" while
+  busy; disabled without a file) → `icUploadLease`; on success the review of the new document
+  opens.
+
+**Find invoices** (`FindInvoices`):
+- "Describe what you need" + ⓘ (`describe`; placeholder "PRSV claims for SX-DVS in the first half
+  of 2026") and **Find** (sparkle icon; Enter submits) → `icParse`; the parsed filters (null = not
+  set) are merged into the current ones; when they name an asset, "All assets" is switched on.
+  Error → toast.
+- "All assets" switch + ⓘ (`allAssets`), only when the tab has an asset; off by default (on
+  without an asset). Off → the asset is sent as `asset` and a fixed chip "Asset <asset>" shows.
+- Filters (ⓘ each): Category (All / Rent / Maintenance reserves / Maintenance claims), Lessor,
+  From, To (month), Status (All / To review / Approved / Approved with difference / Rejected —
+  `awaiting_invoice` is not offered), Type (All / Invoice / Credit note / Debit note), Min amount,
+  Max amount, Invoice no., Text.
+- Chips (`filterChips`), each with an × (aria-label "Remove <label>"): category word, "Asset
+  <a>", "Lease <l>", "Lessor <x>", "From <Mon YYYY>", "To <Mon YYYY>", status word (without ✓ /
+  ⚠), type word, "≥ <min>", "≤ <max>", "No. <no.>", "“<text>”"; "Clear" removes all.
+- "<n> invoices" and the export menu (file `invoices`; columns Invoice, Date, Type, Lessor,
+  Assets, Leases, Category, Months, Total, Currency, Status).
+- Table: Invoice (no., else file name), Date, Type (chip + refers to), Lessor, Asset, Lease,
+  Category (words joined ", "), Months ("Mon YYYY" or "Mon YYYY – Mon YYYY"), Total (+ currency),
+  Status (board status, else stored). Row click → review. Empty: "No invoices match.".
+
+**Estimates for close** (`CloseEstimates`):
+- "Month" + ⓘ (`closeMonth`; aria-label "Close month"; blank = the month closing next, the
+  input then shows the API's month), "Closes on <DD Mon YYYY>" (`data-testid="close-date"`).
+- Right: the screen export menu (file `estimates_for_close_<m>`, PNG; columns Lease, Asset,
+  Serial, Category, Line, Quantity, Unit, Rate, Estimate, Currency, Status, Difference, Basis),
+  **Export Excel** and **CSV** (the backend files, §B5.17; spinner while busy; error toast) + ⓘ
+  (`export`).
+- Table: Lease, Asset, Serial, Category, Line (rate label), Quantity ("<q> <unit>"), Rate,
+  Estimate (+ currency), Status (chip "Not received" / "To review" / "Approved with difference",
+  + the signed difference in amber), Basis (the note). A row with documents opens their review.
+  Under it "Total <currency> <amount>" per currency. Empty: "Nothing to estimate for <Mon
+  YYYY>.".
+
+**Documents → Invoices** (`InvoiceDocuments`, §B7.5): filters (ⓘ each) Invoice no. (placeholder
+"Search…"), Type, Category, From, To, Status (as in Find) → `GET /documents?kind=Invoice&…`; the
+rows are then kept to this lease or asset (all rows when neither is set). "<n> invoices" + export
+(file `invoices`; columns Invoice, Date, Type, Refers to, Category, Months, Total, Currency,
+Status, File). Table: Invoice, Date, Type, Category, Months, Total, Status, File (link: the file
+via `GET /documents/{id}/file` shown below in a 600 px iframe with its name and "Close"), and
+"Review" (opens the review drawer). Empty: "No invoices.".
+
+**Tests** (frontend 30c95bc; fictional data, API mocked): `InvoiceControl.test.tsx` 20,
+`invoice-control-api.test.ts` 6, `invoice-reminders-config.test.tsx` 5,
+`lease-manager-tabs.test.tsx` (2 new), `db.test.ts` (target of `invoice_pending_approval`) —
+listed in §B2.
 
 ## B8. Upload formats
 
@@ -3836,8 +4316,8 @@ aliases. Each tab offers a sample file with 2–3 example rows.
 | Thrust map | Aircraft_Type, Engine_Type, Thrust, Notes | Thrust normalised (27,000 → 27K) | A320neo PW1100G-JM 27K; A321neo 33K; A320ceo V2500-A5 27K |
 | Installations (Lease Manager → Engines & APU, "Upload file") | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes (aliases) | Positions normalised to LH / RH / APU | — |
 | Full workbook | All sheets of §B3 | Excel upload (session) → optional save to the database with preview and conflict resolutions | Guide & Templates: template and test database |
-| Invoice (Invoice Controlling; routes `POST /db/invoice-control/upload` and `/{lease_id}/upload`, backend 8480c71; no screen yet) | A PDF (or PNG / JPEG) lessor invoice, credit note or debit note, max 25 MB; read by Claude (no column names) | Database mode only. Lines saved to Invoice_Lines as pending; nothing reaches the calculations before a decision (§B5.16) | — (tests use fictional, stubbed readings) |
-| Accounting_Calendar (sheet of the full workbook; backend 8480c71; no upload tab or screen) | Month (YYYY-MM), Close_Date, Notes | Merged by Month; saving needs migration 20261217000200 on Supabase | — |
+| Invoice (Invoice Controlling; routes `POST /db/invoice-control/upload` and `/{lease_id}/upload`, backend 8480c71; screens since frontend 30c95bc: header "Upload invoice" and the board's "Upload invoice" dialog, §B7.8) | A PDF (or PNG / JPEG) lessor invoice, credit note or debit note, max 25 MB; read by Claude (no column names) | Database mode only. Lines saved to Invoice_Lines as pending; nothing reaches the calculations before a decision (§B5.16) | — (tests use fictional, stubbed readings) |
+| Accounting_Calendar (sheet of the full workbook; backend 8480c71; no upload tab; typed in My Database → Config → Accounting calendar since frontend 30c95bc) | Month (YYYY-MM), Close_Date, Notes | Merged by Month; saving needs migration 20261217000200 on Supabase | — |
 | Event_Costs (sheet of the full workbook; no own upload tab) | Unit_Kind, Unit_Type, Event_ID, Cost, Currency, Cost_Year, Escalation_Pct, Active_From_Year, Notes (exact names; the lookup trims column names) | Merged by key (Unit_Kind, Unit_Type, Event_ID, Active_From_Year); a new price = a new row with a later Active_From_Year. Also typed row by row in My Database → Events → Event costs. Saving needs migration 20261217000100 on Supabase | Test database rows and template tab: §B5.14 (in the scripts; the committed `.xlsx` files are not rebuilt yet) |
 
 ## B9. Conventions and user preferences
@@ -3851,9 +4331,14 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   notes, issue messages and xlsx export use the same screen words (`_words`, §B5.15; e.g. "our
   figure", "Approved invoice INV-0007 line 2", "Flat rate per FH"); the CSV keeps the codes.
   Invoice Controlling uses "Estimate", "Not received", "To review", "Approved with difference"
-  (§B5.17). [Note: the "Estimates for close" Basis of a claim reads "computed claim of the shop
-  visit <id>" (`accounting_close._basis`, asserted by a test) — it still carries the word
-  "computed".]
+  (§B5.17). Since backend 7f1f4e0 the "Estimates for close" Basis of a claim reads "claim worked
+  out for the shop visit <id>" (before it "computed claim of the shop visit <id>"). The Invoice
+  Controlling hover texts are tested to contain none of accrual / computed / performed /
+  correction (§B7.6). Money back (claims) is shown negative everywhere on the Cash Flows page
+  (KPI, Monthly table, Shop visits, End of lease; frontend 30c95bc).
+- **Dates on screen.** Months "Mon YYYY"; days "DD Mon YYYY" with two-digit day in the frontend
+  (`dayLabel`, e.g. "07 Dec 2026"), while backend texts write the day without a leading zero
+  since 7f1f4e0 ("7 Dec 2026", month-close title; the cash-flow notes "30 Jun 2026").
 - **Text.** Minimal on-screen explanation. No small explanation lines under fields, and hover help
   (ⓘ InfoTip, §B7.6) instead of paragraphs. A hover text says what the item is, how to fill it
   and gives one example.
@@ -3888,6 +4373,93 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   Active_From_Year, and older rows stay as history (§B5.14).
 
 ## B10. Change log (newest first)
+
+### 2026-12-18 — v1.14 (Invoice Controlling frontend; Cash Flows review follow-up; close wording)
+Frontend 30c95bc (2026-12-18 08:26) and backend 7f1f4e0 (2026-12-18 08:27).
+- **Invoice Controlling frontend** (§B7.8). Why: plan §5–§8 (user, 2026-12-17) on the backend of
+  8480c71 — invoices uploaded from anywhere, reviewed line by line beside the PDF, a monthly board
+  per lease, search across all invoices, estimates for the month close.
+  - New `src/components/invoices/`: `InvoiceControl.tsx`, `MonthlyBoard.tsx`, `ReviewDrawer.tsx`
+    (PDF as a blob URL), `FindInvoices.tsx` (All assets switch, "Describe what you need" → parsed
+    filters as removable chips), `CloseEstimates.tsx` (Export Excel / CSV), `UploadInvoice.tsx`
+    (header button and board dialog, lease picker, navigation to the review),
+    `InvoiceDocuments.tsx`, `parts.tsx`; new `src/lib/invoice-control.ts` (types, labels, fixed
+    month names, `filterQuery`, `filterChips`, `mergeFilters`, `cellOfLine`, `diffTone`).
+  - `src/lib/api.ts`: `documentsFiltered`, `icGrid`, `icUpload`, `icUploadLease`, `icSetLease`,
+    `icDocument`, `icDocumentFile`, `icAssign`, `icDecide`, `icInvoices`, `icParse`,
+    `icCloseEstimates`, `icClosePath`, `icCloseExport`; `src/lib/queries.ts`: `icGrid`,
+    `icDocument`, `icInvoices`, `icClose`, `invoiceDocs`.
+  - `src/routes/_authenticated/data-editor.tsx`: tab `invoices` "Invoice Controlling" after
+    "Reserves & claims"; URL params view, cat, from, to, month, review; Invoice Controlling
+    without an asset; Documents → Contracts | Invoices (Invoice reconciliation moved under
+    Invoices) (§B7.5).
+  - `src/components/db/DocumentsView.tsx`: `DocumentFiles` prop `notKind` (Contracts leaves
+    invoices out).
+  - `src/components/ff/AppShell.tsx`: "Upload invoice" in the header (§B7.1).
+  - `src/lib/db.ts`: kind words "Invoice not received" / "Month close", `notificationText`,
+    `notificationTarget` links into Invoice Controlling (incl. `invoice_pending_approval` → its
+    review); Accounting_Calendar in `SHEET_SPEC`, `FLEET_WIDE`, `DB_SUB_SHEETS` and the Status
+    group; `src/routes/_authenticated/notifications.tsx` shows `notificationText` (§B7.2);
+    `src/types.ts` `AppNotification` reminder keys.
+  - My Database → Config sub-tabs "Settings" | "Accounting calendar" (`CONFIG_PARTS`, `PART_NOTE`,
+    setting-row ⓘ via `settingHint`; `SheetParts.tsx`, `SheetEditor.tsx`, `database.tsx`, §B7.4).
+  - `src/lib/hints.ts`: `IC_HINTS`, `SETTING_HINTS`, `settingHint`, `COLUMN_HINTS.Accounting_Calendar`
+    (§B7.6).
+- **Cash Flows review follow-up** (§B7.6, §B7.7). Why: use the new backend keys of 8480c71 and the
+  product review (own share per visit, not per month; claims as money back; real flying).
+  - Utilisation chart from the API `utilisation` with shop days per serial; no shop mark on a
+    per-month rate; own share per visit in the window (KPI) and in Shop visits; month total columns
+    Rent / MR paid / [End of lease] / Event costs / Claims / Total (no Own share column); KPI tiles
+    End of lease, "Reserve balance at <Mon YYYY>", "Retained by lessor at redelivery"; claims
+    negative in KPI, visits and end of lease; End of lease panel; Shop visits with exact Start /
+    Return / Claim date, Lessor contr., Flags and Source words; missing-status details with reason
+    tags; Lines table Flags and Note columns; quick picks from the status month; legend "invoice
+    approved"; Gap chip hover starts with `CASHFLOW_HINTS.gap`; flag texts (gap_unknown without
+    "compute", balance_entered / invoice_difference wording, new own_share_negative "Claim >
+    cost"); `CF_TIPS` on every control.
+  - Files: `AssetCashFlow.tsx`, `CashFlowCharts.tsx`, `CashFlowLines.tsx`, `CashFlowTable.tsx`,
+    `src/lib/cashflow-asset.ts`, `src/types.ts`.
+- **Backend 7f1f4e0** (§B3.6, §B5.17, §B9). Why: the differences noted in v1.13.
+  - `financial/accounting_close.py`: month-close title "Month close <Mon YYYY> on <D Mon YYYY>: <n>
+    invoice[s] not received" and message with "invoice" for 1, "invoices" otherwise (was
+    "invoice(s)" and "07 Dec 2026"); claim basis "claim worked out for the shop visit <id>" (was
+    "computed claim of …").
+  - `supabase/migrations/README.md`: rows for `20261215000100_llp_catalog.sql` and
+    `20261217000200_accounting_calendar.sql`.
+  - `docs/finance/specs/FIX_QUEUE.md`: reduced to the one `awaiting_invoice` filter item.
+  - The commit also holds this document's v1.13 text.
+- **Tests:** frontend new `src/components/invoices/InvoiceControl.test.tsx` (20),
+  `src/test/invoice-control-api.test.ts` (6), `src/test/invoice-reminders-config.test.tsx` (5);
+  `AssetCashFlow.test.tsx` 13 → 23; `lease-manager-tabs.test.tsx` 4 → 6; `db.test.ts`
+  (pending-approval target) — the six suites: 84 tests pass (run 2026-12-18). Backend
+  `tests/finance/test_accounting_close.py` new wording; 4 tests pass.
+- **This document:** version v1.14; header; §B2 files and tests; §B3.2 Accounting_Calendar;
+  §B3.6 README; §B5.16; §B5.17 wording, tests and screen; §B7.1 header; §B7.2 notifications;
+  §B7.4 Config sub-tabs; §B7.5 tabs, URL params, Documents; §B7.6 `CASHFLOW_HINTS` use, `CF_TIPS`,
+  `IC_HINTS`, `SETTING_HINTS`, Accounting_Calendar column hints, `PART_NOTE`; §B7.7 (files, types,
+  quick picks, KPI strip, month rows, charts, Monthly table, flags, Shop visits, End of lease,
+  Missing status, Lines, tests); new §B7.8; §B8; §B9; §B12 (Invoice Controlling built, what
+  remains, fix queue).
+- **Differences noted** (code described):
+  - Day format: the frontend writes "07 Dec 2026" (`dayLabel`, two-digit day; Notifications text
+    "Month close Nov 2026 on 07 Dec 2026: …", `SETTING_HINTS` "07 Dec 2026" / "02 Dec 2026", visit
+    dates "15 Dec 2026"), the backend since 7f1f4e0 "7 Dec 2026".
+  - The Notifications page replaces the backend title of `month_close_due` / `invoice_not_received`
+    with its own text ("…: 2 not received, 0 to review"; "Invoice not received: L-INV Rent Nov
+    2026"), so the backend's new plural wording shows only in the grey message line and in the
+    stored title. The bell icon itself shows only the count and links to the page.
+  - The kind word of `invoice_pending_approval` stays "Invoice to approve"; plan §5 named the
+    reminder "Invoice to review", and the board / chips say "To review".
+  - FIX_QUEUE no longer lists the reserve-balance panel text (still "builds up from the latest
+    one … accruals", `ReservesClaims.tsx`) nor the old `src/lib/db.ts` helpers (still present),
+    though neither is done (§B12 item 7).
+  - Hover texts and the Find placeholder use sample names: "SX-DVS", "DVS · SX-DVS", "TS-QAX",
+    "ESN QE101", "INV-2611", and the lessor example "Aercap" (a real company name) in
+    `IC_HINTS.lessor`.
+  - `CASHFLOW_HINTS.mode`, `rates`, `ownShare`, `inShop` and `CF_TIPS.entered`, `CF_TIPS.diff`
+    are defined but not shown.
+  - The plan's sub-tabs Rent / Maintenance are a category switch inside "Monthly board" with a
+    third value, Maintenance claims.
 
 ### 2026-12-18 — v1.13 (Invoice Controlling backend; cash-flow review fixes)
 Backend 8480c71 (2026-12-18). Frontend unchanged (06a770d); its uncommitted Invoice Controlling
@@ -4537,9 +5109,20 @@ Flows page** (frontend 964445f, §B7.7); the cash-flow product-review fixes (bac
 §B5.15); and the **backend of Invoice Controlling** (backend 8480c71: items 2–6 below — grid,
 matching, upload anywhere, review, decisions, credit / debit notes, duplicates, replacements, Find
 invoices + search parse, accounting close, reminders, Estimates for close, `/documents` filters;
-§B5.16, §B5.17, §B6.3). **Still in progress (not built):** the Invoice Controlling **frontend**
-(Lease Manager tab, review screen, header "Upload invoice", Find invoices, Estimates for close,
-Documents Contracts / Invoices tabs, bell links) and the forwarding e-mail address (later).
+§B5.16, §B5.17, §B6.3); and, since frontend 30c95bc (v1.14), the **frontend of Invoice
+Controlling** — Lease Manager tab "Invoice Controlling" with Monthly board, review drawer with the
+PDF, assign / decide, lease picker, Find invoices with "All assets" and describe-to-Claude chips,
+Estimates for close with export, header "Upload invoice", Documents → Contracts | Invoices, the
+notification texts and links, My Database → Config → Accounting calendar (§B7.2, §B7.4, §B7.5,
+§B7.8). **Invoice Controlling is built.** What remains:
+- the forwarding e-mail address that drops invoices into the review list (plan §5, "later");
+- the FIX_QUEUE item: the invoice list / documents `status=awaiting_invoice` filter never matches
+  (a board-only status) — drop it from the accepted values or map it (the screens do not offer it);
+- migration `20261217000200_accounting_calendar.sql` (and `20261217000100_event_costs.sql`) not
+  yet run on the live database: until then Accounting_Calendar reads as empty there (and the
+  widened `notifications_kind_check` for `invoice_not_received` / `month_close_due` is not in
+  place) — the user decides live migrations (§B9);
+- the reserve-balance panel text and the old `src/lib/db.ts` helpers (item 7 below).
 
 **1. Cash Flows page rebuilt in place** (`/cashflows`, not in Lease Manager) — **built** (frontend
 964445f); the specification is §B7.7. Built as planned (asset kind → asset; From / To with the four
@@ -4554,8 +5137,10 @@ Asset / serial filters for the rate chips, a Shop visits table, Notes and a filt
 rate).
 
 **2. Invoice Controlling** (new Lease Manager tab after "Reserves & claims"; sub-tabs **Rent** and
-**Maintenance**) — **backend built** (8480c71, §B5.16; it adds a third category **claims**);
-frontend not built.
+**Maintenance**) — **built**: backend 8480c71 (§B5.16; it adds a third category **claims**),
+frontend 30c95bc (§B7.8: the categories are a switch Rent | Maintenance reserves | Maintenance
+claims inside the "Monthly board" view, not sub-tabs; one grid per category with a column per rate,
+newest month first).
 - Rent grid: one row per month — Estimate, Invoiced, Difference, Status. Maintenance grid: one
   row per month, one column group per component + rate (e.g. PRSV ESN 123, LLP ESN 123, 6Y, APU) —
   Estimate, Invoiced, Difference, Status; totals.
@@ -4575,7 +5160,8 @@ frontend not built.
 **3. Invoice Controlling — user decisions** (plan §5, 2026-12-17, approved "yes to all"; backend
 built in 8480c71 — upload anywhere with lease detection and candidate list, review route with the
 file, board statuses, the two reminders, invoice list and search parse; the "Invoice to review"
-reminder is the existing `invoice_pending_approval` notice; screens not built):
+reminder is the existing `invoice_pending_approval` notice; screens built in frontend 30c95bc,
+§B7.8 — the kind word stays "Invoice to approve" and its "Open" goes to the review):
 - **Upload anywhere:** a global "Upload invoice" button in the app header and one in the Invoice
   Controlling tab. The user does not pick the aircraft: Claude reads the PDF and detects lessor,
   asset (tail / ESN / APU SN), lease, month(s) and category; if unsure, the user picks from a
@@ -4599,7 +5185,8 @@ reminder is the existing `invoice_pending_approval` notice; screens not built):
 
 **4. Accounting close** (plan §6, user 2026-12-17; backend built in 8480c71, §B5.17 — Config
 keys, Accounting_Calendar with migration 20261217000200 (not run on the live database yet),
-reminders, Estimates for close + export; screens not built):
+reminders, Estimates for close + export; screens built in frontend 30c95bc: Config → Settings
+tips and the Accounting calendar sub-tab, Estimates for close, the bell links, §B7.4, §B7.8):
 - Settings (Config): `Close_Working_Day` (close of month M = working day N of month M+1, default
   5), `Close_Reminder_Working_Days` (default 3), weekends Saturday / Sunday; optional per-month
   override table `Accounting_Calendar` (Month `YYYY-MM`, Close_Date, Notes) — an override wins for
@@ -4614,7 +5201,7 @@ reminders, Estimates for close + export; screens not built):
   note. Export to Excel / CSV.
 - On-screen words: "Estimate", "Not received", "To review" — never "accrual" (§B9).
 
-**5. Placement** (plan §7, user 2026-12-17; frontend, not built): "Find invoices" lives inside Lease
+**5. Placement** (plan §7, user 2026-12-17; built in frontend 30c95bc, §B7.8): "Find invoices" lives inside Lease
 Manager → Invoice Controlling (a sub-view next to the monthly board and "Estimates for close"),
 not on a separate page. It opens filtered to the asset chosen in Lease Manager, with a one-click
 "All assets" switch. The global "Upload invoice" button stays in the header; after reading, it
@@ -4623,7 +5210,7 @@ opens the review inside Lease Manager → Invoice Controlling of the detected as
 **6. Several invoices for the same item and period; Documents tabs** (plan §8, user 2026-12-17;
 backend built in 8480c71 — document type and refers-to read, netting, possible duplicates with
 approve as additional / reject as duplicate, replacements with ledger take-back, `GET /documents`
-filters; the Documents tabs are frontend, not built):
+filters; the Documents tabs are built in frontend 30c95bc, §B7.5, §B7.8):
 - Claude also reads the document type: invoice | credit_note | debit_note (and the invoice number
   it refers to, if printed). Credit notes carry negative amounts.
 - Same lease + line (rate / rent / claim) + period covered by more than one document:
@@ -4636,8 +5223,9 @@ filters; the Documents tabs are frontend, not built):
     later one counts.
 - Approved invoices (and credit notes) are stored in Lease Manager → Documents, which gets two
   tabs: **Contracts** and **Invoices**. Invoices tab: search by invoice number, plus filters type
-  (invoice / credit note / debit note), category, month range, status; open the PDF. (Today
-  Documents shows Files + Invoice reconciliation, §B7.5.)
+  (invoice / credit note / debit note), category, month range, status; open the PDF. (Built:
+  Contracts = Files without invoices; Invoices = the filtered invoice list with "Review", then
+  Invoice reconciliation, §B7.5.)
 - Plan §6–§8 are committed with backend 8480c71.
 
 **Decisions** (plan §4 and spec §13a, 2026-12-17): negative gap flagged only; positive gap one
@@ -4656,10 +5244,18 @@ lesser-of claim with a WARNING and flag `cost_currency_differs` (no full-balance
 blank Event_Costs Currency = the reserve's, blank Active_From_Year = from the start) [code ≠ doc,
 §B5.14].
 
-**7. Fix queue** (`docs/finance/specs/FIX_QUEUE.md`). The four backend items (combined-rate
-EVENT_COST = the claim's cost, LLP part escalated like the claim, totals before the rate filter,
-`period_no` on per-asset lines) are done in backend 8480c71 (§B5.15) but still listed in the file.
-Open (frontend): the reserve balance panel text ("builds up from the latest one" / "history" no
-longer true — every entered balance resets from its own date); show `CASHFLOW_HINTS.gap` on the
-Gap chip and avoid "compute" wording in the `gap_unknown` hover; remove the old page helpers in
-`src/lib/db.ts` (`filterLines`, `monthlyTagged`, `tagOf` …) and their tests if unused.
+**7. Fix queue** (`docs/finance/specs/FIX_QUEUE.md`). Since backend 7f1f4e0 the file holds one
+item only: "[backend] invoice list / documents `status=awaiting_invoice` filter never matches
+(board-only status) — drop it from the accepted values or map it." (open). The seven earlier items
+were removed from the file in the same commit. Their state in the code at backend 7f1f4e0 /
+frontend 30c95bc:
+- done: the four backend items (combined-rate EVENT_COST = the claim's cost, LLP part escalated
+  like the claim, totals before the rate filter, `period_no` on per-asset lines; backend 8480c71,
+  §B5.15); `CASHFLOW_HINTS.gap` on the Gap chip and the `gap_unknown` hover without "compute"
+  (frontend 30c95bc, §B7.7);
+- **not done, though removed from the file:** the Reserves & claims reserve-balance panel text
+  still reads "The balance the reserve held on a date (e.g. from the lessor's statement). The
+  reserve builds up from the latest one; claims and accruals up to that date are already in it."
+  (`ReservesClaims.tsx`; "builds up from the latest one" is no longer true and "accruals" breaks
+  the word rule, §B9); the old page helpers `filterLines`, `monthlyTagged`, `tagOf` … are still in
+  `src/lib/db.ts` with their tests.
