@@ -1,6 +1,6 @@
 # FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
 
-Version: v1.16 (2026-12-18). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+Version: v1.17 (2026-12-18). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
 downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 added the TAT
 round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
 overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
@@ -81,9 +81,17 @@ flows (confirm, approve over limit with a reason, blocked), skipped lines after 
 Reopen, Split, the "Enter invoice by hand" form, the "already uploaded" notice, "Waiting for a
 lease" in Find invoices, "Controlled from" on the board, To pay / To receive / Approved with
 difference in Estimates for close, backend notification titles with "Claim not sent" / "Waiting
-for a lease", `ApiError.body` and months sent as YYYY-MM (`toYm`).
-It covers both repositories up to backend `fd2fa77` (`~/fleet-erp`, 2026-10-20 → 2026-12-18) and
-frontend `44d3b98` (`~/fleet-forecast-ui`, 2026-12-18). Uncommitted working-tree edits are not described.
+for a lease", `ApiError.body` and months sent as YYYY-MM (`toYm`); v1.17 adds the alignment
+backend e87ecfa (annual adjustment `ANNUAL_ADJUSTMENT` with the rate charged, §B5.6; one rate and
+label rule `labels.py`, §B5.13, §B5.18; Reserves orphans and move; rate delete in one write;
+charges from the start dates; no projection without status and `GET /forecast/missing-status`,
+§B4.3; unit type inference, §B4.10; samples with every column and installations TSN / CSN, §B8),
+backend 16f440f (Components follow Fleet and installations, `POST /db/components/sync`; other
+invoice names, taught names and line order; rate in force beside a rate difference, §B5.16),
+frontend cd88304 and b9afc5f (§B7.5, §B7.7, §B7.8), the live run of migrations 20261217000100 /
+20261217000200 (§B3.6) and the approved roadmap `PLAN_20261218_FULL.md` (§B12).
+It covers both repositories up to backend `16f440f` (`~/fleet-erp`, 2026-10-20 → 2026-12-18) and
+frontend `b9afc5f` (`~/fleet-forecast-ui`, 2026-12-18). Uncommitted working-tree edits are not described.
 
 How this document is built:
 - **Part A** is the approved data-platform schema v0.2 of 2026-12-07, kept word for word. It holds
@@ -375,7 +383,7 @@ Live Supabase migration + pushing: only after user approval.
 
 ---
 
-# PART B — The app as it is today (2026-12-17)
+# PART B — The app as it is today (2026-12-18)
 
 ## B1. Purpose, users, deployment
 
@@ -423,8 +431,11 @@ work is pushed and when migrations run on the live database. The live database h
 workbook, documents, erase and storage migrations. These later migrations must be run by the user:
 - `20261213000100_provisions.sql`: Unit_Movements, Lease_Provisions
 - `20261215000100_llp_catalog.sql`: LLP_Catalog, Thrust_Map
-- `20261217000100_event_costs.sql`: Event_Costs (added 2026-12-17, backend d33fa97; not run on
-  the live database yet — awaiting the user's approval)
+- `20261217000100_event_costs.sql`: Event_Costs (added 2026-12-17, backend d33fa97; run on the
+  live database on 2026-12-18)
+- `20261217000200_accounting_calendar.sql`: Accounting_Calendar, notification kinds
+  invoice_not_received / month_close_due (backend 8480c71; run on the live database on
+  2026-12-18)
 
 Until a migration has run, those tables read as empty, and saving to them returns a message that
 names the migration file: "<Sheet> needs a one-time database update: run
@@ -719,14 +730,14 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 
 | Sheet (table) | Key | Columns | Meaning / allowed values |
 |---|---|---|---|
-| Config (wb_config) | Setting | Setting, Value, Notes | One setting per row. `As_Of_Date`: the snapshot date. Blank means today; the engine uses its month end. `LLP_Prorate_By_Aircraft`: Yes/No, default off (§B4.6). `MR_Without_Utilisation`: Yes keeps MONTH-basis MR accruing in months without utilisation; default off. `Close_Working_Day` (backend 8480c71): the close of month M = working day N of month M+1 (Saturday / Sunday are not working days; no holidays), default 5, minimum 1 (§B5.17). `Close_Reminder_Working_Days` (8480c71): the month-close reminder starts this many working days before the close date, default 3. A value that is not a number ≥ 0 is ignored (default used). Since backend fd2fa77 (§B5.17): `Rent_Grace_Days` (default 5; rent is due the 1st of its month and reminded after these days), `Reserve_Due_Working_Day` (default 10, minimum 1; reserves of month M are due on this working day of M+1), `Claim_Reminder_Days` (default 0; "Claim not sent" this many days after the claim month ends), `Control_From` (YYYY-MM or any month `parse_month` reads; Invoice Controlling starts here — earlier months are never "awaiting invoice" nor reminded; blank = the first month an uploaded invoice covers, else the status month − 3). The three due-date keys can be overridden per lease in the Leases `Params` (§B3.4). No hover texts for these four keys in the frontend yet (§B7.6). |
-| Accounting_Calendar (wb_accounting_calendar) — migration 20261217000200 (not run on the live database yet; backend 8480c71) | Month | Month, Close_Date, Notes | Optional per-month close date. `Month` YYYY-MM (the first 10 characters are read, so a date also works); `Close_Date` a date. A row wins over `Close_Working_Day` for its month; rows with an unreadable Month or Close_Date are ignored. Group "status". No upload tab; typed in the workbook or, since frontend 30c95bc, in My Database → Config → "Accounting calendar" (§B7.4). |
+| Config (wb_config) | Setting | Setting, Value, Notes | One setting per row. `As_Of_Date`: the snapshot date. Blank means today; the engine uses its month end. `LLP_Prorate_By_Aircraft`: Yes/No, default off (§B4.6). `MR_Without_Utilisation`: Yes keeps MONTH-basis MR accruing in months without utilisation; default off. `Project_Without_Status` (backend e87ecfa): Yes / Y / True / 1 / On projects a unit × event with no status from 0 (the earlier rule); default: not projected and listed as missing status (§B4.3). `Invoice_Alias: <wording>` (backend 16f440f; one row per wording, Value = Event_ID, Notes "Invoice wording '<line text>' taught as <Event_ID>"): another name of an event on lessor invoices, written when a line is assigned to a rate (§B5.16 "Other names"). `Close_Working_Day` (backend 8480c71): the close of month M = working day N of month M+1 (Saturday / Sunday are not working days; no holidays), default 5, minimum 1 (§B5.17). `Close_Reminder_Working_Days` (8480c71): the month-close reminder starts this many working days before the close date, default 3. A value that is not a number ≥ 0 is ignored (default used). Since backend fd2fa77 (§B5.17): `Rent_Grace_Days` (default 5; rent is due the 1st of its month and reminded after these days), `Reserve_Due_Working_Day` (default 10, minimum 1; reserves of month M are due on this working day of M+1), `Claim_Reminder_Days` (default 0; "Claim not sent" this many days after the claim month ends), `Control_From` (YYYY-MM or any month `parse_month` reads; Invoice Controlling starts here — earlier months are never "awaiting invoice" nor reminded; blank = the first month an uploaded invoice covers, else the status month − 3). The three due-date keys can be overridden per lease in the Leases `Params` (§B3.4). No hover texts for these four keys in the frontend yet (§B7.6). |
+| Accounting_Calendar (wb_accounting_calendar) — migration 20261217000200 (backend 8480c71; run on the live database on 2026-12-18) | Month | Month, Close_Date, Notes | Optional per-month close date. `Month` YYYY-MM (the first 10 characters are read, so a date also works); `Close_Date` a date. A row wins over `Close_Working_Day` for its month; rows with an unreadable Month or Close_Date are ignored. Group "status". No upload tab; typed in the workbook or, since frontend 30c95bc, in My Database → Config → "Accounting calendar" (§B7.4). |
 | Unit_Types (wb_unit_types) | Unit_Kind, Unit_Type | Unit_Kind, Unit_Type, LLP_Driver, LLP_Link_To_Event, LLP_Soft_Threshold_Years, Notes | `LLP_Driver` FC / FH / NONE. `LLP_Link_To_Event` is chosen from that unit type's events, and together with `LLP_Soft_Threshold_Years` it soft-bundles LLPs with that event. |
 | Events (wb_events) | Unit_Kind, Unit_Type, Event_ID | Unit_Kind, Unit_Type, Event_ID, Event_Name, Driver, Hard_Limit, Soft_Threshold_Years, Workscope_Class, TAT_Days (+ read: Redelivery_Min_Remaining, legacy Redelivery_Min_Life_Years) | `Driver` FH / FC / CALENDAR_MONTHS / APU hours (`APUH`, `APU_HR`, `APU_HOURS`, `APU_HRS`), always a pick-list. `_Lists.Driver` replaces the built-in list. `Hard_Limit` is in the driver's unit. `TAT_Days`: turnaround time in days, from the start of the shop visit until the unit is back in service; blank (or negative) = none; rounded to whole days (§B4.9). No migration needed: the column lives in `data jsonb`. |
-| Event_Costs (wb_event_costs) — migration 20261217000100 (not run on the live database yet) | Unit_Kind, Unit_Type, Event_ID, Active_From_Year | Unit_Kind, Unit_Type, Event_ID, Cost, Currency, Cost_Year, Escalation_Pct, Active_From_Year, Notes | Cost of one shop visit per unit kind / type / event, with a yearly escalation. Group "status". For a visit in year Y the row with the largest `Active_From_Year` ≤ Y applies (older rows are the history; none active = no cost). Cost in Y = `Cost` × (1 + `Escalation_Pct`/100)^(Y − `Cost_Year`), exact, rounded half-up to the cent; `Cost_Year` blank = `Active_From_Year`. Blank `Unit_Type` = every type of that kind; an active row for the exact type wins. MR claims take the visit cost from Event_History, else the lease's Params `event_cost`, else this table (§B5.4, §B5.14). Numeric columns (§B3.1): Cost, Cost_Year, Escalation_Pct, Active_From_Year. Field details below the table. |
+| Event_Costs (wb_event_costs) — migration 20261217000100 (run on the live database on 2026-12-18) | Unit_Kind, Unit_Type, Event_ID, Active_From_Year | Unit_Kind, Unit_Type, Event_ID, Cost, Currency, Cost_Year, Escalation_Pct, Active_From_Year, Notes | Cost of one shop visit per unit kind / type / event, with a yearly escalation. Group "status". For a visit in year Y the row with the largest `Active_From_Year` ≤ Y applies (older rows are the history; none active = no cost). Cost in Y = `Cost` × (1 + `Escalation_Pct`/100)^(Y − `Cost_Year`), exact, rounded half-up to the cent; `Cost_Year` blank = `Active_From_Year`. Blank `Unit_Type` = every type of that kind; an active row for the exact type wins. MR claims take the visit cost from Event_History, else the lease's Params `event_cost`, else this table (§B5.4, §B5.14). Numeric columns (§B3.1): Cost, Cost_Year, Escalation_Pct, Active_From_Year. Field details below the table. |
 | Event_Links (wb_event_links) | Unit_Type, Source_Event, Target_Event | Unit_Type, Source_Event, Target_Event, Link_Type | `Link_Type` HARD (default) / SOFT. |
 | Fleet (wb_fleet) | Tail | Tail, Aircraft_Family, MSN, Manufacture_Date, Operator, Owner, Leased_Owned, Status, Delivery_Date, Redelivery_Date, Extension_Date, LHENG_ESN, RHENG_ESN, APU_SN, Rent_Type, Monthly_Rent_USD, Monthly_Rent_EUR, Lease_Category, Asset_Kind | One row per asset. `Asset_Kind` is Aircraft / Spare Engine / APU; any spelling is accepted (AIRCRAFT, ENGINE…). A spare engine / APU row uses `Tail` = its serial. `Status` ACTIVE / SPARE, for spares only. `Leased_Owned` Leased / Owned. `Rent_Type` is FIXED / POWER BY FH / POWER BY DAY / POWER BY FC; owned assets have none. `Lease_Category` is never an entity name. `Monthly_Rent_USD`, else `Monthly_Rent_EUR`, is the lease rent when the lease's `Monthly_Rent` is blank (forecast RENT lines §B5.8; Rent schedule and Overview header §B7.5; Period 1 written by the first rent step §B5.8.1). |
-| Components (wb_components) | Component_ID | Component_ID, Unit_Kind, Unit_Type, Installed_On_Tail, Position | Propellers, landing gear and spare units. `Position` SPARE means a spare. |
+| Components (wb_components) | Component_ID | Component_ID, Unit_Kind, Unit_Type, Installed_On_Tail, Position | Propellers, landing gear and spare units. `Position` SPARE means a spare. Since backend 16f440f (`sync_components`, §B6.3) the database keeps a row for every engine / APU serial named on a Fleet row (LHENG_ESN / RHENG_ESN / APU_SN) or a Unit_Movements row: a missing row is added (Unit_Kind ENGINE / APU, Unit_Type = the inferred type of §B4.10, else blank; Installed_On_Tail / Position from the Fleet record, LH / RH / APU); an existing row gets a blank Unit_Kind / Unit_Type filled, and Installed_On_Tail / Position set to the installation open today (Installed_Date ≤ today, Removed_Date blank or ≥ today; Position "LHENG" → "LH"), else to the Fleet record, when they differ. A typed Unit_Type is never changed; nothing is deleted. A blank Unit_Type of an installed engine / APU is inferred by the forecast (§B4.10). |
 | Utilization (wb_utilization) | Unit_ID | Unit_ID, Unit_Kind, Annual_FH, Annual_FC, FH_FC_Ratio, Annual_Evolution_Pct, Min_Annual_FH, Max_Annual_FH, AOG_Lead_In_Months, Annual_APU_Hours, APU_Hours_Per_FH, Jan…Dec | Forward utilisation assumptions. The month columns hold the seasonal split. |
 | LLP_Registry (wb_llp_registry) | Unit_ID, LLP_PN, LLP_SN | Unit_ID, Unit_Kind, LLP_PN, LLP_SN, Description, Counter, Limit_Cycles, ToGo, SLSV, Expected_Date | Installed LLPs per engine / APU. `SLSV` = cycles used (CSN). `Limit_Cycles` blank means the limit comes from the LLP catalogue. |
 | LLP_Catalog (wb_llp_catalog) — migration 20261215000100 | Engine_Type, LLP_PN, Thrust | Engine_Type, LLP_PN, Thrust, Description, Life_Limit_Cycles, Catalog_Price, Currency, Price_Year, Price_History, Manufacturer, Notes | Manufacturer limits and prices. `Thrust` is normalised (27K, 33K, 24.5K); blank means any thrust. `Price_History` is JSON `{"2025": 500000, "2026": 520000}`. `Price_Year` / `Catalog_Price` hold the latest year. |
@@ -756,7 +767,7 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 | Historic_Utilization (wb_historic_utilization) | Tail, Year, Month | Tail, Month, Year, FHs, FCs, Unit_Kind, Period_From, Period_To, TSN, CSN | Actual FH/FC per month. `Tail` = aircraft tail or unit serial. TSN/CSN are at the end of the reported period. |
 | Event_History (wb_event_history) | Unit_ID, Event_ID, Event_Date | Unit_ID, Event_ID, Event_Date, TSN_At_Event, CSN_At_Event, Workscope, Shop, Cost, Currency, Notes | Past shop visits. `Cost` is the actual cost, used for lesser-of-cost and LLP claims. |
 | Derate (wb_derate) | Unit_ID, Year, Month | Unit_ID, Year, Month, Derate_Pct, Assumed_Derate_Pct | Engine derate % per month (actual, or assumed). |
-| Unit_Movements (wb_unit_movements) — migration 20261213000100 | Unit_ID, Installed_Date | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes, Part_No, Installed_TSN, Installed_CSN, Removed_TSN, Removed_CSN | On-wing periods of engines / APUs. `Position` is LH / RH / APU (1/L/Left → LH, 2/R/Right → RH). A blank `Removed_Date` means still on wing. Edited on the Lease Manager Engines & APU tab and written by "Replace engine / APU" (§B7.5). `Installed_TSN` / `Installed_CSN` (existing columns, numbers) = the unit's TSN / CSN when it was installed: read by the technical engine's cycles per aircraft type (`cycles_by_application`, with `Removed_CSN`) and, since frontend 1077b95, written by the Engines & APU form and by "Replace engine / APU" (blank = null). The installations upload (`POST /db/movements/read`) does not read them yet (§B8, §B12). |
+| Unit_Movements (wb_unit_movements) — migration 20261213000100 | Unit_ID, Installed_Date | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes, Part_No, Installed_TSN, Installed_CSN, Removed_TSN, Removed_CSN | On-wing periods of engines / APUs. `Position` is LH / RH / APU (1/L/Left → LH, 2/R/Right → RH). A blank `Removed_Date` means still on wing. Edited on the Lease Manager Engines & APU tab and written by "Replace engine / APU" (§B7.5). `Installed_TSN` / `Installed_CSN` (existing columns, numbers) = the unit's TSN / CSN when it was installed: read by the technical engine's cycles per aircraft type (`cycles_by_application`, with `Removed_CSN`) and, since frontend 1077b95, written by the Engines & APU form and by "Replace engine / APU" (blank = null). Since backend e87ecfa the installations upload (`POST /db/movements/read`) reads them too, with `Removed_TSN` / `Removed_CSN` (§B8). Since backend 16f440f every save of a Unit_Movements row (row insert / update, `POST /db/movements/save`) also aligns Components (§B3.2 Components). |
 
 ### B3.4 Contract sheets
 
@@ -842,8 +853,8 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 | 20261207000500_storage.sql | private bucket `fleet-docs` and its per-tenant policies |
 | 20261213000100_provisions.sql | wb_lease_provisions, wb_unit_movements; replaces `erase_tenant()` to include them |
 | 20261215000100_llp_catalog.sql | wb_llp_catalog, wb_thrust_map; replaces `erase_tenant()` to include them |
-| 20261217000100_event_costs.sql | wb_event_costs; replaces `erase_tenant()` to include it (backend d33fa97; not run on the live database yet) |
-| 20261217000200_accounting_calendar.sql | wb_accounting_calendar; widens `notifications_kind_check` with invoice_not_received and month_close_due; replaces `erase_tenant()` to include the table (backend 8480c71; not run on the live database yet) |
+| 20261217000100_event_costs.sql | wb_event_costs; replaces `erase_tenant()` to include it (backend d33fa97; run on the live database on 2026-12-18) |
+| 20261217000200_accounting_calendar.sql | wb_accounting_calendar; widens `notifications_kind_check` with invoice_not_received and month_close_due; replaces `erase_tenant()` to include the table (backend 8480c71; run on the live database on 2026-12-18) |
 
 **`20261217000100_event_costs.sql`** (idempotent: `if not exists` / `drop … if exists` / `create
 or replace`; safe to run again):
@@ -875,8 +886,8 @@ or replace`; safe to run again):
   saving to it says to run it" (its row sits above the `20261207000500_storage.sql` row there,
   out of date order).
 
-**`20261217000200_accounting_calendar.sql`** (backend 8480c71; idempotent, safe to run again; not
-run on the live database yet; `schema.LATER_TABLES` maps Accounting_Calendar to it, so until it
+**`20261217000200_accounting_calendar.sql`** (backend 8480c71; idempotent, safe to run again; run
+on the live database on 2026-12-18, see below; `schema.LATER_TABLES` maps Accounting_Calendar to it, so until it
 runs the sheet reads as empty and saving to it says to run it):
 - `public.wb_accounting_calendar`: `tenant_id uuid not null references public.tenants(id) on
   delete cascade`, `k_month text not null default ''`, `row_no integer not null default 0`, `data
@@ -899,6 +910,13 @@ runs the sheet reads as empty and saving to it says to run it):
   row, out of date order, like the Event_Costs row.
 - `tests/store/test_migrations.py` now accepts a notification kind found either in the
   `notifications` create statement or in a later `add constraint notifications_kind_check`.
+
+**Live database, 2026-12-18.** `20261217000100_event_costs.sql` and
+`20261217000200_accounting_calendar.sql` were run on the live database on 2026-12-18 (with the
+user's approval) and checked afterwards: both tables (`wb_event_costs`, `wb_accounting_calendar`)
+exist with their 8 row-level policies, `notifications_kind_check` accepts every kind including
+`invoice_not_received` and `month_close_due`, and `erase_tenant()` deletes from both tables. Event
+costs and the accounting calendar therefore save and load on the live database.
 
 ### B3.7 Params JSON (Lease_Events and Lease_Provisions)
 
@@ -989,6 +1007,23 @@ runs the sheet reads as empty and saving to it says to run it):
   - It cascades HARD links only.
   - The per-unit Unit_Status value beats the Events value. Legacy `Redelivery_Min_Life_Years` is
     still read.
+- **No status, no projection** (backend e87ecfa, alignment item 2; `has_status`,
+  `project_without_status`). A unit × event has a status when its Unit_Status row has a
+  `Last_SV_Date` or any counter (SLSV FH / FC / months / APU h, FC counter; TSN, CSN, CSN_At_LSV,
+  TSN_At_LSV), or an Event_History row exists for it (`consistency.event_history`). Without one
+  the event is flagged `no_status`: it is never projected — no counting, no shop visit, no reset,
+  no HARD / SOFT link from or to it, no redelivery check — for every unit kind (airframe 24MT /
+  36MT / 48MT included). It is listed in `Projection.missing_status`
+  `{unit_id, tail (else "SPARE"), kind, unit_type, event_id, event_name, text}` with text
+  "<unit>: no status for <Event_ID> (no Unit_Status, Event_History or last shop visit date) — not
+  projected."; its Unit Status row gets `Final_SLSV` null and `Status` "missing", its unit series
+  `no_status: true`. Config `Project_Without_Status` = Yes / Y / True / 1 / On keeps the earlier
+  rule (projected from 0, `missing_status` []). The finance side's `has_status` (§B5.15) counts a
+  `Last_SV_Date` too since e87ecfa. Test `test_no_status_no_projection_and_listed` (TS-NOS,
+  AIRFRAME 24MT / 36MT / 48MT CALENDAR_MONTHS, no Unit_Status): no events, missing 24MT / 36MT /
+  48MT with "not projected"; a 24MT row SLSV_Months 20 → only 24MT projected; a 36MT row with only
+  Last_SV_Date 1 Jun 2025 → 36MT not missing; an Event_History 48MT row → not missing; Config Yes →
+  all three projected, missing [].
 - **Units projected:**
   - Airframe, LH/RH engines and APU from Fleet.
   - Installed propellers and landing gear from Components (landing gear belongs to the tail).
@@ -1003,6 +1038,8 @@ runs the sheet reads as empty and saving to it says to run it):
 - **Powerplant units:** the next date, next event and reason per engine / APU.
 - **LLP projected date:** the soonest projected replacement among all `LLP_<sn>` events, including
   bundles.
+- **Missing status** (e87ecfa): `Projection.missing_status` (§B4.3), served by
+  `GET /forecast/missing-status`.
 
 ### B4.5 Interpolation (shared helpers)
 - `interp_1d` interpolates linearly. `step_1d` uses from–to bands, without interpolation.
@@ -1146,6 +1183,26 @@ its other findings are listed in §B11.
   (`Return_Date`, else the due date).
 - **Screens.** "Back in service" column in event tables and in the Event Log export (§B7.2).
 
+### B4.10 Unit type of an engine / APU without one (`infer_unit_types`, backend e87ecfa, alignment item 10)
+`infer_unit_types(ds)` → {serial: {type, kind, source, family}} for each Fleet LHENG_ESN /
+RHENG_ESN (ENGINE) and APU_SN (APU) with no Components Unit_Type (blank / "nan" / "none"). A
+unit with a type is never changed. Never raises. In this order:
+1. **Thrust_Map** (engines only): the Engine_Type values of the Thrust_Map rows whose
+   Aircraft_Type equals the aircraft's `Aircraft_Family` (upper case; else one that contains it or
+   is contained in it), each matched to an Events Unit_Type of kind ENGINE — same text; else the
+   longest Events type that starts the Engine_Type or starts with it; else the one Events type
+   sharing the longest leading text (≥ 3 characters, no tie; V2527-A5 → V2500). Exactly one
+   matched type → `source` "thrust_map".
+2. **Aircraft family**: the types of the units of that kind with a known type on aircraft of the
+   same family; exactly one → `source` "aircraft_family".
+3. else type "" (`source` "").
+Used by `technical.run` (the unit's type for the projection), the finance `unit_info` (a blank
+Components type keeps the earlier type found) and the Cash Flows missing-status texts (§B5.15
+`no_unit_type`, `not_in_events`). Tests: TS-TYP (A320ceo, V71003 / V71005 without a type; Events
+V2500 and CFM56; Thrust_Map A320ceo → V2527-A5) → V2500 from thrust_map, PRSV projected on both;
+no Thrust_Map and another A320ceo engine V72001 of type V2500 → `{type V2500, kind ENGINE, source
+aircraft_family, family A320ceo}`.
+
 ## B5. Finance engine rules (`financial/engine.py`, `provisions.py`, `rates_view.py`)
 
 ### B5.1 General rules
@@ -1160,13 +1217,14 @@ its other findings are listed in §B11.
   - `line_type` (engine `LINE_TYPE`, what an invoice line is matched on): RENT / RENT_REDUCTION →
     Rent, MR_ACCRUAL → MR, GAP → MR, MR_PAYMENT → Payment, MR_CLAIM → Claim, MR_REIMBURSEMENT →
     Reimbursement, LESSOR_CONTRIBUTION → Contribution, MR_BALANCE → Balance, ADJ_DEBIT /
-    ADJ_CREDIT → Adjustment, EOL_COMP → EOL, EVENT_COST → "Event cost" (GAP and EVENT_COST added
+    ADJ_CREDIT / ANNUAL_ADJUSTMENT (e87ecfa) → Adjustment, EOL_COMP → EOL, EVENT_COST → "Event cost" (GAP and EVENT_COST added
     in e82fdb1).
   - **Detailed runs** (`opts.detail`, used by the per-asset cash flow, §B5.15) add the columns
-    `DETAIL_COLUMNS` = flags, in_shop_days, visit_id, estimate_amount, cf_source, quantity_unit.
+    `DETAIL_COLUMNS` = flags, in_shop_days, visit_id, estimate_amount, cf_source, quantity_unit,
+    claim_basis (fd2fa77).
     The classic run keeps LINE_COLUMNS only.
 - **Order of lines within a month** (`_TYPE_ORDER`): RENT 0, RENT_REDUCTION 0.5, MR_ACCRUAL 1,
-  GAP 1.5, ADJ_DEBIT / ADJ_CREDIT 2, EVENT_COST 2.5, LESSOR_CONTRIBUTION 2.9, MR_CLAIM 3,
+  GAP 1.5, ADJ_DEBIT / ADJ_CREDIT / ANNUAL_ADJUSTMENT 2, EVENT_COST 2.5, LESSOR_CONTRIBUTION 2.9, MR_CLAIM 3,
   MR_REIMBURSEMENT / MR_PAYMENT 3.5, MR_BALANCE 4, EOL_COMP 5.
 - **`run_full(ds, proj, use_ledger=True, opts=None)`** (e82fdb1). `opts` None = the classic run
   (`/finance/cashflows`, Reserves, reconciliation). Options, used only by the per-asset runs:
@@ -1251,7 +1309,10 @@ its other findings are listed in §B11.
   - The latest usable row with `Effective_From ≤ date` sets the base. Escalation continues from
     Effective_From.
   - A rate-only row on a table event is used only while the event has ANNUAL_TRUE_UP; it expires at
-    the next adjustment date (provisional).
+    the next adjustment date (`_next_adjustment`: the first Adjustment_Date + n years after its
+    Effective_From). Since backend e87ecfa such a row is "provisional" also without an
+    Adjustment_Date (before: only with one), and the month's rate is the row's **Rate as entered**
+    (the RATE CHARGED, not escalated: held flat until the next adjustment date, §B5.6).
   - A row that holds Rate + Rate_Table_ID with Notes "Applied rate" is split by the loader into an
     applied-rate row and a table row.
   - **How a dated (amended) rate escalates** (`financial/engine.py` `_rh_at` / `_rh_rate`,
@@ -1301,8 +1362,19 @@ its other findings are listed in §B11.
     = 200; Nov 2026 180 as reported; no `ratio_undefined` flag or ratio note on its lines, one INFO
     issue; with APU_SV APUH limit 6,000, TAT 30 and SLSV_APUH 5,600 the technical projection puts
     the visit on 2027-01-31 (400 h at 200 a month).
-  - It starts at `Rate_Start_Date` and only in months with utilisation. MONTH basis also accrues
-    without utilisation when Config `MR_Without_Utilisation` = Yes.
+  - **Start** (`_charge_from`, backend e87ecfa, alignment item 4): the first day charged is the
+    rate's `Rate_Start_Date`, else the earliest Rate_History `Effective_From` of the reserve
+    (`_rh_rows` for lease, event, unit), else delivery. No accrual in months before it; when it
+    falls inside a month, only the days from it are charged: `frac = (end_day − start.day + 1) ÷
+    days_in_month` with `end_day = slice start day − 1 + round(frac × days_in_month)` (0 → no line).
+    Before e87ecfa only `Rate_Start_Date` counted, from the start of its month. The MR start is not
+    tied to the rent start: lease months before Period 1's `Period_Start` belong to Period 1 for
+    the rates (`_period_at` / `_slices`: Period 1's slices run from Delivery_Date). Test
+    `test_rent_from_period_one_start_and_rates_not_tied_to_it` (Period 1 from 1 Mar 2026, FLAT FH
+    100, Rate_Start_Date 16 Jan 2026, 240 FH in January): first RENT March 2026; first MR_ACCRUAL
+    January 2026 = 240 × 16/31 × 100 = 12,387.10, then February 2026.
+  - Accrual only in months with utilisation. MONTH basis also accrues without utilisation when
+    Config `MR_Without_Utilisation` = Yes.
 - **Units** (`_units_for(lev, lease, proj, issues, ctx)`, in this order):
   - A row with `Unit_ID` → that unit only. A non-aircraft lease → its Asset_ID. A combined rate
     (Params covers) → the aircraft (below).
@@ -1462,8 +1534,9 @@ its other findings are listed in §B11.
     (`cf_source` actual_visit, invoiced when the row came from an approved invoice).
     Reimbursement with a matching Claim reference → MR_REIMBURSEMENT "matches claim — cash only";
     without one → INFO "… Reimbursement without a matching Claim — treated as Claim +
-    Reimbursement." and an MR_CLAIM. Adjustment → ADJ_DEBIT (≥ 0) / ADJ_CREDIT (< 0); a computed
-    ANNUAL_TRUE_UP adjustment of that month is then replaced (INFO).
+    Reimbursement." and an MR_CLAIM. Adjustment → ADJ_DEBIT (≥ 0) / ADJ_CREDIT (< 0) (MR_Ledger
+    adjustments keep these two types); a computed ANNUAL_ADJUSTMENT of that month is then
+    replaced (INFO).
   - Computed claims at recorded / projected visits stay unless the ledger holds a claim for that
     visit (rule above). Months without ledger rows keep the computed estimate; there is no
     "ledger gap" warning any more, and a ledger Accrual no longer makes the ledger the whole
@@ -1549,16 +1622,66 @@ its other findings are listed in §B11.
     projected); cost <x>, from <its own share x | engine LLP reserve x>".
 - **Warnings:** no price or limit for a part; catalogue currency ≠ rate currency.
 
-### B5.6 ANNUAL_TRUE_UP
-- Reconciliation dates are `Adjustment_Date + n years`. A stub last year is reconciled in the last
-  month.
-- **Provisional rate** for a year = the matrix at the previous year's actual ratio (+ derate). The
-  first year uses:
-  1. the 12 historical months before it;
-  2. else `initial_ratio` / `initial_derate`;
-  3. else the first month's ratio.
-- **Adjustment:** `ADJ = Σ (R_actual × escalation factor − billed rate) × units`. It is posted as
-  ADJ_DEBIT (> 0) or ADJ_CREDIT (< 0) at the reconciliation date.
+### B5.6 ANNUAL_TRUE_UP — the annual adjustment (`methods/annual_true_up.py`; rewritten in backend e87ecfa, alignment item 8)
+A matrix rate (RATIO_CURVE / RATIO_DERATE_*) whose adjustment is "Annually": Lease_Events
+`Adjustment_Method = ANNUAL_TRUE_UP` (written by `POST /db/rates/{lease}/setting` mode
+`annual_reconciliation`; mode `monthly` clears it). Monthly mode (no Adjustment_Method) is
+unchanged: each month's rate is the matrix interpolated at that month's ratio, escalated.
+- **Adjustment dates** Rₙ = `Adjustment_Date + n years` (n ≥ 0). **Blank Adjustment_Date**
+  (e87ecfa; before: WARNING "Adjustment_Method needs an Adjustment_Date — ignored." and no
+  adjustment): the loader sets 1 January of (the Rate_Start_Date year, else 2000) + 1, so the
+  adjustment is made at each year end and posted in January for the year before, with INFO
+  "<where>: no Adjustment_Date — the annual adjustment is made at each year end (posted in
+  January for the year before).". [code note: the method registry still declares
+  `adjustment_date` required=True with help "Lease_Events Adjustment_Date; repeats every year."]
+- **Contract year** Yₙ = the lease months on / after Rₙ₋₁'s month and before Rₙ's month (lease
+  months before the first year join the first year); months after the last Rₙ form a stub year
+  posted in the last lease month. Only months charged (from `_charge_from`, §B5.4) and with
+  utilisation take part.
+- **Rate charged each month** (MR = rate charged × FH, or the basis):
+  1. a Rate_History rate-only row (no Rate_Table_ID) with Effective_From ≤ the month: its Rate as
+     entered, held flat (not escalated) until the next adjustment date after its Effective_From
+     (then it expires);
+  2. else the provisional rate × the month's escalation factor: provisional = the matrix at the
+     previous year's actual ratio (+ derate) — i.e. the previous year's **adjusted rate**,
+     escalated to this year. The first year uses the 12 historical months before it, else Params
+     `initial_ratio` / `initial_derate`, else the first month's ratio.
+  The accrual note reads "<method> per <basis> (rate charged, adjusted annually)" (before e87ecfa
+  "… (provisional)").
+- **Year ratio** = Σ FH ÷ Σ FC of the year's months; derate = the simple mean. Σ FC = 0 → no
+  adjustment, the previous ratio carries forward.
+- **Adjustment** = `round2(Σ_m (R_adj × factor_m − charged_m) × units_m)` with R_adj = the matrix at
+  the year ratio. One line **`ANNUAL_ADJUSTMENT`** (Line_Type Adjustment, Cash Flows word "Annual
+  adjustment") in Rₙ's month: > 0 debit to the lessee, < 0 credit; 0 → no line. `units` = Σ units,
+  `rate` = adjusted rate − rate charged of the year's last month (per unit), `ratio` / `derate` =
+  the year's, `source` = the last month's, extra keys `adjusted_rate`, `charged_rate`; note
+  "Annual adjustment YYYY-MM..YYYY-MM: FH/FC r → adjusted rate a vs rate charged c × q — debit to
+  the lessee | credit to the lessee" (r, a, c with 2 dp, q with thousands separators). It moves
+  the reserve balance (`balance_after`). Projected years are adjusted the same way on projected
+  utilisation. It replaces the earlier ADJ_DEBIT / ADJ_CREDIT of this method (before e87ecfa:
+  type by sign, `rate` = R_act − R_prov, note "Annual true-up …: actual x vs provisional y per
+  unit"); the earlier true-up tests give the same amounts.
+- **Next year's rate charged** = this year's adjusted rate × the next year's escalation, unless a
+  newer Rate_History row exists.
+- **Worked example** (`tests/finance/test_alignment_20261218.py`, fictional): lease L-ADJ
+  (TS-ADJ, delivery 1 Jan 2025 – 31 Dec 2028), PRSV on E-901 RATIO_CURVE FH, matrix T-ADJ 1.0 →
+  300.00, 2.0 → 260.00, 3.0 → 240.00, 3.5 % every 1 January from 2026, no Adjustment_Date;
+  Rate_History 251.00 from 1 Jan 2026; 2026 flying Jan–Oct 240 FH / 120 FC, Nov–Dec 200 FH /
+  100 FC; Utilization 3,000 FH / 1,000 FC a year; As_Of 31 Dec 2026.
+  - No MR before January 2026; 2026 accruals at 251.00: 60,240.00 × 10 and 50,200.00 × 2.
+  - 2026: Σ FH 2,800 / Σ FC 1,400 → ratio 2.00 → 260.00 × 1.035 = 269.10 → (269.10 − 251.00) ×
+    2,800 = **50,680.00** debit in January 2027 (`units` 2,800, `rate` 18.10, note contains
+    "adjusted rate 269.10 vs rate charged 251.00" and "debit"); Jan 2027 balance = Dec 2026
+    balance + Jan accrual + 50,680.00.
+  - 2027 rate charged = 269.10 × 1.035 = **278.5185**.
+  - 2027 projected: 3,000 FH / 1,000 FC → ratio 3.0 → 240.00 × 1.035² = 257.0940 vs 278.5185 →
+    (257.0940 − 278.5185) × 3,000 = **−64,273.50** credit in January 2028, source PROJECTED.
+  - Charged 280.00 with a 2027 row 275.00: −30,520.00 credit ((269.10 − 280.00) × 2,800), March
+    2027 rate 275.00 (the newer row wins).
+  - Adjustment_Date 1 Jul 2026: first year Jan–Jun 2026 (6 × 240 FH / 6 × 120 FC) →
+    (269.10 − 251.00) × 1,440 = 26,064.00 in July 2026.
+  - Monthly mode (no Adjustment_Method, no Rate_History): 2026 rate 269.10 every month, no
+    ANNUAL_ADJUSTMENT line.
 - **Applied rates.** In the database they are Rate_History rows with Notes "Applied rate". "Rates
   applied per year" shows them.
 
@@ -1568,6 +1691,9 @@ its other findings are listed in §B11.
   redelivery date.
 - `EOL = used × rate`, once, at final redelivery.
 - MIRROR pays both ways. ONE_WAY floors at 0.
+- An event the projection marks `no_status` (§B4.3, backend e87ecfa): no EOL, WARNING "Lease <id>
+  EOL <eid> <uid>: no status for this event (no Unit_Status, Event_History or last shop visit
+  date) — EOL not computed.".
 
 ### B5.8 Rent and provisions
 - **Rent** per period: `Monthly_Rent × escalation`, prorated by days in the boundary months
@@ -1598,6 +1724,10 @@ its other findings are listed in §B11.
     Period_Start; one RENT line `amount = round2(rate × fraction)`, `units` = fraction, currency =
     the period's Currency, else the lease's; `period_no`; note "prorated part month" when the
     fraction < 1. A month split between two periods gets one RENT line per period.
+  - **Rent charged from** (alignment item 4): no RENT before Period 1's `Period_Start` (the
+    Lease Manager "Rent charged from"; the implicit period: Delivery_Date). Since backend e87ecfa
+    the lease months before it still belong to Period 1 for the rates (§B5.4 Start), so MR is not
+    tied to the rent start.
   - Test `test_rent_steps_from_lease_periods`: lease 1 Jan – 31 Dec 2025, header rent 200,000;
     Period 1 1 Jan – 31 May 2025 200,000 USD, Period 2 1 Jun – 31 Dec 2025 180,000 USD → May RENT
     200,000, June RENT 180,000, exactly 12 RENT lines.
@@ -1746,8 +1876,8 @@ Rate_History move on a removal.]
 | MR example 3 | Same, visit 2026-02-28 (after redelivery) | No claim, final balance 180,000.00 |
 | Rent escalation / owned | 10,000/month, +5 % from 2026-01-01 | 15 rent lines, 10,000.00 → 10,500.00; the owned lease has none |
 | EOL | Delivery condition 2,000 FC, FLAT 90, +3 %/yr from 2023 | 5,500 used, MIRROR or ONE_WAY → 365,171.33. 1,200 used, MIRROR → −83,467.73; ONE_WAY → 0.00. RATIO_CURVE (1.0→100, 2.0→80) → 348,941.50, or 324,596.74 at 2.6 FH/FC. |
-| True-up example 1 | Curve 1.0→320, 1.5→280, 2.0→250; FH basis | 2025 accrual 82,200.00/month. ADJ_CREDIT −43,200.00 on 2026-01-01. 2026 provisional rate 262.00. |
-| True-up example 2 | With +2 % from 2025-07-01 | ADJ_DEBIT 163,620.00 on 2026-01-01 |
+| True-up example 1 | Curve 1.0→320, 1.5→280, 2.0→250; FH basis | 2025 accrual 82,200.00/month. ANNUAL_ADJUSTMENT −43,200.00 (credit) on 2026-01-01 (ADJ_CREDIT before e87ecfa). 2026 provisional rate 262.00. |
+| True-up example 2 | With +2 % from 2025-07-01 | ANNUAL_ADJUSTMENT 163,620.00 (debit) on 2026-01-01 (ADJ_DEBIT before e87ecfa) |
 | Lease periods 1 | Two periods meeting in March 2027 | March: 128,108.47 (P1) + 139,838.71 (P2) = 267,947.18 |
 | Lease periods 2 | MR 18.00 → 20.00 from 2027-03-15; opening balance 52,400 | March accruals 1,323.79 + 1,700.00 (70 + 85 FC). Rate 18.91125. Balance 55,423.79. |
 | Lease periods 3 (implicit period) | 285,000, +2 % from 2024-11-01 | Nov 2026 302,444.28; Oct 2030 258,835.72 (prorated) |
@@ -1756,7 +1886,8 @@ Rate_History move on a removal.]
 | Rent-step routes (`test_rent_steps_keep_history_and_shift_periods`) | 2020–2030, 200,000; steps 1 Mar 2027 180,000 and 1 Jan 2029 210,000 | Periods to 28 Feb 2027 / to 31 Dec 2028 / to 31 Dec 2030; same-day step → 185,000 in place; removing step 2 → 200,000 to 31 Dec 2028 (§B5.8.1) |
 | Rate card year from its escalation date (`test_rate_card_year_shows_the_rate_from_its_escalation_date`) | LG FLAT FH 6,000 from 1 Jul 2026, +3.5 % Annual, no Escalation_Date | 2026 6,000 (from 1 Jan 2026); 2027 6,210 (from 1 Jul 2027); 2028 6,427.35 (§B5.13) |
 | Rate history 1 | FLAT history then escalation | 38.00 → 39.20 → 40.00 → 41.20 (Feb 2027 accrual 6,180.00) → 42.436 → 43.70908 (Feb 2029, 5,245.09, period 2) |
-| Rate history 3 | Billed provisional 275.00 + true-up | 2025 accruals 82,500.00 × 12 = 990,000.00; ADJ_CREDIT −46,800.00 |
+| Rate history 3 | Billed provisional 275.00 + true-up | 2025 accruals 82,500.00 × 12 = 990,000.00; ANNUAL_ADJUSTMENT −46,800.00 (ADJ_CREDIT before e87ecfa) |
+| Annual adjustment (`test_annual_adjustment_worked_example`) | Rate charged 251.00, matrix 2.0 → 260.00, +3.5 % | 50,680.00 Jan 2027; 2027 rate 278.5185; −64,273.50 Jan 2028 (§B5.6) |
 | Combined rate | LANDING GEAR covers NOSE_LG, MLG_LH, MLG_RH, MONTH 10,000 | Claims −60,000 (Jun) and −40,000 (Oct). A visit on another tail and a PRSV are ignored. |
 | Rate currency | MONTH 1,000, Currency "eur" | 3 accruals in EUR |
 | Per-engine rate | All engines 100 + E1 300, 3 months | E1 900, E2 300 |
@@ -1859,6 +1990,34 @@ One card per Lease_Events row of the lease. Per card:
   `until_year` 2028 → rates 2026 = 6,000, 2027 = 6,210, 2028 = 6,427.35; `rate_from` 2026 =
   "2026-01-01", 2027 = "2027-07-01".
 - The card's "Current" year on screen is the last year whose `rate_from` ≤ today (§B7.5).
+- **One rate, one label** (backend e87ecfa, alignment items 6, 8, 12). `rates_view(lease_id,
+  leases, lease_events, rate_tables, rate_history, until_year=None, fleet=None, components=None,
+  events=None)`; each card adds:
+  - `label` = `labels.label_for_row(row, lease, the lease's Lease_Events, Fleet, Components,
+    Events)` (§B5.18), the same text as Reserves, Cash Flows and Invoice Controlling;
+  - `adjustment` = `{method, date, mode}` with `mode` "annual" (Adjustment_Method ANNUAL_TRUE_UP)
+    or "monthly";
+  - `rate_charged_now` (annual only: the Rate rows of `applied` with Effective_From ≤ today, the
+    last one's rate; else null), `charged_by_year` {year: the last applied rate with
+    Effective_From ≤ `at_of(y)` in year y} (annual only), `charged_source` "applied" when
+    `rate_charged_now` is set, else null.
+- **Overlay from the forecast** (`charged_from_lines(card, lines, today=None, own_units=None)`,
+  called by `GET /db/rates/{lease}` on the session's finance lines when the database is what the
+  session shows): the lease's MR_ACCRUAL lines of the card's event (the card's unit; an all-units
+  card leaves out `own_units` = units with their own card of that event). Per unit: `running` =
+  `{unit_id, month YYYY-MM, rate, ratio, derate, source, note}` of the latest month ≤ the first of
+  this month; `history` = per unit and past year `{unit_id, year, rate (the year's last), min,
+  max}` (2 dp); `charged_by_unit_year` {unit: {year: the rate of the last month ≤ the year's
+  `rate_from` month inside that year, else the year's first month}} (2 dp). `rate_charged_now` =
+  the running rate when every unit has the same (rounded 2 dp; `charged_source` "forecast");
+  `charged_by_year` = the years whose units all agree. Current year = the rate charged now; later
+  years = the projected rates charged.
+- **Consistency test** `test_consistency_rate_charged_and_label_everywhere` (L-ADJ of §B5.6, today
+  15 Dec 2026): card `adjustment.mode` "annual", `rate_charged_now` 251.00, `charged_by_year`
+  2026 = 251.00, 2027 = 278.52; Cash Flows MR_ACCRUAL of Dec 2026 on E-901 rate 251.00, label
+  "PRSV · LH E-901" = the card label = `label_for_row` (Reserves); Cash Flows ANNUAL_ADJUSTMENT
+  amounts [50,680.00, −64,273.50]; Invoice Controlling candidate `rate_in_force` 251.00 for
+  2026-12.
 
 ### B5.14 Event costs (`financial/event_costs.py`, sheet Event_Costs, backend d33fa97)
 Fields: §B3.2. The module never raises: a missing / empty sheet or bad rows give no cost.
@@ -2025,10 +2184,16 @@ never change.
 - Lines of the asset: every line of a lease whose Asset_ID is one of the units, plus non-rent
   lines whose unit is one of them (an engine on a leased aircraft shows its reserves from the
   aircraft lease, never the aircraft rent).
-- `rate_label`: rent lines "Rent"; an event on the airframe / no unit → the Event_ID; an ENGINE
-  unit → "<Event_ID> ESN <unit>"; any other unit → "<Event_ID> S/N <unit>" (examples "PRSV ESN
-  900111", "LLP ESN 900111", "6Y"). `serial`: an aircraft → its MSN (else the tail); else the
-  unit id. Rent lines show `unit_id` = the lease's Asset_ID.
+- `rate_label` (since backend e87ecfa the one label rule of `financial/labels.py`, §B5.18; before
+  it an ENGINE unit gave "<Event_ID> ESN <unit>" and any other unit "<Event_ID> S/N <unit>"): rent
+  lines "Rent"; an event on the airframe / no unit → the Event_ID; a unit → `_Fleet.label(uid,
+  eid, lease)`: an engine / APU lease, or a lease with a Lease_Events row of that event for the
+  unit → "<Event_ID> · <position> <unit>"; a unit charged by an all-units row (blank Unit_ID, not
+  a combined rate) → "<Event_ID> · <position> <unit>" + " (other units)" when another row of the
+  event has its own Unit_ID (examples "PRSV · LH 900111", "LLP · LH 900111", "APU_SV · APU 7001",
+  "LLP · RH E-902 (other units)", "6Y"). `serial`: an aircraft → its MSN (else the tail); else the
+  unit id. Rent lines show `unit_id` = the lease's Asset_ID. The frontend tests of frontend
+  44d3b98 (§B7.7, §B7.8) still mock the earlier wording.
 
 **Inclusion** (spec §4). Events of a unit: the projection's unit series (`LLP_*` grouped as
 `LLP`), Events rows of the unit's Unit_Type (kind matching or blank), events of its visits, its
@@ -2037,7 +2202,8 @@ applies (a Lease_Events row of a lease on the unit or its tail: a combined rate 
 the event with the unit's own row or a blank Unit_ID) or a cost exists (LLP prices; a lease
 `event_cost`; an Event_Costs row of its kind / type / event with a Cost). Current status
 (`has_status`): a Unit_Status row of (unit, event) with any of SLSV_FH, SLSV_FC, SLSV_Months,
-SLSV_APUH, TSN, CSN, CSN_At_LSV, TSN_At_LSV, or any Event_History row of (unit, event); `LLP` =
+SLSV_APUH, TSN, CSN, CSN_At_LSV, TSN_At_LSV or (since e87ecfa) a dated Last_SV_Date, or any
+Event_History row of (unit, event); `LLP` =
 the unit is in LLP_Registry.
 - a unit with events but no status and nothing known → `skipped` `{unit_id, event_id: null,
   reason: "no status, no rate, no cost"}`;
@@ -2048,7 +2214,7 @@ the unit is in LLP_Registry.
   unit's events, so a rate the projection cannot trigger is named, never left with the lessor in
   silence;
 - not in performed, one `missing_status` entry per unit `{unit_id, serial, unit_kind, event_ids,
-  text, details}` when any known event falls in one of three reasons (`details` = `[{event_ids,
+  text, details}` when any known event falls in one of the reasons below (`details` = `[{event_ids,
   reason, text}]` in this order, `event_ids` = all of them, `text` = the detail texts joined by a
   space); `<who>` = "ESN u" (ENGINE), "APU S/N u" (APU), "u" (AIRFRAME), "S/N u" (other kind):
   - `no_status` — an event defined for the unit (projection series or Events rows of its
@@ -2056,9 +2222,18 @@ the unit is in LLP_Registry.
     visits not projected.";
   - `no_llp_list` — `LLP` without status (the unit is not in LLP_Registry), event_ids ["LLP"]:
     "<who>: no LLP list — LLP replacements not projected.";
+  - `no_unit_type` (backend e87ecfa) — an ENGINE / APU unit whose events are not defined and that
+    has no Unit_Type (Components, else inferred by `infer_unit_types`, §B4.10): "<Engine | APU> <u>
+    has no <engine | APU> type — set Unit_Type in My Database → Fleet → Engines & APUs<hint>; shop
+    visits not projected." — hint " (<Thrust_Map Engine_Type values of the aircraft's family joined
+    " or ">) expected for <family>)" (engines with Thrust_Map rows), else " (aircraft <family>)",
+    else none. Test `test_unit_type_from_the_aircraft_family_and_clear_text_without_one` (Thrust_Map
+    A320ceo → V2500 and CFM56, ambiguous): "Engine V71003 has no engine type — set Unit_Type in My
+    Database → Fleet → Engines & APUs (V2500 or CFM56 expected for A320ceo)";
   - `not_in_events` — an event not defined for the unit: "<who>: <events> not in the Events sheet
-    for <Unit_Type> — shop visits not projected." (no type known: "… not in the Events sheet (no
-    unit type known) — …").
+    for <Unit_Type><how> — shop visits not projected." (no type known: "… not in the Events sheet
+    (no unit type known) — …"); `<how>` (e87ecfa) = " (type <T> taken from the <Thrust_Map |
+    aircraft family>[ for <family>])" when the type was inferred.
   Its accrual still runs; its projected visits give no cost and no claim. Before 8480c71 only the
   first reason existed and the entry had no `details`. Test
   `test_p1_4_every_rate_without_a_trigger_is_named` (T1 + LLP rate and an HSI rate on 900111 with a
@@ -2174,11 +2349,11 @@ with `status_month` / `last_utilisation_month` null and empty lists.
     period of the visit start; an approved rent line = the replaced rent line's. Test: on T1 every
     line has period 1, the Mar 2027 EVENT_COST too.
   - `line_type` = the engine `type`: RENT, RENT_REDUCTION, MR_ACCRUAL, GAP, ADJ_DEBIT, ADJ_CREDIT,
-    EVENT_COST, LESSOR_CONTRIBUTION, MR_CLAIM, MR_REIMBURSEMENT, MR_PAYMENT, MR_BALANCE, EOL_COMP.
+    ANNUAL_ADJUSTMENT (e87ecfa), EVENT_COST, LESSOR_CONTRIBUTION, MR_CLAIM, MR_REIMBURSEMENT, MR_PAYMENT, MR_BALANCE, EOL_COMP.
   - `quantity` (rounded to 6 dp) null for EVENT_COST, MR_CLAIM, MR_BALANCE, LESSOR_CONTRIBUTION,
-    MR_PAYMENT, MR_REIMBURSEMENT, ADJ_DEBIT, ADJ_CREDIT; `quantity_unit` FH / FC / APUH / MONTH
+    MR_PAYMENT, MR_REIMBURSEMENT, ADJ_DEBIT, ADJ_CREDIT, ANNUAL_ADJUSTMENT; `quantity_unit` FH / FC / APUH / MONTH
     (only with a quantity). `rate` only on MR_ACCRUAL, GAP, RENT, RENT_REDUCTION, EOL_COMP.
-    `balance_after` only on reserve lines (MR_ACCRUAL, GAP, ADJ_*, MR_CLAIM,
+    `balance_after` only on reserve lines (MR_ACCRUAL, GAP, ADJ_*, ANNUAL_ADJUSTMENT, MR_CLAIM,
     LESSOR_CONTRIBUTION, MR_BALANCE, MR_PAYMENT, MR_REIMBURSEMENT).
   - Sign: + = cash out for the lessee (rent, MR, event cost), − = cash in (claims, contribution,
     rent reduction).
@@ -2212,7 +2387,7 @@ with `status_month` / `last_utilisation_month` null and empty lists.
 - **`totals[]`** per (month, currency) of the lines after the window and **before** the rate
   filter (since 8480c71, review P1-7: hiding a rate never changes a month total; before it the
   totals followed the filter; currencies never mixed): `{month, currency, rent (RENT +
-  RENT_REDUCTION), mr (MR_ACCRUAL + GAP + ADJ_*), eol, event_costs, claims (MR_CLAIM +
+  RENT_REDUCTION), mr (MR_ACCRUAL + GAP + ADJ_* + ANNUAL_ADJUSTMENT), eol, event_costs, claims (MR_CLAIM +
   LESSOR_CONTRIBUTION), own_share = event_costs + claims, total = rent + mr + eol + event_costs +
   claims}` (tested on every month of T1).
 - **`utilisation[]`** (8480c71, review P1-8): one entry per month from the first to the last month
@@ -2232,11 +2407,11 @@ with `status_month` / `last_utilisation_month` null and empty lists.
   line whose lease's redelivery month lies in the mode (performed: ≤ S; projection: > S; combined:
   any), over all the mode's months (before the window and the rate filter): `{lease_id,
   rate_label, unit_id, serial, event_id, currency, redelivery (YYYY-MM-DD), mr_paid (Σ MR_ACCRUAL
-  + GAP + ADJ_DEBIT + ADJ_CREDIT), claims_paid (− Σ MR_CLAIM + LESSOR_CONTRIBUTION, so positive),
+  + GAP + ADJ_DEBIT + ADJ_CREDIT + ANNUAL_ADJUSTMENT), claims_paid (− Σ MR_CLAIM + LESSOR_CONTRIBUTION, so positive),
   balance_at_redelivery (the last balance_after in a month ≤ the redelivery month), retained_by_lessor
   = max(balance_at_redelivery, 0), eol (Σ EOL_COMP or null)}`; entries with neither a balance nor
   an EOL are left out; sorted by redelivery, lease, label. Test `test_p2_end_of_lease_position_per_rate`
-  (T1): `{L-EXA, PRSV ESN 900111, 900111, 900111, PRSV, USD, 2029-12-31, mr_paid 1,303,200.00
+  (T1): `{L-EXA, PRSV · LH 900111, 900111, 900111, PRSV, USD, 2029-12-31, mr_paid 1,303,200.00
   (Dec 2026 – Feb 2027 3 × 37,200 + Mar 16,800 + May 21,600 + Jun 2027 – Dec 2029 31 × 37,200),
   claims_paid 1,538,400.00, balance 1,153,200.00, retained 1,153,200.00, eol null}`; performed → []
   (redelivery after S); from 2027-01 to 2027-02 → the same list.
@@ -2267,7 +2442,7 @@ EOL / Event costs / Claims / Own share / Total, months "YYYY-MM"; "Lines" with `
     claims)", "Total".
   From row 4 one row per month (a date shown "mmm yyyy"): rate = the MR_ACCRUAL / RENT line's
   (else the first line's); Rent = Σ RENT + RENT_REDUCTION; Quantity = Σ MR_ACCRUAL + GAP
-  quantities; MR paid = Σ MR_ACCRUAL + GAP + ADJ_DEBIT + ADJ_CREDIT; End of lease = Σ EOL_COMP;
+  quantities; MR paid = Σ MR_ACCRUAL + GAP + ADJ_DEBIT + ADJ_CREDIT + ANNUAL_ADJUSTMENT; End of lease = Σ EOL_COMP;
   Event cost = Σ EVENT_COST; Claim = Σ MR_CLAIM + LESSOR_CONTRIBUTION; Balance = the last
   balance_after; Source = "Gap" for a GAP main line, else "Approved" / "Estimate · not checked
   yet" / "Projected" / "Recorded visit" (invoiced / estimate / projected / actual_visit); empty
@@ -2285,7 +2460,7 @@ EOL / Event costs / Claims / Own share / Total, months "YYYY-MM"; "Lines" with `
   Source, Our estimate, In-shop days, Shop visit, Flags, Note; Line = `TYPE_LABEL` (RENT "Rent",
   RENT_REDUCTION "Rent reduction", MR_ACCRUAL "MR paid", GAP "Gap", MR_BALANCE "MR balance",
   MR_CLAIM "Claim", LESSOR_CONTRIBUTION "Lessor contribution", EVENT_COST "Event cost", ADJ_DEBIT /
-  ADJ_CREDIT "Adjustment", EOL_COMP "End of lease", MR_PAYMENT "MR payment", MR_REIMBURSEMENT
+  ADJ_CREDIT "Adjustment", ANNUAL_ADJUSTMENT "Annual adjustment" (e87ecfa), EOL_COMP "End of lease", MR_PAYMENT "MR payment", MR_REIMBURSEMENT
   "Reimbursement"); Per = FH / FC / "APU h" / "months"; Source as above; Flags = `FLAG_LABEL`
   words: no_utilisation "No utilisation reported", ratio_undefined "No cycles: previous FH/FC ratio
   used", in_shop "In the shop part of the month", part_month "Part month", invoice_difference
@@ -2315,7 +2490,7 @@ TAT 60, back 14 May 2027.
 
 | Case | Result |
 |---|---|
-| T1 (`test_prsv_60_day_tat_from_15_march`) | PRSV ESN 900111 accruals (quantity, amount, balance, in-shop days): Mar 2027 140 FH, 16,800.00, 1,516,800.00, 17; Apr 0, 0.00, 1,516,800.00, 30; May 180 FH, 21,600.00, (1,538,400.00 before the claim), 13; Jun 310 FH, 37,200.00, 37,200.00, 0; source projected, flag `in_shop` when days > 0. RENT 300,000.00 each month. EVENT_COST Mar 2027 5,408,000.00 (5 M × 1.04²), in_shop_days 60, visit_id "900111\|2027-03-15", quantity null. MR_CLAIM May 2027 −1,538,400.00, balance 0.00. MR_BALANCE Jun 37,200.00; Feb 2027 1,500,000.00 with `balance_entered`. Month totals Mar 5,724,800.00 (rent 300,000, mr 16,800, event_costs 5,408,000, claims 0, own_share 5,408,000), Apr 300,000.00, May −1,216,800.00, Jun 337,200.00. Visit: start 2027-03-15, tat 60, return 2027-05-14, visit_month 2027-03-01, return / claim month 2027-05-01, cost 5,408,000.00, claim −1,538,400.00, contribution 0.00, own_share 3,869,600.00, USD, projected, no flags; `claim_date` 2027-05-14 (8480c71). status_month 2026-11-01. |
+| T1 (`test_prsv_60_day_tat_from_15_march`) | PRSV · LH 900111 accruals (quantity, amount, balance, in-shop days): Mar 2027 140 FH, 16,800.00, 1,516,800.00, 17; Apr 0, 0.00, 1,516,800.00, 30; May 180 FH, 21,600.00, (1,538,400.00 before the claim), 13; Jun 310 FH, 37,200.00, 37,200.00, 0; source projected, flag `in_shop` when days > 0. RENT 300,000.00 each month. EVENT_COST Mar 2027 5,408,000.00 (5 M × 1.04²), in_shop_days 60, visit_id "900111\|2027-03-15", quantity null. MR_CLAIM May 2027 −1,538,400.00, balance 0.00. MR_BALANCE Jun 37,200.00; Feb 2027 1,500,000.00 with `balance_entered`. Month totals Mar 5,724,800.00 (rent 300,000, mr 16,800, event_costs 5,408,000, claims 0, own_share 5,408,000), Apr 300,000.00, May −1,216,800.00, Jun 337,200.00. Visit: start 2027-03-15, tat 60, return 2027-05-14, visit_month 2027-03-01, return / claim month 2027-05-01, cost 5,408,000.00, claim −1,538,400.00, contribution 0.00, own_share 3,869,600.00, USD, projected, no flags; `claim_date` 2027-05-14 (8480c71). status_month 2026-11-01. |
 | T1-b lease cost (`…_lease_cost`) | Params + `event_cost` 5,200,000, `event_cost_date` 2026-07-01, 3 % → EVENT_COST 5,200,000.00 (no anniversary by March 2027), note contains "lease event cost"; claim −1,538,400.00; own share 3,661,600.00 |
 | T1-c back after redelivery (`…_back_after_redelivery`) | Redelivery 30 Apr 2027 → Mar accrual 16,800.00; Apr accrual 0.00, rent 300,000.00; MR_CLAIM Apr 2027 −1,516,800.00, balance 0.00, flag `claimed_at_redelivery`; no lines from May 2027; visit claim month 2027-04-01, own share 3,891,200.00 |
 | T1-d airframe visit (`test_airframe_visit_grounds_the_engines`) | + 6Y MONTH 10,000; a 12Y visit of TS-EXA (15 Mar 2027, TAT 60) instead of the PRSV visit → PRSV accruals 16,800.00 / 0.00 / 21,600.00 (Mar–May); no claim; 6Y 10,000.00 and rent 300,000.00 each month; 12Y skipped "no rate or cost"; no visits |
@@ -2324,13 +2499,13 @@ TAT 60, back 14 May 2027.
 | B1 (`test_entered_balance_resets_also_after_as_of`) | Historic_Utilization TS-EXA 310 FH Jan–Nov 2026; entered 1,000,000.00 on 31 Aug 2026 and 1,200,000.00 on 31 Jan 2027; no visits → Jul 2026 260,400.00 (7 × 37,200); Aug MR_BALANCE 1,000,000.00, `balance_entered`, note exactly "entered 1,000,000.00 on 31 Aug 2026; our figure 297,600.00; difference 702,400.00" (8480c71; before: "… computed 297,600.00 …"); Sep–Dec 1,037,200.00 / 1,074,400.00 / 1,111,600.00 / 1,148,800.00; Jan 2027 1,200,000.00 ("our figure 1,186,000.00", "difference 14,000.00"); Feb 1,237,200.00; Nov accrual flag `gap_unknown` (no TSN in the history rows) |
 | B1-mid (`test_entered_balance_mid_month`) | Second row 1,250,000.00 on 15 Feb 2027 → Jan 2027 1,186,000.00; Feb accrual 37,200.00 (full cash), balance after 1,267,271.43 (= 1,250,000 + 37,200 × 13/28), `balance_entered`; Mar 1,304,471.43 |
 | B2 (`test_approved_invoice_replaces_the_estimate`) | B1 rows + approved INV-0007: line 1 Rent Oct 2026 300,000.00; line 2 MR PRSV 900111 Oct 2026 quantity 315, rate 120, 37,800.00 → RENT 300,000.00 source invoiced, estimate_amount null; MR_ACCRUAL quantity 310, rate 120, 37,800.00, invoiced, estimate_amount 37,200.00, `invoice_difference`; balances Oct 2026 – Feb 2027 1,075,000.00 / 1,112,200.00 / 1,149,400.00 / 1,200,000.00 ("our figure 1,186,600.00") / 1,237,200.00; notes "Approved invoice INV-0007 line 2" (MR) and "Approved invoice INV-0007 line 1" (rent); Sep stays estimate. The same row already in MR_Ledger (Reference "INV-0007/2") → one accrual 37,800.00, Nov 1,112,200.00. Approved "No" → 37,200.00 estimate, rent estimate, Oct 1,074,400.00 |
-| Filters (`test_window_and_hidden_rates_never_change_amounts`) | from 2027-04, to 2027-05, rates "PRSV ESN 900111" → only those months and that label, amounts and balances as unfiltered; May total (since 8480c71 equal to the unfiltered one) {rent 300,000.00, mr 21,600.00, eol 0.00, event_costs 0.00, claims −1,538,400.00, own_share −1,538,400.00, total −1,216,800.00} (before 8480c71: rent 0.00, total −1,516,800.00); `hidden_rates` ["Rent"] (unfiltered []); visits ["900111\|2027-03-15"] (claimed inside the window) |
-| Engine selection (`test_engine_shows_its_own_rates_and_missing_status_is_named`) | + PRSV on 900222 (no status) → engine 900111: only "PRSV ESN 900111"; aircraft: Rent, PRSV ESN 900111, PRSV ESN 900222; missing_status [{unit_id 900222, serial 900222, unit_kind ENGINE, event_ids [PRSV], text "ESN 900222: no current status for PRSV — shop visits not projected.", details [{event_ids [PRSV], reason no_status, the same text}]}]; performed → []; 900222 Mar 2027 accrual 37,200.00; asset "NOPE" → no lines |
+| Filters (`test_window_and_hidden_rates_never_change_amounts`) | from 2027-04, to 2027-05, rates "PRSV · LH 900111" → only those months and that label, amounts and balances as unfiltered; May total (since 8480c71 equal to the unfiltered one) {rent 300,000.00, mr 21,600.00, eol 0.00, event_costs 0.00, claims −1,538,400.00, own_share −1,538,400.00, total −1,216,800.00} (before 8480c71: rent 0.00, total −1,516,800.00); `hidden_rates` ["Rent"] (unfiltered []); visits ["900111\|2027-03-15"] (claimed inside the window) |
+| Engine selection (`test_engine_shows_its_own_rates_and_missing_status_is_named`) | + PRSV on 900222 (no status) → engine 900111: only "PRSV · LH 900111"; aircraft: Rent, PRSV · LH 900111, PRSV · RH 900222; missing_status [{unit_id 900222, serial 900222, unit_kind ENGINE, event_ids [PRSV], text "ESN 900222: no current status for PRSV — shop visits not projected.", details [{event_ids [PRSV], reason no_status, the same text}]}]; performed → []; 900222 Mar 2027 accrual 37,200.00; asset "NOPE" → no lines |
 | Performed, recorded visit (`test_performed_mode_uses_recorded_visits_claimed_at_their_return`) | Historic_Utilization 310 FH Jan–Nov 2026, no entered balance, Event_History 900111 PRSV 20 Jun 2026 Cost 1,000,000.00 USD → EVENT_COST Jun 2026 1,000,000.00, actual_visit, in_shop_days 60; since 8480c71 the inherited flying is off in the shop (§B5.1): May 37,200.00; Jun 196.333 FH, 23,560.00, in_shop_days 11; Jul 0.0, 0.00, 31; Aug 130.0 FH, 15,600.00, 18; MR_CLAIM Aug 2026 −225,160.00 (5 × 37,200 + 23,560 + 15,600; before 8480c71 −297,600.00 = 8 × 37,200), actual_visit; no June claim; visit return 2026-08-19, own share 774,840.00; no line after Nov 2026 |
 | Idle (`test_idle_without_finance_sheets`) | No Leases / Lease_Events / Event_Costs / MR_Opening_Balances → lines, visits, totals empty; assets [] |
 | Owned asset (`test_owned_asset_with_event_costs_shows_cost_only`) | Event_Costs only → one line EVENT_COST 5,408,000.00, lease_id null, Mar 2027; own share 5,408,000.00 |
-| Export (`test_export_xlsx_and_csv`) | from 2027-02 to 2027-06 → sheets ["Cash flow", "Visits", "End of lease", "Lines"] (8480c71; before ["Cash flow", "Lines"]); row 2 holds "PRSV ESN 900111" and "Rent"; "Lines" columns = `LINE_HEADERS` in LINE_KEYS order, one row per line; CSV header = LINE_KEYS joined by ",", one row per line |
-| Export = screen (`test_p1_6_p1_7_excel_cash_flow_equals_the_screen`, 8480c71) | T1 combined: sheets as above; A1 "TS-EXA — Actual & projected"; PRSV group columns Quantity (FH), Rate, MR paid, Event cost, Claim, Balance, Source; Mar 2027 MR paid 16,800.00, Event cost 5,408,000.00, Source "Projected", format `#,##0.00`; May 2027 MR paid 21,600.00, Claim −1,538,400.00; "Month total USD" columns Rent, MR paid, End of lease, Event costs, Claims, Shop net (cost − claims), Total; Mar Total 5,724,800.00; Lines header starts Month, Asset, Lease, Period; Line words ("MR paid", never MR_ACCRUAL); sources ⊆ {Approved, Estimate, Projected, Recorded visit, Gap}; no cell of any sheet contains "computed", "performed" or "accrual"; Visits header starts Shop visit … Claim date, row 2 cost 5,408,000.00, claim −1,538,400.00; End of lease row 2 "PRSV ESN 900111", Retained by lessor 1,153,200.00. With rates "PRSV ESN 900111": D1 contains "Hidden rates: Rent", Mar Total still 5,724,800.00, no Rent group |
+| Export (`test_export_xlsx_and_csv`) | from 2027-02 to 2027-06 → sheets ["Cash flow", "Visits", "End of lease", "Lines"] (8480c71; before ["Cash flow", "Lines"]); row 2 holds "PRSV · LH 900111" and "Rent"; "Lines" columns = `LINE_HEADERS` in LINE_KEYS order, one row per line; CSV header = LINE_KEYS joined by ",", one row per line |
+| Export = screen (`test_p1_6_p1_7_excel_cash_flow_equals_the_screen`, 8480c71) | T1 combined: sheets as above; A1 "TS-EXA — Actual & projected"; PRSV group columns Quantity (FH), Rate, MR paid, Event cost, Claim, Balance, Source; Mar 2027 MR paid 16,800.00, Event cost 5,408,000.00, Source "Projected", format `#,##0.00`; May 2027 MR paid 21,600.00, Claim −1,538,400.00; "Month total USD" columns Rent, MR paid, End of lease, Event costs, Claims, Shop net (cost − claims), Total; Mar Total 5,724,800.00; Lines header starts Month, Asset, Lease, Period; Line words ("MR paid", never MR_ACCRUAL); sources ⊆ {Approved, Estimate, Projected, Recorded visit, Gap}; no cell of any sheet contains "computed", "performed" or "accrual"; Visits header starts Shop visit … Claim date, row 2 cost 5,408,000.00, claim −1,538,400.00; End of lease row 2 "PRSV · LH 900111", Retained by lessor 1,153,200.00. With rates "PRSV · LH 900111": D1 contains "Hidden rates: Rent", Mar Total still 5,724,800.00, no Rent group |
 | P1-1 (`test_p1_1_units_inherit_the_aircraft_utilisation_and_visits_equal_the_projection`) | TS-CON fixture with no Utilization rows for E-R and A-1: the technical projection now has events for both; the §10 check (visits equal the projection) holds for TS-CON, E-L, E-R, A-1, LG-N; no missing status for E-R PRSV / A-1 APU_SV; E-R PRSV accruals after Nov 2026 in months without shop days = 300.0 FH; an E-R visit with a claim |
 | E1 (`test_event_cost_row_active_in_visit_year`, test_event_costs.py) | Rows 4.2 M (2020, 3 %, from 2020), 5 M (2025, 4 %, from 2025) → 2024 4,727,137.00; 2027 5,408,000.00; 2031 6,326,595.09; 2019 none; + 5.8 M (2029, 4 %, from 2028): 2028 5,576,923.08 (× 1.04⁻¹). Owned spare 900333 visits 30 Jun 2024 / 15 Mar 2027 / 31 May 2031 → those EVENT_COST amounts; visit 31 Oct 2019 cost null, own share null, flag `no_event_cost`; the 2031 note starts "Event Costs 2025" |
 | E2 (`test_lease_event_cost_wins`) | PRSV MONTH 10,000 on 900111 with `event_cost` 5,200,000 from 1 Jul 2026, 3 % → 900111 visit 15 Mar 2027 5,200,000.00; 31 Aug 2027 5,356,000.00 (one anniversary); 900222 (no lease cost) 5,408,000.00; owned spare 900333 5,408,000.00 |
@@ -2354,13 +2529,13 @@ absent finance data (`Control.ok` False → an idle grid). The screens are built
   (past months = utilisation × the rate in force; the status month includes the Gap). Only the
   lines of this lease are used; the asset is the lease's Asset_ID with its Asset_Kind.
 - **Columns** = one per `rate_label` of the lease's MR_ACCRUAL / GAP lines: `{key = rate_label,
-  rate_label, label ("<Event_ID> · <rest>", e.g. "PRSV · ESN 900111"; the label itself when nothing
-  follows the event), event_id, event_name (Events `Event_Name`, else Event, else Description,
+  rate_label, label (the rate_label itself when it is the event alone or its rest starts with "·" —
+  since e87ecfa always, e.g. "PRSV · LH 900111"; else "<Event_ID> · <rest>"), event_id, event_name (Events `Event_Name`, else Event, else Description,
   else the id), unit_id, serial, unit_kind (AIRFRAME / ENGINE / APU / …, null when unknown),
   position (LH / RH / APU from the Fleet record), basis (the lines' quantity unit FH / FC / APUH /
   MONTH), currency, covers (the combined rate's covered events, else [])}`. Order: the airframe /
   the asset itself, engine LH, engine RH, other engines, APU, other units, combined rates; then
-  unit id, then label (I1: 6Y, LLP ESN 900111, PRSV ESN 900111, PRSV ESN 900222, APU S/N 7001).
+  unit id, then label (I1: 6Y, LLP · LH 900111, PRSV · LH 900111, PRSV · RH 900222, APU · APU 7001).
 - **Rent column** (when the lease has RENT / RENT_REDUCTION lines): `{key "Rent", label "Rent",
   basis MONTH, unit_id = Asset_ID, serial = the MSN / serial, currency = the RENT lines'}`.
 - **Estimate per (month, column)**: `estimate` = Σ amounts (rent: RENT + RENT_REDUCTION, i.e.
@@ -2379,15 +2554,24 @@ absent finance data (`Control.ok` False → an idle grid). The screens are built
 **Candidates for the model** (`Control.candidates(month)`, default the status month): Rent (when
 any) then the columns, each `{candidate_id = rate_label, rate_label, event_id, event_name,
 unit_id, serial, unit_kind, position (in that month; engines / APU only), basis, covers, currency,
-rate_in_force, estimate_quantity, estimate_amount}`. I1 test (Oct 2026): PRSV ESN 900222 →
+rate_in_force, estimate_quantity, estimate_amount}`. I1 test (Oct 2026): PRSV · RH 900222 →
 position RH, basis FH, rate_in_force 104.0, estimate_quantity 290.0, estimate_amount 30,160.00;
-APU S/N 7001 basis APUH; a combined LG rate lists covers ["NOSE_LG", "MLG_LH", "MLG_RH"].
+APU · APU 7001 basis APUH; a combined LG rate lists covers ["NOSE_LG", "MLG_LH", "MLG_RH"].
 Without a known lease the upload sends `global_candidates(ds, month)`: every leased (not owned)
 lease in force that month, `{lease_id, asset_id, lessor, rate_label, event_id, unit_id, serial,
 position, basis}` with the same label rules (Rent when the lease or a period has rent; a blank
-Unit_ID rate on an aircraft lease → its installed engines (ENGINE event) or APU (APU event), else
-the aircraft; label "<event>" on the airframe, "<event> ESN <u>" for an engine, else "<event> S/N
-<u>"). No engine run.
+Unit_ID rate on an aircraft lease → its installed engines (ENGINE event) or APU (APU event) that
+have no rate row of their own for the event, else the aircraft; label (since e87ecfa, §B5.18)
+"<event>" on the airframe, `rate_label(event, u)` = "<event> · <position> <u>" for a row with a
+Unit_ID or a non-aircraft lease, else (one unit of an all-units row) "<event> · <position> <u>" +
+" (other units)" when the lease has a row of that event with a Unit_ID; before e87ecfa "<event>
+ESN <u>" for an engine, else "<event> S/N <u>"). No engine run.
+**Stored labels in the earlier wording** (e87ecfa): `Control.column(label)`, `match_line` and
+`_rate_label_of` resolve a Rate_Label not found as such through `labels.legacy_key` (event +
+serial; "PRSV ESN 900111", "APU_SV S/N 7001", "PRSV · LH 900111", "LLP · RH V1005 (other units)")
+to the one column with that event and unit id / serial (none or several → not resolved);
+`invoice_list` takes the serial of a Rate_Label from `legacy_key` too. The candidates JSON in the
+reading prompt is written with `ensure_ascii=False` (the "·" stays as it is).
 
 **Extraction additions** (`store/extract.py`, model `claude-sonnet-5-5`, structured output):
 - Header keys now required: invoice_no, invoice_date, issuer, currency, **asset_ref** (tail / MSN
@@ -2427,21 +2611,51 @@ the aircraft; label "<event>" on the airframe, "<event> ESN <u>" for an engine, 
   3. **quantity unit**: "APU HRS / APU H / APUH / APU_HR" → APUH; "EFH / FH / FHS / flight hours /
      FLT HRS" → FH; plain "HRS / hours" → FH or APUH (lenient on purpose); "CYC / cycles / FC / EFC"
      → FC; "month / monthly / months / MTH" → MONTH — the candidate's basis must be in the found set.
-  A failed check → not matched with the reason (e.g. "position RH in the text is not PRSV ESN
-  900111's (LH)", "quantity unit (FC) is not APU S/N 7001's basis (APUH)").
+  A failed check → not matched with the reason (e.g. "position RH in the text is not PRSV · LH
+  900111's (LH)", "quantity unit (FC) is not APU · APU 7001's basis (APUH)").
 - Confidence: a serial found 1.0 ("serial <s>"); a position found 0.95 ("position <p>");
   otherwise, when more than one column of the event fits the found units → not matched
   ("ambiguous: <labels>"); else 0.9 ("the lease's only <event> rate").
 - The line gets Lease_ID = the lease, Event_ID / Unit_ID of the column (Rent: none), Rate_Label,
   Allocation "allocated" when (matched or Other) and a month is known, else "unallocated",
   Allocation_Confidence, and `match` {rate_label, confidence, note} (not stored).
-- Tests: the six wordings "Eng #2 Perf. Restoration" → PRSV ESN 900222; "No. 1 Engine Restoration
-  Reserve – 300.0 EFH" → PRSV ESN 900111; "ENGINE LLP RESERVE – ESN 900111 (158 CYC)" → LLP ESN
-  900111; "APU Hourly Reserve 250.0 APU HRS" → APU S/N 7001; "Airframe 6 Year Check Reserve" → 6Y;
+- Tests: the six wordings "Eng #2 Perf. Restoration" → PRSV · RH 900222; "No. 1 Engine Restoration
+  Reserve – 300.0 EFH" → PRSV · LH 900111; "ENGINE LLP RESERVE – ESN 900111 (158 CYC)" → LLP · LH
+  900111; "APU Hourly Reserve 250.0 APU HRS" → APU · APU 7001; "Airframe 6 Year Check Reserve" → 6Y;
   "Landing Gear Overhaul Reserve (NLG/MLG)" → LG (all ≥ 0.9). Not assigned: "Engine Reserves – Oct
   2026" (two engine candidates), "Eng #2 Perf. Restoration" proposed as 900111, "… ESN 900222 (158
-  CYC)" proposed as LLP ESN 900111, "APU reserve 250 CYC", "Engine reserve ESN 900111 / ESN 900222",
+  CYC)" proposed as LLP · LH 900111, "APU reserve 250 CYC", "Engine reserve ESN 900111 / ESN 900222",
   "Something unclear" (no proposal), "Late payment interest" (Other).
+
+**Other names for a rate** (backend 16f440f; `match_lines`). Lessors word the same reserve
+differently ("Engine Refurbishment" = PRSV). For a line of a type other than Rent / Other with no
+Rate_Label and an Event_ID that is not one of the lease's rate events, `alias_event` picks the
+event from the wording, in this order (the first that gives exactly one event of the lease's
+candidates):
+1. **taught names** (`learned_aliases(ds)`: Config rows whose Setting starts with
+   "Invoice_Alias:" → {alias_key(rest): Value}) — note "'<text>' = <EVENT> (taught)";
+2. **industry wording** (`_industry_events`) — note "'<text>' = <EVENT>": "llp" / "life limited" →
+   events starting LLP or named "LIFE LIMITED"; "apu" / "auxiliary power" → APU*; "landing gear" /
+   "ldg" / "lg" / "undercarriage" → LANDING* / LG / LDG; "<n> year" → events "<n>Y", "C<n>Y",
+   "<n>YR", "<n> YEAR(S)" or a name with "<n> Y / YR / YEAR"; "engine" / "eng" or an engine
+   shop-visit word (refurb…, overhaul…, restoration, performance, perf, shop visit, sv, prsv, epr,
+   esv) with such a word or "reserve" → PRSV / EPR / ESV / ENG_SV / ENGINE_SV or a name with
+   RESTORATION / PERFORMANCE / ENGINE + SHOP; "airframe" / "heavy check / maintenance" → AF /
+   AIRFRAME or a name with AIRFRAME; else a word of the wording that is an event id.
+The line's Event_ID becomes that event and the usual `match_line` runs; the how-note is put before
+its note ("<how>; <note>"). `alias_key(text)` = the wording in lower case without serials,
+numbers, dates, positions (esn, sn, s/n, msn, serial, no., nr., pos, position, lh, rh, left,
+right), month names and punctuation, keeping "<n> year" ("12Y" → "12 year"): "Engine
+Refurbishment #2 ESN V13105 Nov-26" → "engine refurbishment", "12 Year Structural" → "12 year
+structural", "12Y check" → "12 year check".
+**Line order** (`_by_order`, after all lines): lines left unmatched with a note containing "pick
+one", no Rate_Label and the same Event_ID and month, whose count (≥ 2) equals the number of the
+lease's candidates of that event, are given those rates in line order — LH first, then RH, then
+the rest by serial — with Allocation_Confidence **0.6** and note "by line order (<position, else
+serial>) — check". Tests (`tests/finance/test_invoice_aliases.py`, I1, Oct 2026): "Engine
+Refurbishment" twice → PRSV · LH then PRSV · RH ("line order", 0.6); "APU Refurbishment" → APU;
+"6 Year Structural" → 6Y; Config "Invoice_Alias: special engine fund" = PRSV → "Special Engine Fund
+ESN 900111" → PRSV · LH … with "taught" in the note.
 
 **Line category** (`line_category`): Rent → rent; MR → its `Category` (maintenance / claims) when
 set at upload, else claims when Amount < 0, else maintenance; Adjustment / EOL → maintenance; Other
@@ -2499,6 +2713,14 @@ start, return, claim_month, cost, claim, own_share, source}` of the first visit,
   - rent: escalation not applied when the invoice equals (within the flag) the previous rate ×
     the month fraction + the reduction → rate_part = that − estimate; else `wrong_rate` when the
     invoiced rate differs by > 0.005 (rate_part = (R_i − R_c) × fraction); else Unknown.
+  - **Rate in force beside the difference** (backend 16f440f; `explain` wraps `_explain`): the
+    answer also carries `rate_invoiced` (R_i, the lines' common Rate, else null) and
+    `rate_in_force` (the estimate's rate, else null); when both are set, differ by > 0.005 and the
+    text names a rate or escalation, the text ends with " · invoiced <R_i>, rate in force <R_c>"
+    (2 dp, thousands separators). Tests (I1): "Escalation not applied (rate −1,200.00) · invoiced
+    100.00, rate in force 104.00"; "… residual 0.00 · invoiced 100.00, rate in force 104.00"; "Wrong
+    rate (+625.00) · invoiced 32.50, rate in force 30.00"; a claim → `rate_invoiced` null,
+    `rate_in_force` 309,000.0.
 - Row totals (maintenance and claims): per currency `{currency, estimate (all cells), invoiced
   (cells with an invoice; null when none), difference (invoiced − the estimate of those cells)}`.
 
@@ -2589,7 +2811,12 @@ plus `confirm`; see "Review fixes" below); `line_nos` a list or "all".
 - **Assign** (`store.update_invoice_lines`; route `…/assign`): sets Lease_ID, Line_Type (Rent for
   the Rent column; Other / Rent → MR for a rate; others kept), Event_ID / Unit_ID of the column,
   Rate_Label, Year / Month, Allocation "allocated", confidence 1.0; a rejected line becomes pending
-  again (Notes cleared). Approved lines cannot change (409). `save_invoice_lines` also refuses (409
+  again (Notes cleared). Since backend 16f440f assigning a line to a rate (not Rent) also teaches
+  its wording (`_learn_alias`, §B5.16 "Other names"): when `alias_key(Description)` is not empty
+  and not already taught as that Event_ID, a Config row `Invoice_Alias: <key>` = Event_ID (Notes
+  "Invoice wording '<Description>' taught as <Event_ID>") is upserted and the open session's
+  Config sees it at once; the answer's `learned` = `{wording, event_id}` (else null). A failure
+  never fails the assign. Approved lines cannot change (409). `save_invoice_lines` also refuses (409
   "Lines of this invoice are already approved.") once any line is approved.
 
 **Invoice list** (`invoice_list(docs, lines, ds, filters)`, newest first by invoice date, else
@@ -2638,10 +2865,10 @@ TS-INV 300 FH / 150 FC Jan–Nov 2026 and Oct 2026 own rows 900111 300 / 150, 90
 
 | Column | Estimate | Invoiced | Difference | Flag | Explanation |
 |---|---|---|---|---|---|
-| PRSV ESN 900111 | 31,200.00 | 30,000.00 | −1,200.00 | yes | escalation_not_applied, "Escalation not applied (rate −1,200.00)", utilisation 0.00, rate −1,200.00, residual 0.00 |
-| PRSV ESN 900222 | 30,160.00 | 30,000.00 | −160.00 (−0.53 %) | yes | escalation_not_applied, "Escalation not applied (rate −1,200.00); utilisation differs (+1,040.00); residual 0.00" |
-| LLP ESN 900111 | 9,000.00 | 9,480.00 | 480.00 | yes | utilisation_differs, "Utilisation differs (+480.00)" |
-| APU S/N 7001 | 7,500.00 | 8,125.00 | 625.00 | yes | wrong_rate, "Wrong rate (+625.00)" |
+| PRSV · LH 900111 | 31,200.00 | 30,000.00 | −1,200.00 | yes | escalation_not_applied, "Escalation not applied (rate −1,200.00)", utilisation 0.00, rate −1,200.00, residual 0.00 |
+| PRSV · RH 900222 | 30,160.00 | 30,000.00 | −160.00 (−0.53 %) | yes | escalation_not_applied, "Escalation not applied (rate −1,200.00); utilisation differs (+1,040.00); residual 0.00" |
+| LLP · LH 900111 | 9,000.00 | 9,480.00 | 480.00 | yes | utilisation_differs, "Utilisation differs (+480.00)" |
+| APU · APU 7001 | 7,500.00 | 8,125.00 | 625.00 | yes | wrong_rate, "Wrong rate (+625.00)" |
 | 6Y | 12,480.00 | 12,500.00 | 20.00 | no (0.5 % = 62.40) | — |
 | Rent (rent tab) | 300,000.00 | 302,000.00 | 2,000.00 | yes | unknown, "Unknown" |
 
@@ -2785,7 +3012,7 @@ FLAT MONTH 8,000.00 with cap 400,000; Event_Costs PRSV CFM56-5B4 5,000,000 (2025
   takes that lease, reason "refers to invoice <no.>", and its month when the lines have none
   (checked before the asset). Test: CN-QIC-0007 (asset reference unreadable, refers to
   INV-QIC-2610) → L-QIC, "refers to invoice INV-QIC-2610", line cell {maintenance, 2026-10-01,
-  LLP ESN QE202}.
+  LLP · RH QE202}.
 - **Typed months** (P1-6, `parse_month`): accepted YYYY-MM, YYYY-MM-DD (time allowed), YYYY/MM,
   MM/YYYY, MM-YYYY, MM.YYYY, "Oct 2026", "October 2026", "Oct-2026", "Oct-26", "Oct 26" (two-digit
   year = 20yy; "sept" also read); year 1900–2200, month 1–12. Anything else ("26-10", "10/26",
@@ -2833,7 +3060,7 @@ FLAT MONTH 8,000.00 with cap 400,000; Event_Costs PRSV CFM56-5B4 5,000,000 (2025
   approval posts a fresh Reference (`unique_refs`: "<ref> (2)", …). Test: INV-QIC-2610 line 1
   approved → (INV-QIC-2610/1, Accrual, 33,550.00); reopen without a reason 400; with "approved on
   the wrong rate" → status pending_approval, ledger adds (INV-QIC-2610/1 reopened, Accrual,
-  −33,550.00), the cash flow for Oct 2026 shows PRSV ESN QE201 MR_ACCRUAL 34,556.50 source
+  −33,550.00), the cash flow for Oct 2026 shows PRSV · LH QE201 MR_ACCRUAL 34,556.50 source
   estimate; approved again → (INV-QIC-2610/1 (2), Accrual, 33,550.00) and the month sums to
   33,550.00; reopen of pending line 2 → 409.
 - **Split** (P2-2, `POST /db/invoice-control/{lease_id}/split`): {doc_id, line_no, parts:
@@ -2845,13 +3072,13 @@ FLAT MONTH 8,000.00 with cap 400,000; Event_Costs PRSV CFM56-5B4 5,000,000 (2025
   status, split_from, lines, cells}. Test: INV-QIC-2611 line 1 "Engine Reserves - Nov 2026 (2 x 310 EFH)"
   70,246.00 split 35,123.00 / 35,000.00 → 400 "The parts add up to 70,123.00; the line is
   70,246.00."; parts
-  PRSV ESN QE201 35,123.00 (quantity 310) and PRSV ESN QE202 35,123.00 → lines ("1-1", PRSV ESN
-  QE201, 35,123.0, "1") and ("1-2", PRSV ESN QE202, 35,123.0, "1"); "1-1" approved alone.
+  PRSV · LH QE201 35,123.00 (quantity 310) and PRSV · RH QE202 35,123.00 → lines ("1-1", PRSV · LH
+  QE201, 35,123.0, "1") and ("1-2", PRSV · RH QE202, 35,123.0, "1"); "1-1" approved alone.
 - **Position words** (P2-3): when the line's Event_ID fits two or more rates and there is no
   usable Rate_Label, the rates are narrowed by serials, position words (§B5.16 position check) and
   quantity unit in the wording: one left with a serial → confidence 1.0 "serial <s>", with a
   position → 0.95 "position <p>"; else not matched, "<n> <Event_ID> rates fit (<positions, else
-  serials, else labels>) — pick one". Test: "LLP Reserve Eng #1 150 Cycles @ 60.00" → LLP ESN QE201
+  serials, else labels>) — pick one". Test: "LLP Reserve Eng #1 150 Cycles @ 60.00" → LLP · LH QE201
   "position LH"; "LLP reserves both engines" → none, "2 LLP rates fit (LH, RH) — pick one".
 - **Due dates, control start** (P2-4, P2-5): §B5.17 and `control_from` — Config `Control_From`
   (read with `parse_month`), else the earliest month of any uploaded invoice line, else the status
@@ -2991,10 +3218,10 @@ Plan §6. Words: "Estimate", "Not received", "To review" (never the reserve-buil
   receive> <currency>" rows; before fd2fa77 "Total <currency>"). File name
   `estimates_for_close_<YYYY-MM>.csv / .xlsx`.
 - Tests (`test_estimates_for_close`, I1 with lines 1 and 5 approved): Oct 2026, close 2026-11-06;
-  lines Rent, LLP ESN 900111, PRSV ESN 900222, APU S/N 7001 (6Y approved, left out); PRSV ESN
+  lines Rent, LLP · LH 900111, PRSV · RH 900222, APU · APU 7001 (6Y approved, left out); PRSV · LH
   900111 in `approved_with_difference` 31,200.00 / 30,000.00 / −1,200.00, amount_to_book 0.0;
   difference_totals [{USD, to_pay, "To pay", −1,200.00}]; totals [{USD, to_pay, "To pay", Σ lines}];
-  PRSV ESN
+  PRSV · RH
   900222 to_review, 290.0 FH × 104.0, serial 900222, note "290.0 FH × 104.00"; Rent note "rent
   schedule", difference 2,000.00. Nov 2026: six lines, all not_received; 6Y 12,480.00 note
   "monthly rate 12,480.00"; total USD 392,880.00 (rent 300,000 + 6Y 12,480 + LLP 150 FC × 60 +
@@ -3002,17 +3229,50 @@ Plan §6. Words: "Estimate", "Not received", "To review" (never the reserve-buil
   CSV header is exactly
   "Lease,Asset,Serial,Category,Direction,Line,Quantity,Unit,Rate,Estimate,Currency,Status,Invoiced,Difference,Basis";
   the xlsx has the sheets "Estimates for close", "Approved with difference", "Summary" with "To
-  pay USD". Claims (`test_estimates_for_close_include_claims`, Aug 2026): one claims line PRSV ESN
+  pay USD". Claims (`test_estimates_for_close_include_claims`, Aug 2026): one claims line PRSV · LH
   900111, estimate = |the visit's claim|, not_received, direction to_receive, note "PRSV visit
   900111, 10 Jun – 9 Aug 2026"; totals directions [to_pay, to_receive]. L-QIC
   (`test_close_estimates_split_to_pay_and_to_receive`, May 2026): To receive USD 1,036,256.00,
   claim note "PRSV visit QE202, 10 Mar – 9 May 2026", Summary has "To pay USD" and "To receive
   USD"; (`test_approved_with_difference_is_out_of_the_close_total`, Oct 2026, INV-QIC-2610 line 1
-  33,550.00 approved against 34,556.50) → PRSV ESN QE201 out of `lines`, in
+  33,550.00 approved against 34,556.50) → PRSV · LH QE201 out of `lines`, in
   approved_with_difference (34,556.50 / 33,550.00 / −1,006.50 / 0.0), difference_totals [{USD,
   to_pay, "To pay", −1,006.50}].
 - **Screen:** Lease Manager → Invoice Controlling → "Estimates for close" (frontend 30c95bc,
   §B7.8).
+
+### B5.18 Rate labels (`financial/labels.py`, backend e87ecfa, alignment items 6 and 12)
+One label rule for every rate on Rates, Reserves, Cash Flows and Invoice Controlling: event +
+position + serial. Pure functions over plain rows; never raise. Separator `SEP` = " · ".
+- `positions(fleet_rows, component_rows)` → serial → position: Fleet LHENG_ESN → LH, RHENG_ESN →
+  RH, APU_SN → APU; then Components (Component_ID, else Unit_ID) with Position LHENG / LH → LH,
+  RHENG / RH → RH, APU → APU (first found wins).
+- `unit_part(uid)` = "<position> <uid>" (just the uid without a position).
+- `rate_label(event_id, unit_id=None, positions, covered=None, others=False)`: no event → "Rent";
+  with `covered` (units an all-units row covers): none → the event; else "<event> · <unit_part
+  joined ", ">" + " (other units)" when `others`; no unit → the event; else "<event> ·
+  <unit_part>".
+- `units_on(asset, fleet, components)` → [(serial, ENGINE | APU)] on the aircraft now: the Fleet
+  row's LHENG_ESN, RHENG_ESN, APU_SN, then Components with `Installed_On_Tail` = the asset and
+  Unit_Kind ENGINE / APU.
+- `event_kind(event_id, events)`: the one Unit_Kind of the Events rows of that Event_ID; else
+  `LLP` / `LLP_*` → ENGINE, `APU*` → APU; else ENGINE when listed, else "".
+- `covered_now(lease, event_id, lease_event_rows, …)` → (units, others): `own` = Unit_IDs of the
+  lease's rows of that event; an ENGINE / APU lease → [its Asset_ID] unless own; an aircraft lease
+  → `units_on` of the event's kind minus `own` (an AIRFRAME / unknown kind → []); `others` =
+  any own row.
+- `label_for_row(row, lease, …)`: a row with Unit_ID → `rate_label(event, unit)`; no lease → the
+  event; a combined rate (Params `covers`) → the event; else `rate_label(event, covered=…,
+  others=…)`.
+- `legacy_key(label)` → (event, serial) for the earlier wording (" ESN " / " S/N ") or the new one
+  (text after " · " without "(other units)" / "(each unit)", the last word of the first
+  comma part); else None.
+- Test `test_label_rule_all_units_row_lists_the_units_it_covers_now` (SX-ABC: LH V1003, RH V1005,
+  APU P77; rows LLP blank + LLP V1003, PRSV blank, APU_SV blank, C4 blank): "LLP · RH V1005 (other
+  units)", "LLP · LH V1003", "PRSV · LH V1003, RH V1005", "APU_SV · APU P77", "C4"; `legacy_key`
+  "PRSV ESN 900111" / "PRSV · ESN 900111" → (PRSV, 900111), "LLP · RH V1005 (other units)" →
+  (LLP, V1005). Cash Flows of an all-units LLP row plus an E-901 row: {"LLP · LH E-901", "LLP ·
+  RH E-902 (other units)"}.
 
 ## B6. API
 
@@ -3038,6 +3298,7 @@ has an in-memory session bucket.
 | GET | /fleet/summary, /fleet/aircraft?as_of, /fleet/aircraft/{tail}, /fleet/status, /fleet/rent | Fleet views (active fleet as of a date) |
 | GET | /fleet/utilisation, /fleet/utilisation/units, /utilisation/historic | Utilisation (forward, per unit, actual history by kind) |
 | GET | /forecast/events, /llps, /powerplant/units | Projection outputs. Each `/forecast/events` row has id, tail (a spare shows its own serial), unit, kind, family, event, category, dueDate, reason, reasonText, cost, costCurrency, position (LH / RH / APU / AIRFRAME / LG / SPARE), and `tatDays` (integer, 0 = none) / `returnDate` (Return_Date, else dueDate) (§B4.9) |
+| GET | /forecast/missing-status | Backend e87ecfa: `Projection.missing_status` of the session's projection — `[{unit_id, tail, kind, unit_type, event_id, event_name, text}]` for the unit × events with no status, not projected anywhere (§B4.3); `[]` without a dataset. Test: empty session → []; the TS-NOS upload → 24MT, 36MT, 48MT and `/forecast/events` [] |
 | GET | /llp-rate?units&stub&year | Catalogue LLP rate preview (parts, weights, missing) |
 | GET | /data/sheets, /data/sheets/names, /data/sheets/{name} | Session sheets. Contract sheets and Event_Costs keep blanks blank and numbers at full precision (whole numbers as integers, dates YYYY-MM-DD); other sheets' blank numbers stay blank |
 | POST | /data/upload | Load an Excel workbook into the session (source = excel) |
@@ -3064,21 +3325,24 @@ has an in-memory session bucket.
 | POST | /db/erase {password} | Erase everything; 403 on a wrong login password. [code ≠ doc: Part A §2 and §8 say typed "ERASE" / `{confirm:"ERASE"}`; since abe594c the route requires the login password, checked with Supabase Auth. The store method still checks the word internally.] |
 | POST | /data/source | Switch database ↔ excel |
 | GET | /db/table/{sheet} | Rows of one sheet: `{sheet, key, keys, columns, enums, total, rows: [{_key, …columns}]}` plus `numeric` (sorted column names) for sheets in `NUMERIC_COLUMNS` (Event_Costs). `enums` = static lists + the tenant's `_Lists` + the method registry; for Event_Costs also `Event_ID` = the tenant's Events `Event_ID` values (unique, sheet order; only when Events has any). A later table whose migration has not run reads as empty |
-| POST/PUT/DELETE | /db/table/{sheet}/row | Add / edit (a key change renames) / delete one row. Text typed in a numeric column is stored as a number (§B3.1). Saving to a later table whose migration has not run → error "<Sheet> needs a one-time database update: run supabase/migrations/<file> in the Supabase SQL editor." |
+| POST/PUT/DELETE | /db/table/{sheet}/row | Add / edit (a key change renames) / delete one row. Text typed in a numeric column is stored as a number (§B3.1). Saving to a later table whose migration has not run → error "<Sheet> needs a one-time database update: run supabase/migrations/<file> in the Supabase SQL editor." Since backend 16f440f a POST / PUT on Fleet, Unit_Movements, Components or Thrust_Map (sheet name in any case) then runs `sync_components` (§B3.2 Components) and adds `components: {added: [ids], updated: [ids]}` to the answer; a sync failure leaves the row saved and adds `components_error` (the delete does not sync). Tests `tests/store/test_components_sync.py`: a Fleet row ZZ-FAK (ZZ320, LH QX1001, RH QX1002, APU QA9001; Thrust_Map ZZ320 → V2527-A5) adds the three (ENGINE LH / RH, APU APU, Installed_On_Tail ZZ-FAK); a Unit_Movements row QX7777 ZZ-FAK RHENG from 2020-01-01 adds QX7777 ENGINE RH on ZZ-FAK; a typed Unit_Type "TYPED-X" stays |
+| POST | /db/components/sync | Backend 16f440f: runs `sync_components` now → `{ok: true, added: [Component_ID], updated: [Component_ID]}` (one upsert, reason "components follow fleet / installations", only when something changed). Called by the Lease Manager once when a database is open (frontend b9afc5f, §B7.5) |
 | DELETE | /db/table/{sheet}/rows | Erase this tab (every row of one sheet) |
-| GET | /db/rates/{lease} | Rate cards per event and unit (matrix by year, `rate_from` per year, applied, revisions, covers, LLP fields, running and history from the forecast; §B5.13) |
+| GET | /db/rates/{lease} | Rate cards per event and unit (matrix by year, `rate_from` per year, applied, revisions, covers, LLP fields, running and history from the forecast; §B5.13). Since backend e87ecfa it also reads Fleet, Components and Events; each card has `label`, `adjustment.mode`, `rate_charged_now`, `charged_by_year`, `charged_source` and, from the forecast (`charged_from_lines`; the all-units card without the units that have their own card), `running`, `history`, `charged_by_unit_year` |
 | POST | /db/rates/{lease}/event | Edit a rate in place: editable columns + Params keys reimbursement, event_cost, event_cost_escalation_pct, event_cost_date, lessor_contribution, lessor_contribution_escalated, ratio_lookup, initial_ratio, running_rate, running_rate_date, llp_source, llp_reserve, stub_pct, llp_escalation |
-| POST | /db/rates/{lease}/setting {mode monthly \| annual_reconciliation} | Rate adjustment |
+| POST | /db/rates/{lease}/setting {mode monthly \| annual_reconciliation} | Rate adjustment (`annual_reconciliation` = ANNUAL_TRUE_UP, §B5.6). This route and `POST …/event` find the rate with ids compared trimmed (`_same_rate`, `_txt_id`: blank / "nan" / "none" = "") since e87ecfa; 404 "No such rate." |
 | POST | /db/rates/{lease}/escalation {year, pct, onward} | One year's or "from year on" escalation; pct null removes it |
-| DELETE | /db/rates/{lease}/event?event_id&unit_id | Delete a rate: its Lease_Events rows (all periods) and Rate_History rows; 404 "No such rate." if none (ids compared as stored, untrimmed). Since frontend 1077b95 the app sends `&drop_tables=true` and reads `removed.rate_tables`; the backend has no such parameter and answers no `removed`, so the frontend removes the unused rate tables itself (§B7.5) |
+| DELETE | /db/rates/{lease}/event?event_id&unit_id&drop_tables&dry_run (also /db/rates/{lease}/setting, same parameters) | Backend e87ecfa (store `delete_rate`, alignment item 7): ONE write (one audit entry) removes the rate's Lease_Events rows (every period) and Rate_History rows, and with `drop_tables=true` the Rate_Tables rows of the tables (Rate_Table_ID of those rows) that no other Lease_Events / Rate_History row of any lease uses. Ids compared trimmed (a stored Unit_ID "nan" / "none" = blank = all units). → `{ok, removed: {lease_events: n, rate_history: n, rate_tables: [ids]}}`; `dry_run=true` → the same with `dry_run: true`, nothing written. 404 "No rate <event>[ <unit>] on lease <lease>.". Test `test_delete_rate_one_change_trimmed_ids_and_unused_tables`: PRSV "V81003 " (two periods, T-PRSV-A and T-SHARED; Rate_History T-PRSV-B and 251) → removed {2, 2, [T-PRSV-A, T-PRSV-B]} (T-SHARED stays, V81005 uses it); again → 404; `/setting` for V81005 without drop_tables → rate_tables []. Before e87ecfa: two writes, untrimmed ids, no `drop_tables` (the frontend of 1077b95 removed unused tables itself, §B7.5) |
 | POST | /db/rate-table | Save a whole rate table + the Lease_Events / Rate_History row that uses it, in one change |
 | POST | /db/leases/{lease}/rename {new_id} | Rename a Lease_ID everywhere (sheets, table IDs `<id>-…`, documents) |
 | POST | /db/leases/{lease}/rent-steps?reload=true, body `{date, rent, currency?, esc_pct?, esc_date?, esc_freq?, reason = "Amendment", notes?}` | The rent changes from a date: split the Lease_Periods period containing it (first day = update that period), renumber, shift later Period_No of Lease_Events / Rate_History, copy the split period's Lease_Events rows to the new part; a lease with no rent writes the Fleet record's rent into Period 1 (§B5.8.1). 404 unknown lease; 400 bad date, negative rent, no delivery / redelivery dates, date outside the lease |
 | DELETE | /db/leases/{lease}/rent-steps/{period_no}?reload=true | Remove a rent step: the period joins the one before it; its Lease_Events rows move to that period unless it has its own row for the event / unit, and its Rate_History rows move to that period; later Period_No move down by 1 (§B5.8.1). 400 for period 1 or a number beyond the last period |
-| GET | /db/reserves/{lease}?as_of&last_invoice | Reserve per event: entered balance, claims, balance at today / last invoice / a date, next projected claim. Items are keyed by (Event_ID, Unit_ID) from the lease's non-EOL Lease_Events rows (plus claims in MR_Ledger); `balance_now` / `projected_claims` hold one entry per forecast unit. The all-units item (blank Unit_ID) leaves out the units that have their own item for the same event (backend 5376249), so an own-rate engine shows only on its own line |
+| GET | /db/reserves/{lease}?as_of&last_invoice | Reserve per event: entered balance, claims, balance at today / last invoice / a date, next projected claim. Items are keyed by (Event_ID, Unit_ID) from the lease's non-EOL Lease_Events rows (plus claims in MR_Ledger); `balance_now` / `projected_claims` hold one entry per forecast unit. The all-units item (blank Unit_ID) leaves out the units that have their own item for the same event (backend 5376249), so an own-rate engine shows only on its own line. Since backend e87ecfa: each item has `label` (§B5.18) and each `balance_now` entry its `label` (a unit of the all-units item: `rate_label(event, covered=[unit], others=…)`); an MR_Opening_Balances row or MR_Ledger claim goes to its own item, else to the all-units item when that item covers the unit now (`covered_now`; the entry then carries `unit_id`), else to **`orphans`** `[{event_id, unit_id, label, opening, claims}]` (no matching rate; listed apart, never in `items`). Ids compared trimmed. Test `test_reserves_labels_orphans_and_move`: LLP all-units "LLP · RH V81005 (other units)" holds the V81005 balance 538,439.00; PRSV blank 2,220,131.82 and PRSV V81090 2,180,057.35 are orphans |
+| POST | /db/reserves/{lease}/orphans/move {event_id, unit_id, as_of, to_event_id, to_unit_id, dry_run?} | Backend e87ecfa (store `move_opening_balance`): re-keys one MR_Opening_Balances row (same lease, event, unit, As_Of day) to a rate of the lease in one change; Notes get "moved from <event>[ <unit>]". 400 "as_of is required (the balance date).", "to_event_id is required.", "The balance is already on that rate."; 404 "No rate … on lease …" / "No balance <event>[ <unit>] on <date> for lease <lease>."; 409 "The rate … already has a balance on <date> — remove one first.". → `{ok, moved: {from, to}}`. Remove = the usual row delete |
 | GET | /db/claims/check?lease_id&event_id&date&amount&unit_id&currency&invoice&contribution&reference&old_reference | Claim check before saving (reads only, §B5.12); 404 "Lease <id> not found." See below |
 | GET | /db/provisions/{lease} | Provisions, reductions to date, replaced engines, installations |
-| POST | /db/movements/read, /db/movements/save | Installations file for provisions |
+| POST | /db/movements/read, /db/movements/save | Installations file for provisions. Since e87ecfa the reader also returns Installed_TSN / Installed_CSN / Removed_TSN / Removed_CSN (§B8); since 16f440f `/save` also runs `sync_components` (`components` in the answer) |
+| GET | /db/movements/template | Backend e87ecfa: `installations_sample.xlsx`, sheet Unit_Movements, every Unit_Movements column, two fictional rows (V10001 TS-ABC LH from 2024-03-15, Part_No V2527-A5, Installed_TSN "35120:00", Installed_CSN 16020, Notes "Example — replace"; V10002 TS-ABC RH 2021-06-02 → 2024-03-14, "28010:30" / 13100 → "33250:15" / 15400) |
 | POST | /contracts/read (file, amendment, lease_id), /contracts/apply | Claude reads a contract → proposal → apply; the file is kept |
 | POST/GET/DELETE | /documents, /documents/{id}/file, /documents/{id}, /documents/{id}/extract, /documents/{id}/lines, /approval-preview, /approve, /reject | Documents and invoice workflow (Part A §7.1). Since backend 8480c71 `POST /documents/{id}/lines` (`save_invoice_lines`) refuses with 409 "Lines of this invoice are already approved." once any line is approved |
 | GET | /documents?kind&invoice_no&doc_type&category&from&to&status | Every document (database + this session). Filters (8480c71, plan §8, for the Documents Contracts / Invoices tabs): `kind` Contract / Invoice / Statement / Other (any case; else 400 "kind must be Contract, Invoice, Statement, Other."); `invoice_no` (contains); `doc_type` invoice / credit_note / debit_note (else 400 "doc_type must be invoice, credit_note or debit_note."); `category` rent / maintenance / claims; `from` / `to` YYYY-MM (the invoice's months overlap); `status` board or stored status (an invalid category / from / to / status → 400 "Invalid <key>: <value>."). Invoices carry `doc_type`, `doc_type_label`, `refers_to`, `categories`, `month_from`, `month_to`, `board_status`. No filter → the full list (invoices enriched). Test `test_documents_filters`: a contract, INV-0001 (maintenance, Oct), INV-0002 (rent, Nov, approved with difference), CN-0003 (credit note refers INV-0001) → kind=Contract → [contract]; kind=invoice → the three; invoice_no=CN → [CN-0003]; doc_type=credit_note → [CN-0003]; category=rent → [INV-0002]; from=2026-11&to=2026-12 → [INV-0002]; to=2026-10 → [INV-0001, CN-0003]; status=to_review → [INV-0001, CN-0003]; kind=Fax, doc_type=receipt, category=fuel, from=2026-13, status=lost → 400. Since backend fd2fa77 `status=awaiting_invoice` → 400 "status awaiting_invoice is a board cell status (a month with no invoice yet), not an invoice: open Invoice Controlling to see the awaiting months." |
@@ -3089,7 +3353,7 @@ has an in-memory session bucket.
 | POST | /db/invoice-control/documents/{doc_id}/lease {lease_id, month?, category?} | The user picks the lease of an uploaded invoice: its lines are matched to that lease's rates (no new AI call); 400 without lease_id; 409 when a line is already approved or the lease has no rates / rent. → as the upload, `lease_reason` "lease chosen" |
 | GET | /db/invoice-control/documents/{doc_id} | Review of one invoice: `{document (+ board_status), file_url "/db/invoice-control/documents/<id>/file", lease_id, asset_id, category, needs_lease, lease_candidates, lines, cells}` (409 without a database) |
 | GET | /db/invoice-control/documents/{doc_id}/file | The stored file, inline (`Content-Disposition: inline; filename="…"`); another user gets 404 |
-| POST | /db/invoice-control/{lease_id}/assign {doc_id, line_no, rate_label?, month?, confirm?} | Assign one line to a rate or "Rent" and a month → `{doc_id, status, line, cells, checks, needs_confirmation}` (`checks` / `needs_confirmation` since fd2fa77). Since fd2fa77 `rate_label` may be left out to change only the month (the line keeps its rate; a Rent line → "Rent"; none → 400 "rate_label is required: the line has no rate yet."); an other charge → 422 "Line <n> is an other charge ('<description>'): interest, fees and taxes never count as rent or maintenance reserves — leave it as other or reject it."; `confirm: true` confirms the confirm-type checks at once. 400 when doc_id / line_no is missing ("doc_id and line_no are required."), the lease has no such rate ("Lease <id> has no rate '<label>'.") or no month is known ("month is required (YYYY-MM): the line has none."); 404 line / invoice not on the lease; 409 approved line |
+| POST | /db/invoice-control/{lease_id}/assign {doc_id, line_no, rate_label?, month?, confirm?} | Assign one line to a rate or "Rent" and a month → `{doc_id, status, line, cells, checks, needs_confirmation, learned}` (`checks` / `needs_confirmation` since fd2fa77; `learned` = `{wording, event_id}` when the line's wording was taught as another name of the event, else null — backend 16f440f, §B5.16). Since fd2fa77 `rate_label` may be left out to change only the month (the line keeps its rate; a Rent line → "Rent"; none → 400 "rate_label is required: the line has no rate yet."); an other charge → 422 "Line <n> is an other charge ('<description>'): interest, fees and taxes never count as rent or maintenance reserves — leave it as other or reject it."; `confirm: true` confirms the confirm-type checks at once. 400 when doc_id / line_no is missing ("doc_id and line_no are required."), the lease has no such rate ("Lease <id> has no rate '<label>'.") or no month is known ("month is required (YYYY-MM): the line has none."); 404 line / invoice not on the lease; 409 approved line |
 | POST | /db/invoice-control/{lease_id}/decide?reload=true {doc_id, line_nos: [..] \| "all", decision: approve \| approve_over_limit \| approve_additional \| reject \| reject_duplicate \| reopen, reason?, confirm?} | Decide lines (§B5.16) → `{doc_id, decision, status, skipped, line_nos, lines, replaced: [{doc_id, line_no}], ledger, balances, cells}`; approved MR lines posted to MR_Ledger; then the session reloads (`_after_edit`). Since fd2fa77: lines with open checks are held (named line → 409 `{message, line_no, checks}`; "all" → listed in `skipped`, 409 when nothing else is left); approve_over_limit needs a reason (400 "A reason is required to approve over the limit."); reopen needs a reason and takes the postings back; `balances[]` carry `before`, `after`, `change`, `source` ("cash flow" / "ledger") |
 | POST | /db/invoice-control/{lease_id}/split {doc_id, line_no, parts: [{rate_label, amount, quantity?, month?}]} | Since fd2fa77: split one pending line across rates (§B5.16) → `{doc_id, status, split_from, lines, cells}`. 400 "doc_id, line_no and at least two parts are required." / "each part must be {rate_label, amount, quantity?}." / "Part <i>: lease <id> has no rate '<label>'." / "Part <i>: amount must be a number." / "Part <i>: quantity must be a number." / "Part <i>: month is required (the line has none)." / "Line <n> has no amount to split." / "The parts add up to <sum>; the line is <amount>."; 404 "Line <n> not found on this invoice."; 409 no rates / rent, or the line is approved |
 | POST | /db/invoice-control/documents/manual {header, lines} | Since fd2fa77: enter an invoice by hand (§B5.16) → the upload answer + `entered_by_hand: true`. 400 on a missing invoice_no, empty lines, bad doc_type, line_type, amount or month; 409 when the given lease has no rates or rent |
@@ -3103,7 +3367,7 @@ has an in-memory session bucket.
 | GET/POST | /db/engines/template, /read, /save; GET /db/engines/locations | Engines log |
 | GET/POST | /db/llp-catalog/template, /read (engine_type), /save | LLP catalogue (merges price years into Price_History) |
 | GET/POST | /db/thrust-map/template, /read, /save | Thrust map |
-| GET/POST | /db/llp-registry/template, /read (unit_id), /save {rows, replace = true} → {saved, removed} | LLP registry |
+| GET/POST | /db/llp-registry/template, /read (unit_id), /save {rows, replace = true} → {saved, removed} | LLP registry. Since e87ecfa the template has every LLP_Registry column (§B8) and `/read` takes Unit_Kind (blank = ENGINE) and Counter (blank = FC) |
 
 **`GET /db/claims/check`** (backend a45e236) gathers the inputs of `check_claim` (§B5.12):
 - **Rate:** the Lease_Events rows of the lease and event whose `Unit_ID` is `unit_id` or blank;
@@ -3339,6 +3603,11 @@ has an in-memory session bucket.
   API error), the page shows only the title "Lease Manager" and the message "Cannot reach the
   server — check your connection and reload. Your database is not affected." (8ed2787).
 - **No database yet:** the start screen offers "Save to my database" / "Start my database".
+- **Components follow Fleet** (frontend b9afc5f): when a database is open (`hasDb`), the page calls
+  `api.componentsSync()` (`POST /db/components/sync`, §B6.3) once per visit; when it added or
+  updated rows every query is refreshed; errors are ignored silently. [code note: the comment says
+  "only fills blanks, never overwrites a typed value"; the backend also moves Installed_On_Tail /
+  Position to the installation open today, §B3.2.]
 - **Root:** `<div className="lm space-y-6">` (the `lm` class scopes the Lease Manager CSS, see
   "Visual polish" at the end of this section), then `PageHeader` "Lease Manager".
 - **Filter bar** (`<div className="lm-bar flex flex-wrap items-end gap-3 rounded-xl border
@@ -3606,7 +3875,9 @@ table, Rent schedule, Maintenance compensation).
     planned rate table row not reported as removed (`DELETE /db/table/Rate_Tables/row`, key
     Rate_Table_ID, Ratio, Derate; a 404 there is ignored). Every row delete but the last sends
     `?reload=false` (one forecast reload at the end). A result with `ok: false` throws its
-    messages (else "Not deleted"), shown as an error.
+    messages (else "Not deleted"), shown as an error. Since backend e87ecfa the route itself
+    compares ids trimmed, honours `drop_tables` and answers `removed` (§B6.3), so the 404
+    fallback and the extra table deletes only run against an older backend.
   - Card keys are unique (`cardKey`: "<event>|<unit>", repeats "#1", "#2" …), because a rate can
     have one card per lease period and a repeated key left a deleted row on screen.
   - Before 1077b95: inline confirm "Delete this rate?" deleting every period of the rate and its
@@ -4178,7 +4449,9 @@ hides and formats.
 - Months are written "Mon YYYY" (`monthLabel`, e.g. "Sep 2026") everywhere on screen; amounts
   with 2 decimals, quantities with 1.
 
-**Filter bar** (sticky under the top bar, `data-testid="cf-filters"`), top to bottom:
+**Filter bar** (sticky under the top bar, `data-testid="cf-filters"`; since frontend cd88304
+`lm-bar sticky top-16 z-40 … rounded-xl border border-border bg-card px-4 py-3 shadow-md` — solid
+card background and z-index 40, before `z-20 … bg-card/95 … backdrop-blur`), top to bottom:
 - Row 1:
   - **Asset kind** switch (segmented, group "Asset kind"): Aircraft | Engine | APU. A kind with no
     asset is disabled. On first load the page opens on Aircraft; when no aircraft exists it moves
@@ -4382,7 +4655,9 @@ zero; "Nothing this month" when none.
    2027 in shop 13 d, tooltip items FH, FC, APU h, In shop, 900111, APU-7; Sep 2026 0.
 
 **Monthly table** (panel "Monthly", max height 68 % of the window, sticky header, first column and
-footer):
+footer; since frontend cd88304 its scroll box has `className="isolate"` — its own stacking context,
+so the sticky header and month column scroll under the filter bar; every `TableWrap` of
+`components/ff/ui.tsx` is `isolate` too):
 - Header row 1: "Month" (over both header rows), one group per shown rate label (four columns,
   label as the API gives it), "Month total". Header row 2: per rate the unit ("FH", "FC", "APU h",
   "Month"; "Qty" when unknown), "Rate", "Amount", "Balance"; then the Month total columns
@@ -4766,11 +5041,15 @@ min(1500px, 96vw)). With several documents, tabs "Document 1", "Document 2", …
   "Confirmed: Quantity unit FC does not fit"),
   **Rate** + ⓘ (`rate`) — a select (aria-label "Rate for line <n>") with "Assign…" and the rate
   labels (the grid columns of the document's first month, "Rent" for a maintenance / claims
-  document, and the lines' own labels); choosing one posts assign with the line's month; disabled
+  document, and the lines' own labels); choosing one posts assign with the line's month (since
+  frontend cd88304, when the answer has `learned`, a success toast 'Learned: "<wording>" =
+  <event_id>' with the description "Next invoices with this wording are matched automatically.";
+  type `IcLearned {wording, event_id}`, `IcAssignResult.learned?`); disabled
   for an approved line; since 44d3b98 under it a month input (aria-label "Month for line <n>",
   the line's month, disabled for an approved line) — a new month posts assign with the month
   only, no rate (test `{doc_id: "d2", line_no: "1", month: "2026-10"}`); without a lease the
-  cell reads "Pick the lease" —, **Estimate**,
+  cell reads "Pick the lease" —, **Estimate** (since frontend cd88304 with, when the cell has a
+  rate, a second line "rate in force <rate 2 dp>" in 11 px grey, `data-testid="rate-now-<n>"`),
   **Invoiced** (since 44d3b98 blank when only other-currency amounts exist, each "<amount>
   <currency>" in amber below; "—" when none), **Difference** (red / amber as on the board; "—"
   when the currency differs) of the line's grid cell, **Why** (the cell's explanation, else the
@@ -4944,6 +5223,11 @@ difference), `invoice-control-api.test.ts` 9, `invoice-reminders-config.test.tsx
 
 ## B8. Upload formats
 
+Since backend e87ecfa every sample with a table behind it carries every column of that table (test
+`test_every_sample_has_every_column_of_its_table`: LLP registry, LLP catalogue — except
+Price_History, kept by the app —, thrust map, installations). The full sample / template workbooks
+under `assets/` (built by `scripts/`) are not rebuilt.
+
 Every upload tab reads any sheet layout. The header row can sit under a title block: the reader
 tries skipping 0–5 rows (0–7 for the LLP registry). Column names match case-insensitively through
 aliases. Each tab offers a sample file with 2–3 example rows.
@@ -4954,9 +5238,9 @@ aliases. Each tab offers a sample file with 2–3 example rows.
 | Derate | Tail / Serial, From, To, Average derate % | A tail expands to its engines. A value between 0 and 1 is × 100. Per month into Derate. | `derate_sample.xlsx`, sheet Derate, columns Tail / Serial, From, To, Average derate %: the first 2 engines of the database (else V10001, V10002), 2026-10-01 → 2026-10-31, 12.5 and 10.0. |
 | Engines log | Date, Booking (INST… / ON / FIT = install; REM… / OFF = removal), SN / BN, A/C, Position, TSN (h:mm or duration), CSN, PartNo | Sorted per unit and date (removal before install on the same day). An install while a period is open closes the old one that day, with an issue. A removal with no open install → Notes "Installed before dd/mm/yyyy (first record of the file)". On save, such a removal closes the matching open period already in the database. Locations = the latest period per engine. | 3 rows: V10001 removal, V10003 install, V10001 install on SX-ABD |
 | LLP catalogue | Engine type, P/N, Thrust, Description, Life limit, Price, Currency, Price year, year columns ("2025", "Price 2026") | One row per engine type + P/N + thrust. Year columns become Price_History. Save merges years with the saved ones; Price_Year / Catalog_Price = the latest year. Engine type can be given on screen. | V2500-A5 PN-0001: 2026 520,000, 2027 548,600; PW1100G-JM PN-0101 33K 690,000 |
-| LLP registry | Engine_SN, LLP_PN, LLP_SN, Description, CSN, Life_Limit, Cycles_Remaining (aliases) | CSN = limit − to-go, or to-go = limit − CSN. Rows get Unit_Kind ENGINE and Counter FC; SLSV = CSN (or 0). Replace (default on) removes that unit's parts not in the file → `removed`. | 3 rows |
+| LLP registry | Unit_ID (unit_id, esn, engine serial, engine s/n, engine sn, engine, apu serial, apu s/n, unit), LLP_PN, LLP_SN, Description (description, part name, name, nomenclature), CSN (csn, cycles since new, cycles used, slsv, cycles), Limit_Cycles (limit_cycles, life limit, limit, cycle limit, certified life), ToGo (togo, to go, cycles remaining, remaining, cycles to go), Unit_Kind (unit_kind, unit kind, kind), Counter (counter) | CSN = limit − to-go, or to-go = limit − CSN. Unit_Kind from the file (upper case; blank = ENGINE) and Counter from the file (upper case; blank = FC) since backend e87ecfa (before: always ENGINE / FC); SLSV = CSN (or 0). Replace (default on) removes that unit's parts not in the file → `removed`. | `LLP_registry_sample.xlsx`, sheet LLP_Registry, every LLP_Registry column in table order (Unit_ID, Unit_Kind, LLP_PN, LLP_SN, Description, Counter, Limit_Cycles, ToGo, SLSV, Expected_Date; since e87ecfa — before: Engine_SN, LLP_PN, LLP_SN, Description, CSN, Life_Limit, Cycles_Remaining): V10001 ENGINE PN-0001 / SN-0001 Fan disk FC 20,000 / 5,800 / 14,200; V10001 ENGINE PN-0002 / SN-0002 HPT stage 1 disk FC 20,000 / 650 / 19,350; A20001 APU PN-0501 / SN-0501 Turbine wheel FC, no limit, SLSV 8,100. It reads back as written (last row A20001, APU, FC). |
 | Thrust map | Aircraft_Type, Engine_Type, Thrust, Notes | Thrust normalised (27,000 → 27K) | A320neo PW1100G-JM 27K; A321neo 33K; A320ceo V2500-A5 27K |
-| Installations (Lease Manager → Engines & APU, "Upload file") | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes (aliases) | Positions normalised to LH / RH / APU. Installed_TSN / Installed_CSN are not read from the file yet (they are typed in the Engines & APU form; alignment round item 3, §B12) | — |
+| Installations (Lease Manager → Engines & APU, "Upload file") | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes (aliases); since backend e87ecfa the counter columns (`_move_col`): a header containing the word / prefix / suffix "tsn" or "csn" (also "_tsn", " csn") → Installed_TSN / Installed_CSN, or Removed_TSN / Removed_CSN when the header contains "remov" or the word "off" | Positions normalised to LH / RH / APU. TSN as hours: "h:mm" text or a number (`_hours`; "41250:30" → 41250.5); CSN a number (`_num_or_none`); blank → null. Saving (`POST /db/movements/save`) aligns Components (16f440f). Tests `test_installations_upload_reads_tsn_and_csn_at_installation`: the sample reads Installed_TSN 35,120.0 / CSN 16,020 and Removed_TSN 33,250.25 / CSN 15,400; CSV "ESN;Aircraft;Position;Installation date;Removal date;TSN at installation;CSN at installation" row "V99001;SX-DVS;LH;16/03/2026;;41250:30;20110" → 2026-03-16, 41,250.5, 20,110, saved as such | `installations_sample.xlsx` (`GET /db/movements/template`, backend e87ecfa): sheet Unit_Movements, every Unit_Movements column (Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes, Part_No, Installed_TSN, Installed_CSN, Removed_TSN, Removed_CSN); rows V10001 TS-ABC LH from 2024-03-15 (V2527-A5, "35120:00", 16020, Notes "Example — replace") and V10002 TS-ABC RH 2021-06-02 → 2024-03-14 ("28010:30", 13100 → "33250:15", 15400) |
 | Full workbook | All sheets of §B3 | Excel upload (session) → optional save to the database with preview and conflict resolutions | Guide & Templates: template and test database |
 | Invoice (Invoice Controlling; routes `POST /db/invoice-control/upload` and `/{lease_id}/upload`, backend 8480c71; screens since frontend 30c95bc: header "Upload invoice" and the board's "Upload invoice" dialog, §B7.8) | A PDF (or PNG / JPEG) lessor invoice, credit note or debit note, max 25 MB; read by Claude (no column names) | Database mode only. Lines saved to Invoice_Lines as pending; nothing reaches the calculations before a decision (§B5.16). Since backend fd2fa77 / frontend 44d3b98: the same file again → the notice "This file was already uploaded on <D Mon YYYY> (invoice <no.>)" with Open; reading unavailable → the "Enter invoice by hand" form (also offered by choice: board dialog and Find invoices "Enter by hand"; `POST /db/invoice-control/documents/manual`) | — (tests use fictional, stubbed readings) |
 | Accounting_Calendar (sheet of the full workbook; backend 8480c71; no upload tab; typed in My Database → Config → Accounting calendar since frontend 30c95bc) | Month (YYYY-MM), Close_Date, Notes | Merged by Month; saving needs migration 20261217000200 on Supabase | — |
@@ -5017,8 +5301,69 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   steps (§B5.8.1). An amended rate keeps the contract's escalation (Amend hint "(kept)", §B5.3).
   Event costs follow the same rule: a new price is a new Event_Costs row with a later
   Active_From_Year, and older rows stay as history (§B5.14).
+- **One rate, one label** (alignment round, backend e87ecfa). Every screen names a rate "<event> ·
+  <position> <serial>" (an all-units row: the units it covers now, "(other units)" when others have
+  their own row; airframe / combined rate: the event) and shows the same rate charged, from one
+  backend source (§B5.13, §B5.18). The adjustment words on screen are "Monthly" / "Annually" and
+  the yearly line is "Annual adjustment". Nothing is charged before its start date (rent: "Rent
+  charged from"; MR: the rate's start); nothing is projected without a status.
 
 ## B10. Change log (newest first)
+
+### 2026-12-18 — v1.17 (alignment backend e87ecfa; other invoice names and Components sync 16f440f; frontend cd88304, b9afc5f; live migrations)
+- **Backend e87ecfa** (alignment round items 2, 4, 5, 6, 7, 8, 10, 12; spec
+  `docs/finance/specs/cashflow_by_asset_IMPLEMENTED.md` "Alignment round 2026-12-18"):
+  - #8 annual adjustment: rate charged from Rate_History held flat to the next adjustment date,
+    adjustment dates (blank = each year end, posted in January), year ratio Σ FH ÷ Σ FC → matrix
+    escalated → adjusted rate, one line type `ANNUAL_ADJUSTMENT` (Line_Type Adjustment, "Annual
+    adjustment") moving the reserve, next rate charged = adjusted × escalation, projected years
+    alike; worked example 251.00 → 269.10 → 50,680.00 debit Jan 2027, 2027 rate 278.5185, 2027
+    −64,273.50 credit Jan 2028; monthly mode unchanged (§B5.6, §B5.1, §B5.3, §B5.11, §B5.15).
+  - #12 / #6 one rate and label: `financial/labels.py` (§B5.18); `rates_view` keys `label`,
+    `rate_charged_now`, `charged_by_year`, `charged_source`, `adjustment.mode`; `charged_from_lines`
+    with `charged_by_unit_year` (§B5.13); Cash Flows and Invoice Controlling labels "PRSV · LH
+    900111" (was "PRSV ESN 900111"), earlier stored labels still resolve (`legacy_key`; §B5.15,
+    §B5.16); Reserves `label`, `orphans`, `POST /db/reserves/{lease}/orphans/move` (§B6.3).
+  - #7 rate delete in one write with trimmed ids, `drop_tables`, `dry_run`, `removed`; also
+    `DELETE …/setting`; POST `/event` and `/setting` compare ids trimmed (§B6.3, §B7.5).
+  - #4 start dates: MR from Rate_Start_Date, else the first Rate_History Effective_From, with the
+    day share of its month; rent from Period 1's Period_Start; months before it belong to Period 1
+    for the rates (§B5.4, §B5.8).
+  - #2 no status, no projection: `has_status`, `Projection.missing_status`, `GET
+    /forecast/missing-status`, Config `Project_Without_Status`, EOL not computed for such events,
+    finance `has_status` counts Last_SV_Date (§B4.3, §B4.4, §B5.7, §B5.15, §B3.2 Config, §B6.2).
+  - #10 `infer_unit_types` (Thrust_Map, then aircraft family) used by the projection and finance;
+    missing-status reason `no_unit_type` and the inferred-type words in `not_in_events` (§B4.10,
+    §B5.15).
+  - #5 LLP registry sample with every column and reader taking Unit_Kind / Counter; `GET
+    /db/movements/template`; installations reader with Installed / Removed TSN and CSN (§B8,
+    §B3.2 Unit_Movements, §B6.3).
+  - Files: `api/db_routes.py`, `api/main.py`, `financial/{cashflow_asset, engine, invoice_control,
+    labels (new), loader, methods/annual_true_up, rates_view, reconcile}.py`, `store/base.py`,
+    `store/extract.py`, `technical/engine.py`, FIX_QUEUE (+1 frontend item), tests
+    `tests/finance/test_alignment_20261218.py`, `tests/store/test_alignment_routes.py` and label
+    / line-type updates in eight other test files.
+- **Backend 16f440f**: `sync_components` + `POST /db/components/sync`, run after Fleet /
+  Unit_Movements / Components / Thrust_Map row edits and the installations save (§B3.2, §B6.3);
+  invoice wording: `alias_key`, `learned_aliases` from Config "Invoice_Alias: <wording>" =
+  Event_ID, industry wording rules, `_by_order` LH-then-RH split at confidence 0.6 "by line order
+  (…) — check", assign teaches the wording and returns `learned`; `explain` adds `rate_invoiced` /
+  `rate_in_force` and " · invoiced X, rate in force Y" (§B5.16, §B3.2 Config). Tests
+  `tests/finance/test_invoice_aliases.py`, `tests/store/test_components_sync.py`.
+- **Frontend cd88304**: `TableWrap` and the Cash Flows monthly table `isolate`; Cash Flows filter
+  bar `z-40`, solid `bg-card`, `shadow-md` (§B7.7); review drawer "rate in force …" under each
+  estimate and the toast 'Learned: "<wording>" = <event>' with its description (§B7.8).
+- **Frontend b9afc5f**: `api.componentsSync()`; the Lease Manager calls it once when a database is
+  open (§B7.5).
+- **Live database**: migrations `20261217000100_event_costs.sql` and
+  `20261217000200_accounting_calendar.sql` run on 2026-12-18 and verified (both tables, 8 policies,
+  notification kinds incl. `invoice_not_received` / `month_close_due`, `erase_tenant()` covering
+  both) (§B3.6, §B12).
+- **Roadmap**: the approved plan `docs/finance/PLAN_20261218_FULL.md` (§B12 item 10, not built).
+- Inconsistencies noted: the ANNUAL_TRUE_UP registry still declares `adjustment_date` required
+  though a blank date now means "each year end"; the b9afc5f comment says Components sync "never
+  overwrites a typed value" while it moves Installed_On_Tail / Position to the open installation;
+  the committed frontend tests still mock the earlier label wording ("PRSV ESN 900111").
 
 ### 2026-12-18 — v1.16 (Invoice Controlling screens of the review fixes)
 Frontend 44d3b98 (13:30). Backend unchanged since fd2fa77 (its uncommitted working-tree edits are
@@ -5886,10 +6231,8 @@ remains:
 - the forwarding e-mail address that drops invoices into the review list (plan §5, "later");
 - the FIX_QUEUE `status=awaiting_invoice` item is done in backend fd2fa77 (400 with a hint), though
   the file still lists it;
-- migration `20261217000200_accounting_calendar.sql` (and `20261217000100_event_costs.sql`) not
-  yet run on the live database: until then Accounting_Calendar reads as empty there (and the
-  widened `notifications_kind_check` for `invoice_not_received` / `month_close_due` is not in
-  place) — the user decides live migrations (§B9);
+- ~~migrations `20261217000100_event_costs.sql` and `20261217000200_accounting_calendar.sql` not
+  yet run on the live database~~ — both run on 2026-12-18 (§B3.6);
 - the reserve-balance panel text and the old `src/lib/db.ts` helpers (item 7 below).
 
 **1. Cash Flows page rebuilt in place** (`/cashflows`, not in Lease Manager) — **built** (frontend
@@ -5952,7 +6295,7 @@ reminder is the existing `invoice_pending_approval` notice; screens built in fro
 - Later (not now): a forwarding e-mail address that drops invoices into the review list.
 
 **4. Accounting close** (plan §6, user 2026-12-17; backend built in 8480c71, §B5.17 — Config
-keys, Accounting_Calendar with migration 20261217000200 (not run on the live database yet),
+keys, Accounting_Calendar with migration 20261217000200 (run on the live database 2026-12-18),
 reminders, Estimates for close + export; screens built in frontend 30c95bc: Config → Settings
 tips and the Accounting calendar sub-tab, Estimates for close, the bell links, §B7.4, §B7.8):
 - Settings (Config): `Close_Working_Day` (close of month M = working day N of month M+1, default
@@ -6028,7 +6371,7 @@ frontend 30c95bc:
   the word rule, §B9); the old page helpers `filterLines`, `monthlyTagged`, `tagOf` … are still in
   `src/lib/db.ts` with their tests.
 
-**8. Alignment round 18 Dec 2026 — in progress** (`docs/finance/ALIGNMENT_ROUND_20261218.md`,
+**8. Alignment round 18 Dec 2026 — backend built (e87ecfa, 16f440f); frontend partly** (`docs/finance/ALIGNMENT_ROUND_20261218.md`,
 committed with backend fd2fa77; user requests structured by the main session). Live facts recorded
 there (read-only, lease 3714 / SX-DVS): PRSV V13103 / V13105 RATIO_CURVE FH tables
 3714-PRSV-V13103-2026 / -V13105-2026 (10 rows, 189.21–409.72), escalation 3.5 %, Rate_History "251
@@ -6039,20 +6382,22 @@ MR_Opening_Balances (PRSV unit blank 2,220,131.82; PRSV V13090 2,180,057.35) and
 and "LLP each unit — None (starts at 0) — $538,439" on Reserves; engines V13103 / V13105 without
 Unit_Type (aircraft A320ceo → V2500). Requests and state:
 
-| # | Area | Request (short) | Owner | State (backend fd2fa77 / frontend 1077b95) |
+| # | Area | Request (short) | Owner | State (backend 16f440f / frontend b9afc5f) |
 |---|---|---|---|---|
 | 1 | Invoices | Upload failed: API 400 "too many union-type parameters" | backend | done (092c3ba, §B5.16) |
-| 2 | Event Log | An event with no status (no Unit_Status, Event_History or last-SV date) is never projected (Event Log, dashboard, cash flows); listed as missing status | backend | in progress (backend alignment agent) |
-| 3 | Engines & APU | "Installed" = the date, "Removed" → "Status" ("Removed <date>" / "On wing"), TSN / CSN at installation (asked as new columns TSN_At_Install / CSN_At_Install, editable, in the upload + sample), three on-wing cards; fleet-wide upload stays | backend + frontend | frontend done in 1077b95 with the existing columns Installed_TSN / Installed_CSN (§B7.5); upload + sample not yet (open item) |
-| 4 | Rent | Rent from a "Rent charged from" date, nothing before it; same for each rate from its Rate_Start_Date | backend + frontend | frontend "Rent charged from" done in 1077b95 (writes Period 1 Period_Start); backend part in progress |
-| 5 | LLP registry | Sample file gets Unit_Kind and every column the table shows; check all sample files against their tables | backend | in progress |
-| 6 | Reserves vs Rates | One label rule for every rate everywhere (event + position + serial; an all-units row names the units it covers now); orphan balances in a "Balances without a rate" block with Move to rate / Remove | backend + frontend | in progress (backend) |
-| 7 | Rates | Delete a rate works; it also removes its Rate_History and unused rate table, confirm lists what goes | backend + frontend | frontend done in 1077b95 (§B7.5); backend part in progress |
-| 8 | Cash flows / PRSV | Annual adjustment: monthly the rate charged (Rate_History) × FH; at each adjustment date ratio = ΣFH ÷ ΣFC of the year → matrix (escalated) → adjusted rate; true-up line "Annual adjustment" = (adjusted − charged) × ΣFH; next year's charged = adjusted × contract %; monthly adjustment as today; Rates, list, Cash Flows, Reserves show the same rate charged | backend + frontend | in progress (backend) |
+| 2 | Event Log | An event with no status (no Unit_Status, Event_History or last-SV date) is never projected (Event Log, dashboard, cash flows); listed as missing status | backend | done (e87ecfa: §B4.3, `GET /forecast/missing-status`, Config Project_Without_Status) |
+| 3 | Engines & APU | "Installed" = the date, "Removed" → "Status" ("Removed <date>" / "On wing"), TSN / CSN at installation (asked as new columns TSN_At_Install / CSN_At_Install, editable, in the upload + sample), three on-wing cards; fleet-wide upload stays | backend + frontend | frontend done in 1077b95 with the existing columns Installed_TSN / Installed_CSN (§B7.5); upload reads TSN / CSN and `GET /db/movements/template` done in backend e87ecfa (§B8); Components follow the installations since 16f440f |
+| 4 | Rent | Rent from a "Rent charged from" date, nothing before it; same for each rate from its Rate_Start_Date | backend + frontend | frontend "Rent charged from" done in 1077b95 (writes Period 1 Period_Start); backend done in e87ecfa (MR from Rate_Start_Date / first Rate_History date with day share; rates not tied to the rent start; §B5.4, §B5.8) |
+| 5 | LLP registry | Sample file gets Unit_Kind and every column the table shows; check all sample files against their tables | backend | done (e87ecfa, §B8; the `assets/` workbooks not rebuilt) |
+| 6 | Reserves vs Rates | One label rule for every rate everywhere (event + position + serial; an all-units row names the units it covers now); orphan balances in a "Balances without a rate" block with Move to rate / Remove | backend + frontend | backend done (e87ecfa: `labels.py` §B5.18, Reserves `label` / `orphans`, `POST …/orphans/move`); frontend pending |
+| 7 | Rates | Delete a rate works; it also removes its Rate_History and unused rate table, confirm lists what goes | backend + frontend | frontend done in 1077b95 (§B7.5); backend done in e87ecfa (one write, `drop_tables`, `dry_run`, `removed`; §B6.3) |
+| 8 | Cash flows / PRSV | Annual adjustment: monthly the rate charged (Rate_History) × FH; at each adjustment date ratio = ΣFH ÷ ΣFC of the year → matrix (escalated) → adjusted rate; true-up line "Annual adjustment" = (adjusted − charged) × ΣFH; next year's charged = adjusted × contract %; monthly adjustment as today; Rates, list, Cash Flows, Reserves show the same rate charged | backend + frontend | backend done (e87ecfa: ANNUAL_ADJUSTMENT §B5.6, rates_view keys §B5.13); frontend pending |
 | 9 | Cash flows | Classic lessor layout (per rate Qty / Rate charged / MR paid / Adjustment / Claim / Balance; months as columns or rows; adjustment rows highlighted; year subtotals; sections Rent · Reserves · Adjustments · Claims · Event costs · Net) | frontend | pending |
-| 10 | Cash flows | Understandable missing-status texts; unit type inferred from Thrust_Map / aircraft family | backend + frontend | in progress (backend) |
+| 10 | Cash flows | Understandable missing-status texts; unit type inferred from Thrust_Map / aircraft family | backend + frontend | backend done (e87ecfa: `infer_unit_types` §B4.10, `no_unit_type` text §B5.15; Components filled by `sync_components` 16f440f) |
 | 11 | Cash flows | Edit rate / Rate charged / Balance actions on each rate header (same dialogs as Lease Manager) | frontend | pending |
-| 12 | Alignment | Every screen reads rate, label, balance and dates from one backend source; consistency test Rates "rate now" == Cash Flows rate charged == Reserves | backend | in progress |
+| — | Invoices | Lines worded differently ("Engine Refurbishment") matched to the lease's rates; names taught by assigning a line; two same-wording engine lines split by line order; rate in force shown next to a rate difference | backend + frontend | done (backend 16f440f, §B5.16; frontend cd88304: "rate in force" under the estimate, "Learned" toast, §B7.8) |
+| — | Components | My Database → Components follows Fleet and the installations (engine / APU type from the thrust map) | backend + frontend | done (backend 16f440f `sync_components`, `POST /db/components/sync`; frontend b9afc5f, §B3.2, §B7.5) |
+| 12 | Alignment | Every screen reads rate, label, balance and dates from one backend source; consistency test Rates "rate now" == Cash Flows rate charged == Reserves | backend | done (e87ecfa, test `test_consistency_rate_charged_and_label_everywhere`, §B5.13) |
 
 **9. Fix queue after fd2fa77** (`docs/finance/specs/FIX_QUEUE.md`, eight items): "[backend] invoice
 list / documents `status=awaiting_invoice` filter never matches — drop it or map it." (done in
@@ -6065,3 +6410,15 @@ one" and "accruals"; remove the unused helpers in `src/lib/db.ts` (filterLines, 
 tagOf …) and their tests; `IC_HINTS.lessor` example with a fictional lessor name (it reads "Part of
 the lessor name. Example: Aercap."); show or delete the unused hints (CASHFLOW_HINTS mode / rates /
 ownShare / inShop; CF_TIPS entered / diff).
+
+Since backend e87ecfa `FIX_QUEUE.md` also lists "[frontend] Manual entry: invoice total and per-line
+type/rate/currency fields; inbox table: show lease reason on screen." (open).
+
+**10. Full plan of 18 Dec 2026 — the roadmap, not built yet** (`docs/finance/PLAN_20261218_FULL.md`,
+approved by the user 2026-12-18 ("GO"); in the backend working tree, not yet committed). Rules: no
+hard-coded or prefilled data, minimal text, never the word "correction", on screen no "computed" /
+"performed" / "accrual"; agents never touch deployed sites or the live database. Sections start
+with: 1. balances and claims always tied to a rate, including engine / APU replacement (same or new
+rate, the old balance stays with the old engine by default, optional carry / close); 2. Overview
+"Record from" date and rent periods (+ Add rent period); further sections follow in the file. None
+of it is described as built in this document until committed.
