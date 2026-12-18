@@ -131,6 +131,9 @@ class _UserState:
 STATE = _UserState()
 
 
+_AUTH_UNREACHABLE = object()   # sign-in service could not be asked: not the user's fault
+
+
 async def _verify_token(token: str):
     """Return the Supabase user id for a valid access token, else None. Cached briefly."""
     now = time.time()
@@ -145,7 +148,9 @@ async def _verify_token(token: str):
                 f"{SUPABASE_URL}/auth/v1/user",
                 headers={"Authorization": f"Bearer {token}", "apikey": SUPABASE_ANON_KEY})
     except Exception:
-        return None
+        return _AUTH_UNREACHABLE
+    if r.status_code >= 500 or r.status_code == 429:
+        return _AUTH_UNREACHABLE
     if r.status_code != 200:
         return None
     uid = (r.json() or {}).get("id")
@@ -185,6 +190,9 @@ async def require_user(request: Request):
     if not token:
         raise HTTPException(401, "Not authenticated")
     uid = await _verify_token(token)
+    if uid is _AUTH_UNREACHABLE:
+        # a network hiccup must not sign the user out: 503, the app retries
+        raise HTTPException(503, "Could not check your sign-in just now — try again.")
     if not uid:
         raise HTTPException(401, "Invalid or expired session")
     _current_user.set(uid)
