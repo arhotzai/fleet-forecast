@@ -83,9 +83,67 @@ SCHEMA = _obj({
     "warnings": {"type": "array", "items": {"type": "string"}},
 })
 
+
+# ── what is sent to the API ──
+# Structured output allows at most 16 optional (union-typed) parameters per schema; SCHEMA has ~40.
+# So the API gets every optional value as a plain string ("" = not stated) and the answer is turned
+# back into numbers / booleans / None with SCHEMA's own types (_decode).
+def _api_schema(sch):
+    if isinstance(sch, list):
+        return [_api_schema(x) for x in sch]
+    if not isinstance(sch, dict):
+        return sch
+    t = sch.get("type")
+    if isinstance(t, list) and "null" in t:
+        base = [x for x in t if x != "null"][0]
+        if base == "number":
+            return {"type": "string", "description": "number, digits only (e.g. 251.5); empty string when not stated"}
+        if base == "boolean":
+            return {"type": "string", "enum": ["yes", "no", ""]}
+        out = {"type": "string"}
+        if "enum" in sch:
+            out["enum"] = [x for x in sch["enum"] if x is not None] + [""]
+        return out
+    return {k: _api_schema(v) for k, v in sch.items()}
+
+
+API_SCHEMA = _api_schema(SCHEMA)
+
+
+def _num(v):
+    if v is None or isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v
+    t = re.sub(r"[^0-9.\-]", "", str(v).replace(",", ""))
+    try:
+        return float(t) if t not in ("", "-", ".", "-.") else None
+    except ValueError:
+        return None
+
+
+def _decode(v, sch):
+    """The API answer back to SCHEMA's types: "" → None, numbers, yes / no → booleans."""
+    if not isinstance(sch, dict):
+        return v
+    t = sch.get("type")
+    if isinstance(t, list) and "null" in t:
+        base = [x for x in t if x != "null"][0]
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        if base == "number":
+            return _num(v)
+        if base == "boolean":
+            return v if isinstance(v, bool) else {"yes": True, "no": False}.get(str(v).strip().lower())
+        return v.strip() if isinstance(v, str) else v
+    if t == "object" and isinstance(v, dict):
+        props = sch.get("properties", {})
+        return {k: _decode(x, props.get(k)) for k, x in v.items()}
+    if t == "array" and isinstance(v, list):
+        return [_decode(x, sch.get("items")) for x in v]
+    return v
+
 _SYSTEM = """You are an aircraft / engine leasing specialist. You read lease agreements and their \
 amendments and transcribe the maintenance-compensation terms into structured data for a fleet \
-forecasting system. Be exact and never invent: a value not stated in the document is null, and \
+forecasting system. Be exact and never invent: a value not stated in the document is an empty string, and \
 anything ambiguous goes in "warnings" (with the clause).
 
 What to extract
@@ -186,7 +244,7 @@ def extract_contract(data: bytes, content_type: str, file_name: str = "", hints:
     client = client or _client(key)
     req = dict(model=MODEL, max_tokens=64000, system=_SYSTEM,
                thinking={"type": "adaptive"},
-               output_config={"effort": "high", "format": {"type": "json_schema", "schema": SCHEMA}},
+               output_config={"effort": "high", "format": {"type": "json_schema", "schema": API_SCHEMA}},
                messages=[{"role": "user", "content": [block, {"type": "text", "text": prompt}]}])
     try:
         try:   # server-side fallback: a declined request is retried on another model in the same call
@@ -212,7 +270,7 @@ def extract_contract(data: bytes, content_type: str, file_name: str = "", hints:
                                "and return-condition sections separately.")
     text = next((b.text for b in msg.content if getattr(b, "type", "") == "text"), "")
     try:
-        out = json.loads(text)
+        out = _decode(json.loads(text), SCHEMA)
     except ValueError:
         raise ExtractionFailed("Claude returned an unreadable answer — try again.")
     out["model"] = getattr(msg, "model", MODEL)
