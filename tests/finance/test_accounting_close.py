@@ -63,7 +63,7 @@ def test_invoice_not_received_and_month_close_reminder():
     assert n["message"] == "No rent invoice for Nov 2026 (estimate 300,000.00 USD)."
     (close,) = [n for n in ns if n["kind"] == "month_close_due"]
     assert (close["title"], close["month"], close["close_date"], close["not_received"], close["to_review"]) == \
-        ("Month close Nov 2026 on 07 Dec 2026: 2 invoice(s) not received", "2026-11-01", "2026-12-07", 2, 0)
+        ("Month close Nov 2026 on 7 Dec 2026: 2 invoices not received", "2026-11-01", "2026-12-07", 2, 0)
     # before the reminder window (3 working days before 7 Dec = 2 Dec) and after the close: no reminder
     assert not [n for n in ac.invoice_notifications(ds, fin.lines, [], "2026-12-01") if n["kind"] == "month_close_due"]
     later = ac.invoice_notifications(ds, fin.lines, [], "2026-12-08")
@@ -74,8 +74,8 @@ def test_invoice_not_received_and_month_close_reminder():
     nov = [dict(x, Month=11, Doc_ID="D-NOV") for x in _oct_lines()]
     (close,) = [n for n in ac.invoice_notifications(ds, fin.lines, nov, "2026-12-03") if n["kind"] == "month_close_due"]
     assert (close["not_received"], close["to_review"]) == (0, 1)
-    assert close["title"] == "Month close Nov 2026 on 07 Dec 2026: 0 invoice(s) not received"
-    assert close["message"] == "0 invoice(s) not received; 1 invoice(s) to review."
+    assert close["title"] == "Month close Nov 2026 on 7 Dec 2026: 0 invoices not received"
+    assert close["message"] == "0 invoices not received; 1 invoice to review."
     assert ac.invoice_notifications(None, None, [], "2026-12-03") == []
 
 
@@ -119,4 +119,4 @@ def test_estimates_for_close_include_claims():
     claim = [r for r in res["lines"] if r["category"] == "claims"]
     assert [(r["rate_label"], r["estimate"], r["status"]) for r in claim] == [("PRSV ESN 900111", abs(v["claim"]),
                                                                                "not_received")]
-    assert claim[0]["note"] == "computed claim of the shop visit 900111|2026-06-10"
+    assert claim[0]["note"] == "claim worked out for the shop visit 900111|2026-06-10"

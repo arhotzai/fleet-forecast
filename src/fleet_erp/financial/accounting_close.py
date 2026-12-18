@@ -159,10 +159,11 @@ def invoice_notifications(ds, fin_lines, invoice_lines: list[dict], today=None, 
         to_rev = len({_s(x.get("Doc_ID")) for k, v in pending.items() if k[2] == ym for x in v})
         if not_rec or to_rev:
             mon = f"{m:%b %Y}"
-            parts = [f"{not_rec} invoice(s) not received"] + ([f"{to_rev} invoice(s) to review"] if to_rev else [])
+            pl = lambda n, w: f"{n} invoice{'' if n == 1 else 's'} {w}"
+            parts = [pl(not_rec, "not received")] + ([pl(to_rev, "to review")] if to_rev else [])
             out.append({"id": f"month_close_due:{ym}", "kind": "month_close_due", "severity": "warning",
                         "lease_id": None, "asset_id": None, "due_date": cd.strftime("%Y-%m-%d"), "doc_id": None,
-                        "title": f"Month close {mon} on {cd:%d %b %Y}: {parts[0]}",
+                        "title": f"Month close {mon} on {cd.day} {cd:%b %Y}: {parts[0]}",
                         "message": "; ".join(parts) + ".", "month": f"{ym}-01", "close_date": cd.strftime("%Y-%m-%d"),
                         "not_received": not_rec, "to_review": to_rev})
     return out
@@ -181,7 +182,7 @@ EXPORT_HEAD = {"lease_id": "Lease", "asset_id": "Asset", "serial": "Serial", "ca
 def _basis(cat: str, cell: dict, col: dict) -> str:
     if cat == "claims":
         v = cell.get("visit") or {}
-        return f"computed claim of the shop visit {v.get('visit_id') or ''}".strip()
+        return f"claim worked out for the shop visit {v.get('visit_id') or ''}".strip()
     q, u, r = cell.get("quantity"), cell.get("quantity_unit"), cell.get("rate")
     if q is not None and r is not None:
         if u == "MONTH":
