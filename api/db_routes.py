@@ -455,18 +455,48 @@ def db_rates_escalation(lease_id: str, body: dict = Body(...), reload: bool = Tr
                                  bool(body.get("onward"))), reload)
 
 
-# ───────────────────────── contracts read by Claude ─────────────────────────
+# ───────────────────────── contracts read by Claude (plan §15) ─────────────────────────
 def _contract_rows(ctx) -> dict:
+    from fleet_erp.financial.contract_apply import PLAN_SHEETS
     st = get_store()
-    return {s: _run(st.table_get, ctx, s)["rows"] for s in ("Fleet", "Leases", "Lease_Events", "Events", "Components")}
+    return {s: _run(st.table_get, ctx, s)["rows"] for s in PLAN_SHEETS}
+
+
+def _contract_plan(ctx, rows: dict, proposal: dict, *, lease_id=None, doc_id: str = "", choices=None) -> dict:
+    """plan_contract on the database rows + Components following Fleet / installations (one change)."""
+    from fleet_erp.financial.contract_apply import plan_contract
+    src = "Contract"
+    if doc_id:
+        try:
+            src = str(_run(get_store().doc_get, ctx, doc_id).get("file_name") or "Contract")[:80]
+        except HTTPException:
+            doc_id = ""
+    plan = plan_contract(proposal, rows, lease_id=lease_id, source=src, doc_id=doc_id or None, choices=choices)
+    planned = _planned(rows, plan["upserts"], plan["deletes"], only={"Fleet", "Components", "Unit_Movements",
+                                                                      "Thrust_Map", "Events"})
+    added, updated = components_changes(planned)
+    if added or updated:
+        have = {str(r.get("Component_ID")) for r in plan["upserts"].get("Components", [])}
+        extra = [r for r in added + updated if str(r.get("Component_ID")) not in have]
+        if extra:
+            plan["upserts"].setdefault("Components", []).extend(extra)
+    plan["doc_id"] = doc_id
+    return plan
+
+
+def _plan_out(plan: dict) -> dict:
+    return {"lease_id": plan["lease_id"], "summary": plan["summary"], "diffs": plan["diffs"],
+            "replacements": plan["replacements"], "still_needed": plan["still_needed"], "warnings": plan["warnings"]}
 
 
 @router.post("/contracts/read")
 async def contracts_read(file: UploadFile = File(...), amendment: bool = Form(False), lease_id: str = Form("")):
-    """Upload a lease (or an amendment) → Claude reads it → a PROPOSAL to review. Nothing is saved
-    in the tables until POST /contracts/apply; the document itself is kept (kind Contract)."""
+    """Upload a lease (or an amendment) → Claude reads it (knowing how the app is filled) → a PROPOSAL to
+    review, with the dry run of what Save would write (summary, today vs contract items, replacements,
+    still needed). Nothing is saved in the tables until POST /contracts/apply; the document itself is kept
+    (kind Contract)."""
     from fleet_erp.store import extract
-    from fleet_erp.store.contract_extract import extract_contract
+    from fleet_erp.store.contract_extract import contract_hints, extract_contract
     ctx = _ctx()
     if not _run(get_store().has_database, ctx):
         raise HTTPException(409, "no database")
@@ -476,14 +506,7 @@ async def contracts_read(file: UploadFile = File(...), amendment: bool = Form(Fa
     if len(data) > _MAX_DOC_BYTES:
         raise HTTPException(413, "File too large (max 25 MB).")
     rows = _contract_rows(ctx)
-    s = lambda v: "" if v is None else str(v)
-    hints = {
-        "assets": [{k: r.get(k) for k in ("Tail", "MSN", "Aircraft_Family", "Asset_Kind", "LHENG_ESN", "RHENG_ESN", "APU_SN")}
-                   for r in rows["Fleet"]][:300],
-        "events": sorted({s(r.get("Event_ID")) for r in rows["Events"] if r.get("Event_ID")})[:200],
-        "this_lease_events": [{k: r.get(k) for k in ("Event_ID", "Unit_ID", "Payment_Type", "Method", "Basis", "Escalation_Pct")}
-                              for r in rows["Lease_Events"] if lease_id and s(r.get("Lease_ID")) == lease_id.strip()],
-    }
+    hints = contract_hints(rows, lease_id)
     store = get_store()
     doc = _run(store.doc_put, ctx, data, file.filename or "contract", file.content_type or "",
                {"kind": "Contract", "lease_id": lease_id.strip(), "asset_id": "", "year": None, "month": None,
@@ -498,41 +521,52 @@ async def contracts_read(file: UploadFile = File(...), amendment: bool = Form(Fa
     if amendment and proposal.get("document_type") != "amendment":
         proposal["document_type"] = "amendment"
     from fleet_erp.financial.contract_apply import lease_id_for
-    return {"doc_id": doc["doc_id"], "file_name": doc.get("file_name"),
-            "lease_id": lease_id.strip() or lease_id_for(proposal.get("asset") or {}, rows["Leases"]), "proposal": proposal}
+    out = {"doc_id": doc["doc_id"], "file_name": doc.get("file_name"),
+           "lease_id": lease_id.strip() or lease_id_for(proposal.get("asset") or {}, rows["Leases"]), "proposal": proposal}
+    try:
+        out["preview"] = _plan_out(_contract_plan(ctx, rows, proposal, lease_id=lease_id.strip() or None,
+                                                  doc_id=doc["doc_id"]))
+    except ValueError as e:           # e.g. no MSN / serial, amendment without a date: the user fills it in
+        out["preview"] = {"lease_id": out["lease_id"], "summary": None, "diffs": [], "replacements": [],
+                          "still_needed": [{"code": "required", "text": str(e), "tab": "Overview"}], "warnings": []}
+    return out
 
 
 @router.post("/contracts/apply")
 def contracts_apply(body: dict = Body(...), reload: bool = True):
-    """{proposal (as reviewed), lease_id?, doc_id?, dry_run?} → rows saved in one change."""
-    from fleet_erp.financial.contract_apply import build
+    """{proposal (as reviewed), lease_id?, doc_id?, dry_run?, choices? {item id: "keep" | "contract"}} → every
+    row of the lease (Fleet, Components, Unit_Movements, Unit_Status, Leases, Lease_Periods, Lease_Events,
+    Rate_Tables, Rate_History, MR_Opening_Balances) in ONE change (store.apply_rows).
+    → {ok, dry_run, lease_id, summary {text, counts, items}, diffs, replacements, still_needed, warnings,
+       changes, report}."""
     ctx = _ctx()
     if not _run(get_store().has_database, ctx):
         raise HTTPException(409, "no database")
     prop = body.get("proposal")
     if not isinstance(prop, dict):
         raise HTTPException(400, "proposal is required.")
+    ch = body.get("choices") or {}
+    if not isinstance(ch, dict) or any(str(v).lower() not in ("keep", "contract") for v in ch.values()):
+        raise HTTPException(400, 'choices must be {item id: "keep" | "contract"}.')
     rows = _contract_rows(ctx)
-    doc_id = str(body.get("doc_id") or "")
-    src = "Contract"
-    if doc_id:
-        try:
-            src = str(_run(get_store().doc_get, ctx, doc_id).get("file_name") or "Contract")[:80]
-        except HTTPException:
-            doc_id = ""
     try:
-        plan = build(prop, fleet=rows["Fleet"], leases=rows["Leases"], lease_events=rows["Lease_Events"],
-                     lease_id=body.get("lease_id"), source=src)
+        plan = _contract_plan(ctx, rows, prop, lease_id=body.get("lease_id"), doc_id=str(body.get("doc_id") or ""),
+                              choices=ch)
     except ValueError as e:
         raise HTTPException(400, str(e))
     dry = bool(body.get("dry_run"))
-    out = _run(get_store().put_rate_table, ctx, tables=plan["tables"], links=plan["links"], lease=plan["lease"], dry_run=dry)
-    out.update({"lease_id": plan["lease_id"], "warnings": plan["warnings"], "plan": plan})
-    if not dry:
-        if doc_id:
-            _run(get_store().doc_update, ctx, doc_id, {"lease_id": plan["lease_id"], "status": "approved", "extraction_status": "reviewed"})
-        out = _after_edit(ctx, out, reload)
-    return out
+    res = {"ok": True, "dry_run": dry, **_plan_out(plan), "changes": [], "report": []}
+    if not plan["upserts"] and not plan["deletes"]:
+        return res
+    out = _run(get_store().apply_rows, ctx, plan["upserts"], plan["deletes"], "contract", dry)
+    res.update(changes=out.get("changes", []), report=out.get("report", []))
+    if dry:
+        return res
+    doc_id = plan.get("doc_id")
+    if doc_id:
+        _run(get_store().doc_update, ctx, doc_id, {"lease_id": plan["lease_id"], "status": "approved",
+                                                   "extraction_status": "reviewed"})
+    return _after_edit(ctx, res, reload)
 
 
 @router.post("/db/rate-table")
