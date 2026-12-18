@@ -246,6 +246,53 @@ Excel model.
 
 In the pilot, onboarding is included (and is the accuracy proof).
 
+## 7b. Vision: Fleet Planning (network → aircraft → engines → cash)
+
+Long-term direction, after paying customers on the current product. Today the user types future
+utilisation; in Fleet Planning the **network plan decides utilisation**, and the app helps decide how
+many aircraft, which ones, and when to extend, return, add or send to the shop.
+
+### Chain
+Network plan → aircraft needed per season (incl. spares and maintenance downtime) → which aircraft
+flies what (rotations / tail assignment) → FH, FC, FH/FC ratio, derate per aircraft per month →
+existing engine (shop visits, LLPs, MR matrix rates, reserves, EOL, cash) → decisions.
+
+### Modules and how each is built
+| # | Module | How it would be built | Needs |
+|---|---|---|---|
+| 1 | Network plan | Import the airline's schedule (SSIM file, IATA standard) or a simple route list (origin, destination, weekly frequency, block time, season, aircraft type); store per scenario | SSIM parser; route / season tables; airport list |
+| 2 | Utilisation forecast | Per type and month: FH = Σ frequency × block time, FC = Σ frequency; spread over the aircraft of that type (equal first, then by rotation); FH/FC ratio from stage length; derate from airport elevation / temperature / runway (rule table per airport, user-editable) | Block times; airport data (elevation, typical temperature); derate rules per airport and season |
+| 3 | Fleet requirement | Aircraft needed = flying hours per day ÷ achievable utilisation per aircraft + spare ratio + aircraft in checks / shop visits that month (from the existing projection); gap / surplus per month | Turnaround times, curfews, utilisation limits, spare policy |
+| 4 | Tail assignment & rotations | Optimisation (Google OR-Tools / MIP solver): assign rotations to tails respecting maintenance slots, base, ETOPS / range, and balancing engine life | Solver service (background jobs); maintenance slot calendar; constraints per tail |
+| 5 | Scenarios | Copy of the plan + fleet + leases per scenario ("Summer 2028 + DXB 3×daily", "Return MSN 1234 in 2027"); results side by side: aircraft needed, shop visits, MR, EOL, rent, total cash | Scenario versioning in the database; comparison screen |
+| 6 | Maintenance planning | Shop visits and checks moved into low season; engine swaps between aircraft to avoid two visits together; redelivery condition check at return | Shop-slot capacity / TAT, swap costs |
+| 7 | Decision support | Extend vs return (EOL, return costs, replacement aircraft cost); best shop-visit timing; cost per FH per aircraft | Market lease rates (Market Intelligence section), return-condition costs |
+
+### Who does what
+- **Exact numbers**: deterministic calculation + solver (repeatable, auditable).
+- **Claude**: builds scenarios from a plain question ("3 daily to Dubai from summer 2028"), reads
+  schedule files / documents, explains results and differences between scenarios.
+- **Existing engine**: turns utilisation into maintenance and money (unchanged).
+
+### Data the airline provides / we license
+- Network plan and block times — from its network / commercial planning department (SSIM).
+- Fleet constraints — maintenance planning (check intervals, slots, bases).
+- Optional licensed data: schedules and block times (OAG / Cirium), airport data, market lease rates.
+
+### Team and effort (estimate)
+| Phase | Scope | Effort |
+|---|---|---|
+| A | Route list → utilisation forecast per type / aircraft feeding the existing engine | ~4–6 weeks |
+| B | Fleet requirement + scenarios + comparison | ~2–3 months |
+| C | Tail assignment, maintenance timing, optimisation | ~3–6 months; an operations-research specialist (part-time) advisable |
+Plus: background job runner (Phase 2 hosting), scenario storage, SSIM import, airport data.
+
+### Commercial
+- New tier **Fleet Planning** (~2–3× Professional), sold to network / fleet planning as well as finance.
+- Edge over specialist tools (e.g. Lufthansa Systems, Sabre): one model from network to engines to
+  lease cash, in one product.
+- Validate with a pilot airline's real summer / winter plan before building Phase C.
+
 ## 8. Open business decisions
 1. Pilot customers and pilot terms.
 2. Plan prices and invoice limits (§2).
@@ -260,3 +307,4 @@ In the pilot, onboarding is included (and is the accuracy proof).
 | 0.1 | 2026-12-18 | First draft: product, plans, AI billing, own AI, connector, hosting, certification, Azure / AWS, inbox intake |
 | 0.2 | 2026-12-18 | §7a data levels and paid onboarding service |
 | 0.3 | 2026-12-18 | Key differentiators: contract → lease with Claude |
+| 0.4 | 2026-12-18 | §7b Vision: Fleet Planning |
