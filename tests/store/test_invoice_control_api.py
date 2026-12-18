@@ -22,6 +22,13 @@ fx = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fx)
 
 PDF = b"%PDF-1.4 fictional invoice"
+_N = [0]
+
+
+def _pdf():
+    """A distinct file per upload (an identical file is refused as already uploaded, review P2-8)."""
+    _N[0] += 1
+    return PDF + b" #%d" % _N[0]
 
 
 @pytest.fixture(params=["sqlite", "supabase"])
@@ -72,7 +79,7 @@ def _reader(monkeypatch, lines, seen=None, invoice_no="INV-0001"):
 
 
 def _upload(c, category="maintenance", month="2026-10", who="A"):
-    return c.post("/db/invoice-control/L-INV/upload", files={"file": ("inv.pdf", PDF, "application/pdf")},
+    return c.post("/db/invoice-control/L-INV/upload", files={"file": ("inv.pdf", _pdf(), "application/pdf")},
                   data={"category": category, "month": month}, headers=as_(who))
 
 
@@ -98,7 +105,7 @@ def test_i1_upload_match_approve_reject_and_cash_flow(api, monkeypatch):
     c = api
     _db(c)
     g0 = _grid(c)
-    assert set(g0) == {"lease_id", "category", "idle", "asset_id", "currency", "status_month", "threshold",
+    assert set(g0) == {"lease_id", "category", "idle", "asset_id", "currency", "status_month", "control_from", "threshold",
                        "columns", "rows", "other_lines", "documents", "issues"}
     assert g0["idle"] is False and g0["status_month"] == "2026-11-01"
     assert all(x["status"] == "awaiting_invoice" for x in g0["rows"][0]["cells"].values())
@@ -121,7 +128,8 @@ def test_i1_upload_match_approve_reject_and_cash_flow(api, monkeypatch):
     assert set(lines[0]) == {"doc_id", "invoice_no", "line_no", "status", "amount", "description", "line_type",
                              "month", "quantity", "quantity_unit", "rate", "currency", "rate_label", "event_id",
                              "unit_id", "assigned", "confidence", "match_note", "notes", "cell", "matched",
-                             "doc_type", "role", "role_note"}
+                             "doc_type", "role", "role_note", "category", "split_from", "decision_note", "checks",
+                             "needs"}
     assert [(x["line_no"], x["rate_label"], x["matched"]) for x in lines] == [
         ("1", "PRSV ESN 900111", True), ("2", "PRSV ESN 900222", True), ("3", "LLP ESN 900111", True),
         ("4", "APU S/N 7001", True), ("5", "6Y", True), ("6", "Rent", True), ("7", None, False)]
@@ -211,7 +219,7 @@ def test_assign_and_approve_whole_invoice(api, monkeypatch):
                headers=as_())
     assert r.status_code == 200, r.text
     a = r.json()
-    assert set(a) == {"doc_id", "status", "line", "cells"}
+    assert set(a) == {"doc_id", "status", "line", "cells", "checks", "needs_confirmation"}
     assert a["status"] == "pending_approval" and a["line"]["rate_label"] == "PRSV ESN 900222"
     assert a["line"]["cell"] == {"category": "maintenance", "month": "2026-10-01", "rate_label": "PRSV ESN 900222"}
     assert (a["cells"][0]["invoiced"], a["cells"][0]["flagged"], a["cells"][0]["status"]) == (30160.00, False, "to_review")
@@ -286,7 +294,7 @@ def _reader2(monkeypatch, lines, seen=None, asset_ref="TS-INV", issuer="Fictiona
 
 
 def _upload_any(c, **form):
-    return c.post("/db/invoice-control/upload", files={"file": ("inv.pdf", PDF, "application/pdf")}, data=form,
+    return c.post("/db/invoice-control/upload", files={"file": ("inv.pdf", _pdf(), "application/pdf")}, data=form,
                   headers=as_())
 
 
@@ -339,7 +347,7 @@ def test_global_upload_unsure_then_the_user_picks_the_lease(api, monkeypatch):
     assert [x["rate_label"] for x in rv["cells"]] == ["PRSV ESN 900111", "PRSV ESN 900222"]
     assert rv["cells"][0]["explanation"]["category"] == "escalation_not_applied"
     f = c.get(rv["file_url"], headers=as_())
-    assert f.status_code == 200 and f.content == PDF and f.headers["content-disposition"].startswith("inline")
+    assert f.status_code == 200 and f.content.startswith(PDF) and f.headers["content-disposition"].startswith("inline")
     assert c.get(rv["file_url"], headers=as_("B")).status_code == 404
     # once a line is approved the lease is fixed
     assert _decide(c, did, [1], "approve").status_code == 200
@@ -395,7 +403,7 @@ def test_close_estimates_and_reminders(api, monkeypatch):
     assert len(res["lines"]) == 6 and {x["status"] for x in res["lines"]} == {"not_received"}
     csv = c.get("/db/invoice-control/close-estimates?month=2026-11&format=csv", headers=as_())
     assert csv.status_code == 200 and csv.headers["content-type"].startswith("text/csv")
-    assert csv.text.splitlines()[0].startswith("Lease,Asset,Serial,Category,Line") and "Not received" in csv.text
+    assert csv.text.splitlines()[0].startswith("Lease,Asset,Serial,Category,Direction,Line") and "Not received" in csv.text
     x = c.get("/db/invoice-control/close-estimates?month=2026-11&format=xlsx", headers=as_())
     assert x.status_code == 200 and x.content[:2] == b"PK"
     assert c.get("/db/invoice-control/close-estimates?format=pdf", headers=as_()).status_code == 400
@@ -452,7 +460,13 @@ def test_claims_upload_approve_posts_a_claim(api, monkeypatch):
     assert up["lines"][0]["amount"] == -250000.00
     g = c.get("/db/invoice-control/L-INV?category=claims", headers=as_()).json()
     assert g["rows"][0]["cells"]["PRSV ESN 900111"]["visit"]["visit_id"] == "900111|2026-06-10"
-    r = _decide(c, up["doc_id"], "all", "approve")
+    # 250,000 is over the reserve balance the claim draws on: the claim guard (review P1-1) stops a plain approve
+    assert cell["claim_check"]["binding"] == "reserve balance" and cell["claim_check"]["over_limit"]
+    assert cell["explanation"]["category"] == "over_balance"
+    assert _decide(c, up["doc_id"], "all", "approve").status_code == 409
+    r = c.post("/db/invoice-control/L-INV/decide", json={"doc_id": up["doc_id"], "line_nos": "all",
+                                                         "decision": "approve_over_limit",
+                                                         "reason": "lessor confirmed in writing"}, headers=as_())
     assert r.status_code == 200 and r.json()["status"] == ("approved_with_difference" if cell["flagged"] else "approved")
     (led,) = r.json()["ledger"]
     assert (led["type"], led["amount"], led["event_id"], led["unit_id"], led["reference"]) == \

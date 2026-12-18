@@ -127,6 +127,21 @@ def _records(ds, name) -> list[dict]:
     return df.to_dict("records")
 
 
+def _lease_params(raw, issues, lid) -> dict:
+    if _blank(raw):
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        p = json.loads(str(raw))
+    except (TypeError, ValueError):
+        p = None
+    if not isinstance(p, dict):
+        issues.append(("WARNING", f"Lease {lid}: Params is not a valid JSON object — ignored."))
+        return {}
+    return p
+
+
 def load(ds) -> FinanceModel:
     """Build the FinanceModel. Any unexpected failure → empty model + an ERROR issue."""
     fm = FinanceModel()
@@ -253,6 +268,9 @@ def _load(ds, fm: FinanceModel) -> None:
             "rent_esc_date": _d(r.get("Rent_Escalation_Date")),
             "rent_esc_freq": _freq(r.get("Escalation_Frequency"), issues, f"Lease {lid}"),
             "notes": _s(r.get("Notes")),
+            # optional Leases column Params (JSON): lease-wide settings such as claim_balance_at and the
+            # invoice due-date rules (no migration: rows are JSON)
+            "params": _lease_params(r.get("Params"), issues, lid),
         })
         lease = fm.leases[-1]
         if pers:

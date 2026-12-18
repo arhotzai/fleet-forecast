@@ -13,6 +13,7 @@ uploads in session memory only (extract works, nothing is stored).
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import uuid
@@ -759,6 +760,8 @@ def documents_list(kind: str | None = None, invoice_no: str | None = None, doc_t
         raise HTTPException(400, "doc_type must be invoice, credit_note or debit_note.")
     f = extract.validate_search({"category": category, "from": frm, "to": to, "status": status,
                                  "invoice_no": invoice_no})
+    if str(status or "").strip().lower() == "awaiting_invoice":
+        raise HTTPException(400, _AWAITING_HINT)
     for k, v in (("category", category), ("from", frm), ("to", to), ("status", status)):
         if v not in (None, "") and f.get(k) is None:
             raise HTTPException(400, f"Invalid {k}: {v}.")
@@ -942,14 +945,19 @@ def documents_reject(doc_id: str, body: dict | None = Body(default=None)):
 # ───────────────────────── /db/invoice-control (Lease Manager → Invoice Controlling) ─────────────────────────
 # cashflow_by_asset.md §9. Reuses the documents pipeline: doc_put → _process_invoice (extract.py with
 # the lease's rate candidates) → save_invoice_lines; decisions post to MR_Ledger like approve_invoice.
+_AWAITING_HINT = ("status awaiting_invoice is a board cell status (a month with no invoice yet), not an invoice: "
+                  "open Invoice Controlling to see the awaiting months.")
+
+
 def _ic_month(v, name="month"):
+    """A month typed by the user (YYYY-MM, "Oct 2026", "10/2026", "Oct-26"); anything ambiguous → 400."""
     from fleet_erp.financial import invoice_control as ic
     if v in (None, ""):
         return None
-    m = ic._ms(str(v).strip())
-    if m is None:
-        raise HTTPException(400, f"{name} must be YYYY-MM.")
-    return m
+    try:
+        return ic.parse_month(v)
+    except ValueError:
+        raise HTTPException(400, f"{name}: '{v}' is not a month — " + ic.MONTH_HELP.replace("month must", "use") + ".")
 
 
 def _ic_category(v) -> str:
@@ -1009,14 +1017,47 @@ def _ic_view(c, lines: list[dict], docs: dict, all_lines: list[dict] | None = No
     from fleet_erp.financial import invoice_control as ic
     from fleet_erp.store import invoices
     ok = c is not None and c.ok
-    rl = ic.line_roles(c, all_lines if all_lines is not None else lines, docs) if ok else {}
+    pool = all_lines if all_lines is not None else lines
+    rl = ic.line_roles(c, pool, docs) if ok else {}
     out = []
     for ln in lines:
         k = ic.cell_key(ln, c) if ok else None
         r = rl.get((str(ln.get("Doc_ID") or ""), invoices.line_no(ln))) or {}
+        chk = ic.line_checks(c, ln, pool, docs) if ok and invoices.line_state(ln) == "pending" else []
         out.append({**ic.line_view(ln, docs), "doc_type": ic.doc_type_of(ln), "role": r.get("role"),
-                    "role_note": r.get("why"),
+                    "role_note": r.get("why"), "category": ic.line_category(ln) or (
+                        "other" if (str(ln.get("Line_Type") or "Other") == "Other") else None),
+                    "split_from": invoices._s(ln.get("Split_From")) or None,
+                    "decision_note": invoices._s(ln.get("Decision_Note")) or None,
+                    "checks": chk, "needs": _needs(chk),
                     "cell": {"category": k[0], "month": k[1], "rate_label": k[2]} if k else None})
+    return out
+
+
+def _needs(checks: list[dict]) -> str | None:
+    """What approving the line takes: "blocked" | "approve_over_limit" | "confirm" | None."""
+    open_ = [x for x in checks if not x.get("confirmed")]
+    if any(x["severity"] == "blocking" for x in open_):
+        return "blocked"
+    if any(x["needs"] == "approve_over_limit" for x in open_):
+        return "approve_over_limit"
+    return "confirm" if open_ else None
+
+
+def _ic_known(ctx) -> dict:
+    """{invoice_no (lower): {lease_id, month}} of the invoices already uploaded (a note refers to one)."""
+    from fleet_erp.financial import invoice_control as ic
+    lines, docs = _ic_lines(ctx)
+    out: dict = {}
+    for did, d in docs.items():
+        no = str(d.get("invoice_no") or "").strip().lower()
+        if not no:
+            continue
+        lns = [x for x in lines if str(x.get("Doc_ID") or "") == did]
+        lid = d.get("lease_id") or next((str(x["Lease_ID"]) for x in lns if x.get("Lease_ID")), None)
+        ms = sorted({ic.line_month(x) for x in lns} - {None})
+        if lid:
+            out.setdefault(no, {"lease_id": lid, "month": ms[0] if ms else ic._month_of_doc(d), "doc_id": did})
     return out
 
 
@@ -1037,6 +1078,8 @@ def invoice_control_invoices(category: str | None = None, lease_id: str | None =
     raw = {"category": category, "lease_id": lease_id, "asset": asset, "lessor": lessor, "from": frm, "to": to,
            "status": status, "min_amount": min_amount, "max_amount": max_amount, "invoice_no": invoice_no,
            "text": text}
+    if str(status or "").strip().lower() == "awaiting_invoice":
+        raise HTTPException(400, _AWAITING_HINT)
     f = extract.validate_search(raw)
     bad = [k for k, v in raw.items() if v not in (None, "") and f[k] is None]
     if doc_type not in (None, "") and str(doc_type).strip().lower() not in ic.DOC_TYPES:
@@ -1080,6 +1123,18 @@ def invoice_control_close_estimates(month: str | None = None, format: str | None
                                  headers={"Content-Disposition": f"attachment; filename={name}.csv"})
     return StreamingResponse(io.BytesIO(ac.export_xlsx(res)), media_type=_XLSX,
                              headers={"Content-Disposition": f"attachment; filename={name}.xlsx"})
+
+
+@router.get("/db/invoice-control/inbox")
+def invoice_control_inbox():
+    """Invoices waiting for a lease: {invoices: [invoice row + lease_candidates, lease_reason], total}.
+    Choose one with POST /db/invoice-control/documents/{doc_id}/lease."""
+    ctx = _ctx()
+    if not _run(get_store().has_database, ctx):
+        return {"invoices": [], "total": 0}
+    auto_open(ctx)
+    rows = _inbox(ctx)
+    return json.loads(json.dumps({"invoices": rows, "total": len(rows)}, default=str))
 
 
 @router.get("/db/invoice-control/{lease_id}")
@@ -1151,52 +1206,110 @@ def _ic_ingest(ctx, data: bytes, file_name: str, content_type: str, lease_hint: 
         if not c.ok:
             raise HTTPException(409, f"Lease {lease_hint}: no rates or rent to check an invoice against.")
     store = get_store()
+    h = hashlib.sha256(data).hexdigest()[:32]
+    same = _same_file(ctx, data, h)
+    if same is not None:                               # identical file: never read (and paid for) twice
+        when = pd.to_datetime(same.get("uploaded_at"), errors="coerce")
+        on = f"{when.day} {when:%b %Y}" if not pd.isna(when) else "earlier"
+        raise HTTPException(409, {"message": f"Already uploaded on {on} as "
+                                             f"{same.get('invoice_no') or same.get('file_name')}.",
+                                  "doc_id": same["doc_id"], "invoice_no": same.get("invoice_no"),
+                                  "uploaded_at": same.get("uploaded_at"), "duplicate_file": True})
     meta = {"kind": "Invoice", "lease_id": lease_hint or "", "asset_id": c.lease["asset_id"] if c else "",
             "year": m.year if m is not None else None, "month": m.month if m is not None else None,
-            "notes": f"{_IC_NOTE} ({category})" if category else _IC_NOTE}
+            "notes": ic.doc_notes(category, file_hash=h)}
     doc = _run(store.doc_put, ctx, data, file_name or "invoice", content_type or "", meta)
     if not _is_readable(doc):
         _run(store.doc_delete, ctx, doc["doc_id"])
         raise HTTPException(415, "Only PDF (or PNG/JPEG) invoices can be read.")
     st = {"c": c, "resolution": None, "category": category, "detected": {}}
+    known = _ic_known(ctx)
 
     def assign(lines, invoice, ex):
-        cat = category or ex.get("category")
-        st["category"] = cat
-        st["detected"] = {"lessor": ex.get("issuer"), "asset_ref": ex.get("asset_ref"),
-                          "lease_id": ex.get("lease_id"), "category": ex.get("category"),
-                          "doc_type": ex.get("doc_type") or "invoice",
-                          "refers_to_invoice_no": ex.get("refers_to_invoice_no")}
-        lines = ic.tag_lines(lines, cat, ex.get("doc_type"), ex.get("refers_to_invoice_no"))
-        cc = st["c"]
-        if cc is None:
-            res = ic.resolve_lease(ds, st["detected"], lines, m)
-            st["resolution"] = res
-            if res["lease_id"]:
-                cc = ic.Control(ds, b.get("proj"), res["lease_id"])
-                cc = cc if cc.ok else None
-                st["c"] = cc
-        else:
-            st["resolution"] = {"lease_id": cc.lease_id, "reason": "lease given",
-                                "candidates": [{"lease_id": cc.lease_id, "asset": cc.lease["asset_id"],
-                                                "label": ic._lease_label(cc.lease)}]}
-        if cc is None:
-            return ic.unassigned_lines(lines, m, invoice.get("invoice_date"))
-        return ic.match_lines(lines, cc, m, invoice.get("invoice_date"))
+        return _ic_allocate(ctx, st, lines, invoice, ex, m, category, known)
 
     cands = c.candidates(m) if c is not None else ic.global_candidates(ds, m)
     out = _process_invoice(ctx, doc, data, True, candidates=cands, assign=assign)
     if out.get("extraction_error"):
-        _run(store.doc_delete, ctx, doc["doc_id"])          # nothing kept: upload again when reading works
-        raise HTTPException(out["extraction_status_code"], out["extraction_error"])
+        _run(store.doc_delete, ctx, doc["doc_id"])          # nothing kept: upload again, or enter it by hand
+        raise HTTPException(out["extraction_status_code"],
+                            out["extraction_error"] + " — or enter the lines by hand "
+                                                      "(POST /db/invoice-control/documents/manual).")
+    return _ic_finish(ctx, st, doc, out, lease_hint, m, meta["notes"], h)
+
+
+def _same_file(ctx, data: bytes, h: str) -> dict | None:
+    """An invoice already uploaded with exactly these bytes (content hash in its Notes; older uploads of
+    the same size are hashed from their stored file)."""
+    from fleet_erp.financial import invoice_control as ic
+    store = get_store()
+    for d in _run(store.doc_list, ctx):
+        if (d.get("kind") or "Invoice") != "Invoice":
+            continue
+        dh = ic.doc_meta(d)["hash"]
+        if dh:
+            if dh == h:
+                return d
+            continue
+        if d.get("size_bytes") == len(data) and not ic.doc_meta(d)["manual"]:
+            try:
+                raw, _ = store.doc_file(ctx, d["doc_id"])
+            except StoreError:
+                continue
+            if hashlib.sha256(raw).hexdigest()[:32] == h:
+                return d
+    return None
+
+
+def _ic_allocate(ctx, st: dict, lines: list[dict], invoice: dict, ex: dict, m, category, known: dict) -> list[dict]:
+    """The lines read (or typed) → tagged (doc type / category), the lease found (given, the invoice a
+    note refers to, else the asset + month) and each line matched to a rate. ``st`` collects c,
+    resolution, category, detected, month."""
+    from fleet_erp.financial import invoice_control as ic
+    b = _bucket(ctx)
+    ds = b.get("ds")
+    cat = category or ex.get("category")
+    st["category"] = cat
+    st["detected"] = {"lessor": ex.get("issuer"), "asset_ref": ex.get("asset_ref"),
+                      "lease_id": ex.get("lease_id"), "category": ex.get("category"),
+                      "doc_type": ex.get("doc_type") or "invoice",
+                      "refers_to_invoice_no": ex.get("refers_to_invoice_no")}
+    lines = ic.tag_lines(lines, cat, ex.get("doc_type"), ex.get("refers_to_invoice_no"))
+    cc = st["c"]
+    if cc is None:
+        res = ic.resolve_lease(ds, st["detected"], lines, m, known=known)
+        st["resolution"] = {k: v for k, v in res.items() if k != "month"}
+        if res["lease_id"]:
+            cc = ic.Control(ds, b.get("proj"), res["lease_id"])
+            cc = cc if cc.ok else None
+            st["c"] = cc
+        if m is None and res.get("month") is not None:        # a note inherits its invoice's month
+            m = res["month"]
+    else:
+        st["resolution"] = {"lease_id": cc.lease_id, "reason": "lease given",
+                            "candidates": [{"lease_id": cc.lease_id, "asset": cc.lease["asset_id"],
+                                            "label": ic._lease_label(cc.lease)}]}
+    st["month"] = m
+    if cc is None:
+        return ic.unassigned_lines(lines, m, invoice.get("invoice_date"))
+    return ic.match_lines(lines, cc, m, invoice.get("invoice_date"))
+
+
+def _ic_finish(ctx, st: dict, doc: dict, out: dict, lease_hint: str, m, old_notes: str, h: str | None,
+               manual: bool = False) -> dict:
+    from fleet_erp.financial import invoice_control as ic
+    store = get_store()
     c = st["c"]
     fields = {}
     if c is not None and not lease_hint:
         fields.update({"lease_id": c.lease_id, "asset_id": c.lease["asset_id"]})
     det = st["detected"]
-    notes = ic.doc_notes(st["category"], det.get("doc_type"), det.get("refers_to_invoice_no"))
-    if notes != meta["notes"]:
+    notes = ic.doc_notes(st["category"], det.get("doc_type"), det.get("refers_to_invoice_no"), h, manual)
+    if notes != old_notes:
         fields["notes"] = notes
+    m = st.get("month", m)
+    if m is not None and not doc.get("year"):
+        fields.update({"year": m.year, "month": m.month})
     if fields:
         _run(store.doc_update, ctx, doc["doc_id"], fields)
     return _ic_response(ctx, c, doc["doc_id"], out["lines"], st["category"], m,
@@ -1255,7 +1368,7 @@ def invoice_control_set_lease(doc_id: str, body: dict = Body(...)):
     lines = ic.match_lines(lines, c, m, d.get("invoice_date"))
     _run(store.save_invoice_lines, ctx, d["doc_id"], lines)
     fields = {"lease_id": lease_id, "asset_id": c.lease["asset_id"],
-              "notes": ic.doc_notes(cat, meta["doc_type"], meta["refers_to"])}
+              "notes": ic.doc_notes(cat, meta["doc_type"], meta["refers_to"], meta["hash"], meta["manual"])}
     _run(store.doc_update, ctx, d["doc_id"], fields)
     return _ic_response(ctx, c, d["doc_id"], lines, cat, m, {},
                         {"lease_id": lease_id, "reason": "lease chosen", "candidates": []})
@@ -1330,53 +1443,104 @@ def invoice_control_search_parse(body: dict = Body(...)):
 
 @router.post("/db/invoice-control/{lease_id}/assign")
 def invoice_control_assign(lease_id: str, body: dict = Body(...)):
-    """Assign one line to a rate (or "rent") and month: {doc_id, line_no, rate_label, month?}."""
+    """Assign one line to a rate (or "rent") and / or a month: {doc_id, line_no, rate_label?, month?,
+    confirm?}. rate_label may be left out to change only the month (the line keeps its rate). An
+    interest / fee line (category other) is never assigned to rent or reserves (422). The answer carries
+    the line's ``checks`` (currency differs, amount implausible for the rate, unit mismatch, claim over
+    the limit): approval then needs confirm = true (or approve_over_limit); confirm = true here confirms
+    them at once."""
     from fleet_erp.financial import invoice_control as ic
     from fleet_erp.store import invoices
     ctx = _ctx()
     doc_id, n = str(body.get("doc_id") or "").strip(), str(body.get("line_no") or "").strip()
     label = str(body.get("rate_label") or "").strip()
-    if not doc_id or not n or not label:
-        raise HTTPException(400, "doc_id, line_no and rate_label are required.")
+    if not doc_id or not n:
+        raise HTTPException(400, "doc_id and line_no are required.")
     m = _ic_month(body.get("month"))
     _ic_need_db(ctx)
     c = _ic_control(ctx, lease_id)
-    col = c.column(label) if c.ok else None
-    if col is None:
-        raise HTTPException(400, f"Lease {lease_id} has no rate '{label}'.")
     d, lines = _ic_doc_lines(ctx, lease_id, doc_id)
     ln = next((x for x in lines if invoices.line_no(x) == invoices._s(n)), None)
     if ln is None:
         raise HTTPException(404, f"Line {n} not found on this invoice.")
+    if not label:
+        label = invoices._s(ln.get("Rate_Label")) or (ic.RENT if invoices._s(ln.get("Line_Type")) == "Rent" else "")
+        if not label:
+            raise HTTPException(400, "rate_label is required: the line has no rate yet.")
+    col = c.column(label) if c.ok else None
+    if col is None:
+        raise HTTPException(400, f"Lease {lease_id} has no rate '{label}'.")
+    desc = invoices._s(ln.get("Description")) or invoices._s(ln.get("Notes"))
+    if ic.is_other_charge(desc):
+        raise HTTPException(422, f"Line {n} is an other charge ('{desc}'): interest, fees and taxes never count as "
+                                 "rent or maintenance reserves — leave it as other or reject it.")
     m = m or ic.line_month(ln)
     if m is None:
         raise HTTPException(400, "month is required (YYYY-MM): the line has none.")
     rent = col["rate_label"] == ic.RENT
     lt = invoices._s(ln.get("Line_Type")) or "Other"
     lt = "Rent" if rent else ("MR" if lt in ("Other", "Rent") else lt)
+    cat = invoices._s(ln.get("Category")).lower()
     change = {"Line_No": ln.get("Line_No"), "Lease_ID": lease_id, "Line_Type": lt,
               "Event_ID": None if rent else col["event_id"], "Unit_ID": None if rent else col["unit_id"],
               "Rate_Label": col["rate_label"], "Year": m.year, "Month": m.month,
-              "Allocation": "allocated", "Allocation_Confidence": 1.0}
+              "Allocation": "allocated", "Allocation_Confidence": 1.0, "Confirmed": None}
+    if cat == "other" or (rent and cat):
+        change["Category"] = (_doc_category(d) if not rent and _doc_category(d) in ("maintenance", "claims")
+                              else None)
     if invoices.line_state(ln) == "rejected":
         change["Notes"] = None                              # assigned again → pending
     all_lines, docs = _ic_lines(ctx)
     key = (d["doc_id"], invoices.line_no(ln))
     after = [{**x, **change} if (str(x.get("Doc_ID")), invoices.line_no(x)) == key else x for x in all_lines]
+    if body.get("confirm") is True:
+        new_ln = next(x for x in after if (str(x.get("Doc_ID")), invoices.line_no(x)) == key)
+        ids = [x["id"] for x in ic.line_checks(c, new_ln, after, docs) if x["needs"] == "confirm"]
+        change["Confirmed"] = ",".join(ids) or None
+        after = [{**x, "Confirmed": change["Confirmed"]} if (str(x.get("Doc_ID")), invoices.line_no(x)) == key
+                 else x for x in after]
     flagged = {k[1] for k, f in ic.line_flags(c, after).items() if f and k[0] == d["doc_id"]}
     out = _run(get_store().update_invoice_lines, ctx, d["doc_id"], [change], flagged)
     all_lines, docs = _ic_lines(ctx)
     new = next(x for x in all_lines if (str(x.get("Doc_ID")), invoices.line_no(x)) == key)
-    res = {"doc_id": d["doc_id"], "status": out["status"], "line": _ic_view(c, [new], docs, all_lines)[0],
-           "cells": ic.cells_for(c, [new], all_lines, docs)}
+    view = _ic_view(c, [new], docs, all_lines)[0]
+    res = {"doc_id": d["doc_id"], "status": out["status"], "line": view, "checks": view["checks"],
+           "needs_confirmation": view["needs"] is not None, "cells": ic.cells_for(c, [new], all_lines, docs)}
     return json.loads(json.dumps(res, default=str))
+
+
+def _reserve_balances(ctx, keys) -> dict:
+    """{(lease, event, unit): balance} from the session's finance run, at its status month (as Reserves)."""
+    out = {}
+    try:
+        res = _H["finance"]() if _H.get("finance") else None
+        ll = getattr(res, "lines", None)
+        if ll is None or ll.empty:
+            return out
+        at = getattr(getattr(res, "ctx", None), "as_of_month", None)
+        bl = ll[ll["type"] == "MR_BALANCE"]
+        if at is not None:
+            bl = bl[pd.to_datetime(bl["month"]) <= at]
+        for k in keys:
+            g = bl[(bl["lease_id"].astype(str) == k[0]) & (bl["event_id"].astype(str) == k[1])]
+            if k[2]:
+                g = g[g["unit_id"].astype(str) == k[2]]
+            if not g.empty:
+                out[k] = round(float(g.sort_values("month").iloc[-1]["amount"]), 2)
+    except Exception:
+        return {}
+    return out
 
 
 @router.post("/db/invoice-control/{lease_id}/decide")
 def invoice_control_decide(lease_id: str, body: dict = Body(...), reload: bool = True):
-    """Approve / reject lines or a whole invoice: {doc_id, line_nos: [..] | "all", decision:
-    approve | reject, reason?}. Approved MR lines are posted to MR_Ledger (as the documents
-    approval); the invoice status follows the line decisions. Utilisation never changes."""
+    """Approve / reject / reopen lines or a whole invoice: {doc_id, line_nos: [..] | "all", decision:
+    approve | approve_over_limit | approve_additional | reject | reject_duplicate | reopen, reason?,
+    confirm?}. Before approving, each line's checks run (claim guard SCHEMA §B5.12, currency, implausible
+    assignment): a claim over the most claimable needs approve_over_limit + reason; currency / plausibility
+    warnings need confirm = true; blocking checks always block. "all" skips such lines (``skipped``).
+    reopen (reason required): approved lines back to review, their MR_Ledger postings taken back.
+    ``balances`` = the reserve before / after from the finance run (signed)."""
     from fleet_erp.financial import invoice_control as ic
     from fleet_erp.store import invoices
     ctx = _ctx()
@@ -1384,6 +1548,11 @@ def invoice_control_decide(lease_id: str, body: dict = Body(...), reload: bool =
     if not doc_id:
         raise HTTPException(400, "doc_id is required.")
     line_nos = body.get("line_nos", "all")
+    decision = str(body.get("decision") or "").strip().lower()
+    reason = str(body.get("reason") or "").strip()
+    confirm = body.get("confirm") is True
+    if decision == "approve_over_limit" and not reason:
+        raise HTTPException(400, "A reason is required to approve over the limit.")
     _ic_need_db(ctx)
     c = _ic_control(ctx, lease_id)
     d, _lines = _ic_doc_lines(ctx, lease_id, doc_id)
@@ -1394,16 +1563,216 @@ def invoice_control_decide(lease_id: str, body: dict = Body(...), reload: bool =
     mine_r = {k[1]: v for k, v in rl.items() if k[0] == d["doc_id"]}
     dups = {n: v["why"] for n, v in mine_r.items() if v["role"] == "possible_duplicate"}
     repl = {n: v["replaced"] for n, v in mine_r.items() if v["replaced"]}
-    out = _run(get_store().decide_invoice_lines, ctx, d["doc_id"], line_nos, body.get("decision"),
-               body.get("reason") or "", flagged, duplicates=dups, replaces=repl)
+    holds, notes, confirmed = {}, {}, {}
+    if decision in ("approve", "approve_additional", "approve_over_limit") and c.ok:
+        for ln in _lines:
+            if invoices.line_state(ln) != "pending":
+                continue
+            n = invoices.line_no(ln)
+            chk = ic.line_checks(c, ln, all_lines, _docs)
+            left = ic.open_checks(chk, decision, confirm)
+            if left:
+                holds[n] = {"message": left[0]["text"], "checks": left, "needs": _needs(left)}
+                continue
+            done = [x["id"] for x in chk if x["severity"] != "blocking" and not x.get("confirmed")]
+            if done:
+                confirmed[n] = ",".join(sorted(set(done) | ic._confirmed(ln)))
+            if decision == "approve_over_limit" and any(x["needs"] == "approve_over_limit" for x in chk):
+                notes[n] = f"Approved over limit: {reason}"
+            elif done:
+                notes[n] = "Confirmed: " + "; ".join(x["text"] for x in chk if x["id"] in done)
+    store_decision = "approve" if decision == "approve_over_limit" else decision
+    out = _run(get_store().decide_invoice_lines, ctx, d["doc_id"], line_nos, store_decision,
+               reason, flagged, duplicates=dups, replaces=repl, holds=holds, notes=notes, confirmed=confirmed)
+    keys = [(b["lease_id"], b["event_id"], b["unit_id"] or "") for b in out["balances"]]
+    before = _reserve_balances(ctx, keys)
     all_lines, docs = _ic_lines(ctx)
     mine = [x for x in all_lines if str(x.get("Doc_ID")) == d["doc_id"]]
     decided = [x for x in mine if invoices.line_no(x) in set(out["line_nos"])]
-    res = {"doc_id": d["doc_id"], "decision": out["decision"], "status": out["status"],
+    res = {"doc_id": d["doc_id"], "decision": decision, "status": out["status"],
            "line_nos": out["line_nos"], "lines": _ic_view(c, decided, docs, all_lines), "replaced": out.get("replaced", []),
-           "ledger": out["ledger"], "balances": out["balances"],
+           "skipped": out.get("skipped", []), "ledger": out["ledger"], "balances": out["balances"],
            "cells": ic.cells_for(c, decided, all_lines, docs) if c.ok else []}
-    return _after_edit(ctx, json.loads(json.dumps(res, default=str)), reload)
+    res = _after_edit(ctx, json.loads(json.dumps(res, default=str)), reload)
+    after = _reserve_balances(ctx, keys) if reload else {}
+    for bl in res["balances"]:
+        k = (bl["lease_id"], bl["event_id"], bl["unit_id"] or "")
+        if k in before:                                  # the finance run's balance (as Reserves), signed
+            bl["before"] = before[k]
+            bl["after"] = after.get(k, round(before[k] + bl["change"], 2))
+            bl["source"] = "cash flow"
+        else:
+            bl["source"] = "ledger"
+    return res
+
+
+@router.post("/db/invoice-control/{lease_id}/split")
+def invoice_control_split(lease_id: str, body: dict = Body(...)):
+    """Split one combined line across rates (P2-2): {doc_id, line_no, parts: [{rate_label, amount,
+    quantity?, month?}]} — at least two parts whose amounts add up to the line's; each part becomes its
+    own line ("<n>-1", "<n>-2" …, Split_From = n), matched to its rate and decided on its own."""
+    from fleet_erp.financial import invoice_control as ic
+    from fleet_erp.store import invoices
+    ctx = _ctx()
+    doc_id, n = str(body.get("doc_id") or "").strip(), str(body.get("line_no") or "").strip()
+    parts = body.get("parts")
+    if not doc_id or not n or not isinstance(parts, list) or len(parts) < 2:
+        raise HTTPException(400, "doc_id, line_no and at least two parts are required.")
+    _ic_need_db(ctx)
+    c = _ic_control(ctx, lease_id)
+    if not c.ok:
+        raise HTTPException(409, f"Lease {lease_id}: no rates or rent to check an invoice against.")
+    d, lines = _ic_doc_lines(ctx, lease_id, doc_id)
+    ln = next((x for x in lines if invoices.line_no(x) == invoices._s(n)), None)
+    if ln is None:
+        raise HTTPException(404, f"Line {n} not found on this invoice.")
+    amt = invoices._s(ln.get("Amount"))
+    try:
+        total = float(amt)
+    except ValueError:
+        raise HTTPException(400, f"Line {n} has no amount to split.")
+    sign = -1.0 if total < 0 else 1.0
+    new, got = [], 0.0
+    base_m = ic.line_month(ln)
+    for i, p in enumerate(parts, start=1):
+        if not isinstance(p, dict):
+            raise HTTPException(400, "each part must be {rate_label, amount, quantity?}.")
+        lab = str(p.get("rate_label") or "").strip()
+        col = c.column(lab) if lab else None
+        if col is None:
+            raise HTTPException(400, f"Part {i}: lease {lease_id} has no rate '{lab}'.")
+        try:
+            a = abs(float(p.get("amount")))
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"Part {i}: amount must be a number.")
+        q = p.get("quantity")
+        try:
+            q = float(q) if q not in (None, "") else None
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"Part {i}: quantity must be a number.")
+        m = _ic_month(p.get("month")) or base_m
+        if m is None:
+            raise HTTPException(400, f"Part {i}: month is required (the line has none).")
+        got += a
+        rent = col["rate_label"] == ic.RENT
+        lt = invoices._s(ln.get("Line_Type")) or "MR"
+        lt = "Rent" if rent else ("MR" if lt in ("Other", "Rent") else lt)
+        new.append({**{k: v for k, v in ln.items() if k not in ("row_no",)},
+                    "Line_No": f"{n}-{i}", "Split_From": n, "Line_Type": lt, "Lease_ID": lease_id,
+                    "Event_ID": None if rent else col["event_id"], "Unit_ID": None if rent else col["unit_id"],
+                    "Rate_Label": col["rate_label"], "Year": m.year, "Month": m.month,
+                    "Amount": round(sign * a, 2), "Quantity": q, "Allocation": "allocated",
+                    "Allocation_Confidence": 1.0, "Approved": False, "Confirmed": None, "Decision_Note": None,
+                    "Description": f"{invoices._s(ln.get('Description'))} (part {i}/{len(parts)})".strip()})
+    if abs(round(got, 2) - round(abs(total), 2)) >= 0.005:
+        raise HTTPException(400, f"The parts add up to {got:,.2f}; the line is {abs(total):,.2f}.")
+    all_lines, docs = _ic_lines(ctx)
+    after = [x for x in all_lines if not (str(x.get("Doc_ID")) == d["doc_id"] and invoices.line_no(x) == n)] \
+        + [dict(x, Doc_ID=d["doc_id"]) for x in new]
+    flagged = {k[1] for k, f in ic.line_flags(c, after).items() if f and k[0] == d["doc_id"]}
+    out = _run(get_store().replace_invoice_line, ctx, d["doc_id"], n, new, flagged)
+    all_lines, docs = _ic_lines(ctx)
+    mine = [x for x in all_lines if str(x.get("Doc_ID")) == d["doc_id"] and invoices._s(x.get("Split_From")) == n]
+    res = {"doc_id": d["doc_id"], "status": out["status"], "split_from": n,
+           "lines": _ic_view(c, mine, docs, all_lines), "cells": ic.cells_for(c, mine, all_lines, docs)}
+    return json.loads(json.dumps(res, default=str))
+
+
+_MANUAL_LINE = {"description": "Description", "line_type": "Line_Type", "rate_label": "Rate_Label",
+                "quantity": "Quantity", "quantity_unit": "Quantity_Unit", "rate": "Rate", "amount": "Amount",
+                "currency": "Currency", "event_id": "Event_ID", "unit_id": "Unit_ID"}
+
+
+@router.post("/db/invoice-control/documents/manual")
+def invoice_control_manual(body: dict = Body(...)):
+    """Enter an invoice by hand when reading is unavailable (P2-9): {header: {invoice_no, invoice_date?,
+    lessor?, currency?, lease_id?, month?, category?, doc_type?, refers_to?, asset_ref?, total_amount?},
+    lines: [{description, amount, line_type? (Rent | MR | Other …), rate_label?, month?, quantity?,
+    quantity_unit?, rate?, currency?}]} → the same lease finding, rate matching and review as an upload."""
+    from fleet_erp.financial import invoice_control as ic
+    ctx = _ctx()
+    header = body.get("header") if isinstance(body.get("header"), dict) else {}
+    rows = body.get("lines")
+    if not isinstance(rows, list) or not rows or not all(isinstance(x, dict) for x in rows):
+        raise HTTPException(400, "lines must be a non-empty list of {description, amount, …}.")
+    inv_no = str(header.get("invoice_no") or "").strip()
+    if not inv_no:
+        raise HTTPException(400, "header.invoice_no is required.")
+    dt = str(header.get("doc_type") or "invoice").strip().lower()
+    if dt not in ic.DOC_TYPES:
+        raise HTTPException(400, "doc_type must be invoice, credit_note or debit_note.")
+    m = _ic_month(header.get("month"))
+    cat = _ic_opt_category(header.get("category"))
+    lease_hint = str(header.get("lease_id") or "").strip()
+    _ic_need_db(ctx)
+    auto_open(ctx)
+    c = None
+    if lease_hint:
+        c = _ic_control(ctx, lease_hint)
+        if not c.ok:
+            raise HTTPException(409, f"Lease {lease_hint}: no rates or rent to check an invoice against.")
+    lines = []
+    for i, r in enumerate(rows, start=1):
+        try:
+            amt = float(r.get("amount"))
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"Line {i}: amount must be a number.")
+        ln = {col: r.get(k) for k, col in _MANUAL_LINE.items() if r.get(k) not in (None, "")}
+        ln.update({"Line_No": i, "Invoice_No": inv_no, "Amount": amt,
+                   "Line_Type": str(r.get("line_type") or ("Rent" if str(r.get("rate_label") or "").lower() == "rent"
+                                                           else "MR" if r.get("rate_label") else "Other")),
+                   "Currency": r.get("currency") or header.get("currency")})
+        lm = _ic_month(r.get("month"), f"line {i} month")
+        if lm is not None:
+            ln.update({"Year": lm.year, "Month": lm.month})
+        if ln["Line_Type"] not in schema.INVOICE_LINE_TYPES:
+            raise HTTPException(400, f"Line {i}: line_type must be one of {', '.join(schema.INVOICE_LINE_TYPES)}.")
+        lines.append(ln)
+    store = get_store()
+    payload = json.dumps({"header": header, "lines": rows}, default=str, sort_keys=True).encode()
+    meta = {"kind": "Invoice", "lease_id": lease_hint, "asset_id": c.lease["asset_id"] if c else "",
+            "year": m.year if m is not None else None, "month": m.month if m is not None else None,
+            "notes": ic.doc_notes(cat, manual=True)}
+    doc = _run(store.doc_put, ctx, payload, f"{inv_no} (entered by hand).json", "application/json", meta)
+    st = {"c": c, "resolution": None, "category": cat, "detected": {}}
+    ex = {"issuer": header.get("lessor"), "asset_ref": header.get("asset_ref"), "lease_id": lease_hint or None,
+          "category": cat, "doc_type": dt, "refers_to_invoice_no": header.get("refers_to") or None}
+    hdr = {"invoice_no": inv_no, "invoice_date": header.get("invoice_date"), "lessor": header.get("lessor"),
+           "currency": header.get("currency"),
+           "total_amount": header.get("total_amount") if header.get("total_amount") not in (None, "")
+           else round(sum(x["Amount"] for x in lines), 2), "extraction_status": "reviewed"}
+    try:
+        got = _ic_allocate(ctx, st, lines, {**doc, **hdr}, ex, m, cat, _ic_known(ctx))
+    except Exception:
+        _run(store.doc_delete, ctx, doc["doc_id"])
+        raise
+    for ln in got:
+        ln["Doc_ID"] = doc["doc_id"]
+    _run(store.save_invoice_lines, ctx, doc["doc_id"], got, hdr)
+    out = {"lines": got, "warnings": [], "model": None, **{k: hdr[k] for k in ("invoice_no", "invoice_date", "lessor",
+                                                                              "currency", "total_amount")}}
+    res = _ic_finish(ctx, st, doc, out, lease_hint, m, meta["notes"], None, manual=True)
+    res["entered_by_hand"] = True
+    return res
+
+
+def _inbox(ctx) -> list[dict]:
+    """Invoices left without a lease ("Which lease? → Later"), newest first, with the lease candidates."""
+    from fleet_erp.financial import invoice_control as ic
+    lines, docs = _ic_lines(ctx)
+    ds = _session_ds(ctx)
+    rows = ic.invoice_list(docs, lines, ds, {})
+    out = []
+    for r in rows:
+        if r["lease_ids"] or r["status"] in ("rejected",):
+            continue
+        lns = [x for x in lines if str(x.get("Doc_ID") or "") == r["doc_id"]]
+        d = docs.get(r["doc_id"]) or {}
+        res = ic.resolve_lease(ds, {"lessor": d.get("lessor"), "asset_ref": d.get("asset_id")}, lns) \
+            if ds is not None else {"candidates": [], "reason": "no data opened"}
+        out.append({**r, "lease_candidates": res.get("candidates") or [], "lease_reason": res.get("reason"),
+                    "review_url": f"/db/invoice-control/documents/{r['doc_id']}"})
+    return out
 
 
 # ───────────────────────── /notifications ─────────────────────────
@@ -1430,7 +1799,65 @@ def _invoice_notifications(ctx, today=None, days: int = 90) -> list[dict]:
 def _computed_notifications(ctx, today=None, days: int = 90) -> list[dict]:
     """Track A's computed notifications for the session workbook ([] if unavailable) + the invoice
     reminders."""
-    return _track_a_notifications(ctx, today, days) + _invoice_notifications(ctx, today, days)
+    return (_ic_filter(ctx, _track_a_notifications(ctx, today, days)) + _invoice_notifications(ctx, today, days)
+            + _inbox_notification(ctx))
+
+
+_UUID_RX = __import__("re").compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", 2)
+
+
+def _ic_filter(ctx, items: list[dict]) -> list[dict]:
+    """One notice per invoice (review P1-9): the legacy per-document "waits for approval" items of
+    documents the database already notifies (or handled by Invoice Controlling) and the per-line
+    "differs from calculation" items of months covered by Invoice Controlling documents are dropped;
+    titles never show internal ids or keys."""
+    from fleet_erp.financial import invoice_control as ic
+    try:
+        lines, docs = _ic_lines(ctx)
+    except Exception:
+        lines, docs = [], {}
+    ic_docs = {d for d, x in docs.items() if ic.doc_meta(x)["controlled"]}
+    covered = {(str(x.get("Lease_ID") or ""), f"{int(float(x['Year'])):04d}-{int(float(x['Month'])):02d}")
+               for x in lines if str(x.get("Doc_ID") or "") in ic_docs and x.get("Lease_ID")
+               and x.get("Year") not in (None, "") and x.get("Month") not in (None, "")}
+    out = []
+    for n in items:
+        k = str(n.get("key") or "")
+        if n.get("kind") == "invoice_pending_approval":
+            if k in docs or n.get("doc_id") in docs:
+                continue                                    # the stored notice of that invoice covers it
+            if _UUID_RX.search(str(n.get("title") or "")):
+                n = {**n, "title": "Invoice waiting for approval"}
+        elif n.get("kind") == "invoice_difference" and "|" in k:
+            parts = k.split("|")
+            if len(parts) >= 4 and (parts[0], parts[3]) in covered:
+                continue                                    # Invoice Controlling shows that invoice
+            mon = pd.to_datetime(parts[3] + "-01", errors="coerce") if len(parts) >= 4 else None
+            what = " ".join(x for x in (parts[0], parts[1] if len(parts) > 1 and parts[1] != "-" else "",
+                                        parts[2] if len(parts) > 2 and parts[2] != "-" else "",
+                                        f"{mon:%b %Y}" if mon is not None and not pd.isna(mon) else "") if x)
+            n = {**n, "title": f"Invoice differs from calculation: {what}"}
+        out.append(n)
+    return out
+
+
+def _inbox_notification(ctx) -> list[dict]:
+    """"Invoices waiting for a lease (n)" when uploaded invoices have no lease yet."""
+    try:
+        if not _run(get_store().has_database, ctx):
+            return []
+        rows = _inbox(ctx)
+    except Exception:
+        return []
+    if not rows:
+        return []
+    n = len(rows)
+    return [{"id": "invoice_waiting_for_lease", "kind": "invoice_pending_approval", "severity": "info",
+             "lease_id": None, "asset_id": None, "due_date": None, "doc_id": None, "reason": "waiting_for_lease",
+             "count": n, "title": f"Invoices waiting for a lease ({n})",
+             "message": f"{n} uploaded invoice{'' if n == 1 else 's'} not filed to a lease yet: choose the lease to "
+                        f"check {'it' if n == 1 else 'them'}.",
+             "created_at": None, "read_at": None, "dismissed_at": None}]
 
 
 def _track_a_notifications(ctx, today=None, days: int = 90) -> list[dict]:
@@ -1474,7 +1901,8 @@ def _norm_notifications(res) -> list[dict]:
     for n in json.loads(json.dumps(res or [], default=str)):
         if not isinstance(n, dict) or not n.get("kind"):
             continue
-        extra = {c: n[c] for c in ("category", "month", "close_date", "not_received", "to_review") if c in n}
+        extra = {c: n[c] for c in ("category", "month", "close_date", "not_received", "to_review", "reason", "count",
+                                   "key") if c in n}
         n = {c: n.get(c) for c in ("id", "kind", "severity", "lease_id", "asset_id", "due_date", "title",
                                    "message", "doc_id", "created_at", "read_at", "dismissed_at")}
         n.update(extra)
@@ -1486,8 +1914,10 @@ def _norm_notifications(res) -> list[dict]:
 
 
 def _dedupe_key(n):
-    if n.get("kind") in ("invoice_not_received", "month_close_due"):
+    if n.get("kind") in ("invoice_not_received", "month_close_due") or n.get("id") == "invoice_waiting_for_lease":
         return (n.get("kind"), n.get("id"))
+    if str(n.get("kind") or "").startswith("invoice_") and n.get("doc_id"):
+        return (n.get("kind"), "doc", n.get("doc_id"))
     return (n.get("kind"), n.get("lease_id") or "", n.get("asset_id") or "", str(n.get("due_date") or "")[:10])
 
 

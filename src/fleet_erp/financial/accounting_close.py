@@ -6,11 +6,19 @@ Accounting close and invoice reminders (docs/finance/CASHFLOW_INVOICE_PLAN.md §
   Saturdays and Sundays are not working days.
 * ``month_closing_next(today, ds)`` — the earliest month whose close date is today or later.
 * ``invoice_notifications(ds, fin_lines, invoice_lines, today, days)`` — bell items:
-  ``invoice_not_received`` per lease + category + month (month ended within ``days``, an estimate,
-  no invoice line) and ``month_close_due`` from ``Close_Reminder_Working_Days`` (default 3) working
-  days before the close date up to the close date (counts of not received and to review).
+  ``invoice_not_received`` per lease + category + month once the item is overdue (an estimate, no
+  invoice line, due date within ``days``): rent is billed in advance — due by the 1st of the month,
+  reminded after ``Rent_Grace_Days`` (default 5); reserves are billed in arrears — due by working day
+  ``Reserve_Due_Working_Day`` (default 10) of the next month; claims are sent BY the airline — "Claim
+  not sent" after ``Claim_Reminder_Days`` (default 0) past the claim month. Per-lease overrides in the
+  Leases Params JSON (rent_grace_days, reserve_due_working_day, claim_reminder_days). Months before
+  ``Control_From`` are never reminded. ``month_close_due`` from ``Close_Reminder_Working_Days``
+  (default 3) working days before the close date up to the close date (counts of not received and to
+  review).
 * ``close_estimates(ds, proj, month, invoice_lines, docs)`` — every rent / maintenance reserve /
-  claim figure of the month without an approved invoice, across all leases.
+  claim figure of the month without an approved invoice, across all leases, split into "To pay"
+  (rent, reserves) and "To receive" (claims) with separate totals; approved-with-difference items are
+  already booked: listed apart with their difference, never in the totals.
 
 User-facing words: Estimate, Not received, To review (never the cash-flow term for reserve build-up).
 Pure; never raises on absent finance data.
@@ -134,22 +142,75 @@ def _received(invoice_lines: list[dict]) -> tuple[set, dict]:
     return got, pending
 
 
+DUE_DEFAULTS = {"rent_grace_days": ("Rent_Grace_Days", 5), "reserve_due_working_day": ("Reserve_Due_Working_Day", 10),
+                "claim_reminder_days": ("Claim_Reminder_Days", 0)}
+
+
+def due_rules(ds, lease_params: dict | None = None) -> dict:
+    """{rent_grace_days, reserve_due_working_day, claim_reminder_days}: Config defaults, the lease's
+    Params override."""
+    out = {k: _config(ds, cfg, d) for k, (cfg, d) in DUE_DEFAULTS.items()}
+    for k in out:
+        v = _num((lease_params or {}).get(k))
+        if v is not None and v >= 0:
+            out[k] = int(v)
+    out["reserve_due_working_day"] = max(1, out["reserve_due_working_day"])
+    return out
+
+
+def due_dates(month, category: str, rules: dict) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """(due date, remind after) of the invoice for ``month``: rent in advance (1st of the month, reminded
+    after the grace days), reserves in arrears (working day N of the next month), claims sent by the
+    airline (end of the claim month + N days)."""
+    m = ic._ms(month)
+    if category == "rent":
+        return m, m + pd.Timedelta(days=rules["rent_grace_days"])
+    if category == "claims":
+        d = (m + pd.offsets.MonthEnd(0)).normalize() + pd.Timedelta(days=rules["claim_reminder_days"])
+        return d, d
+    d = _working_day(m + pd.offsets.MonthBegin(1), rules["reserve_due_working_day"])
+    return d, d
+
+
+def _lease_params(ds) -> dict:
+    from fleet_erp.financial.loader import load as load_model
+    try:
+        return {l["lease_id"]: l.get("params") or {} for l in load_model(ds).leases}
+    except Exception:
+        return {}
+
+
 def invoice_notifications(ds, fin_lines, invoice_lines: list[dict], today=None, days: int = 90) -> list[dict]:
     t = pd.Timestamp(today).normalize() if today else pd.Timestamp.now().normalize()
     est = _estimates(fin_lines)
     got, pending = _received(invoice_lines)
     out = []
+    if ds is None:
+        return out
+    lp = _lease_params(ds)
+    start = ic.control_from(ds, invoice_lines)
+    rules_of: dict[str, dict] = {}
     for (lid, cat, ym), e in sorted(est.items()):
-        end = (pd.Timestamp(f"{ym}-01") + pd.offsets.MonthEnd(0)).normalize()
-        if end >= t or end < t - pd.Timedelta(days=days) or (lid, cat, ym) in got:
+        m = pd.Timestamp(f"{ym}-01")
+        if m < start or (lid, cat, ym) in got:
             continue
-        mon = f"{pd.Timestamp(ym + '-01'):%b %Y}"
+        rules = rules_of.setdefault(lid, due_rules(ds, lp.get(lid)))
+        due, remind = due_dates(m, cat, rules)
+        if remind >= t or due < t - pd.Timedelta(days=days):
+            continue
+        mon = f"{m:%b %Y}"
+        if cat == "claims":
+            title = f"Claim not sent: {CATEGORY_LABEL[cat]} {mon} · {lid}"
+            msg = f"No claim sent to the lessor for {mon} (estimate {e['amount']:,.2f} {e['currency']})."
+        else:
+            title = f"Invoice not received: {CATEGORY_LABEL[cat]} {mon} · {lid}"
+            msg = (f"No {CATEGORY_LABEL[cat].lower()} invoice for {mon} (estimate {e['amount']:,.2f} "
+                   f"{e['currency']}; due {due.day} {due:%b %Y}).")
         out.append({"id": f"invoice_not_received:{lid}:{cat}:{ym}", "kind": "invoice_not_received",
                     "severity": "warning", "lease_id": lid, "asset_id": e["asset"] or None,
-                    "due_date": end.strftime("%Y-%m-%d"), "doc_id": None, "category": cat, "month": f"{ym}-01",
-                    "title": f"Invoice not received: {CATEGORY_LABEL[cat]} {mon} · {lid}",
-                    "message": f"No {CATEGORY_LABEL[cat].lower()} invoice for {mon} "
-                               f"(estimate {e['amount']:,.2f} {e['currency']})."})
+                    "due_date": due.strftime("%Y-%m-%d"), "doc_id": None, "category": cat, "month": f"{ym}-01",
+                    "reason": "claim_not_sent" if cat == "claims" else "invoice_not_received",
+                    "title": title, "message": msg})
     # month close reminder (§6): from N working days before the close date up to it
     m = month_closing_next(t, ds)
     cd = close_date(m, ds)
@@ -171,9 +232,11 @@ def invoice_notifications(ds, fin_lines, invoice_lines: list[dict], today=None, 
 
 # ───────────────────────── estimates for close (§6) ─────────────────────────
 
-CLOSE_KEYS = ["lease_id", "asset_id", "serial", "category", "rate_label", "quantity", "quantity_unit", "rate",
-              "estimate", "currency", "status", "invoiced", "difference", "doc_ids", "note"]
+CLOSE_KEYS = ["lease_id", "asset_id", "serial", "category", "direction", "rate_label", "quantity", "quantity_unit",
+              "rate", "estimate", "currency", "status", "invoiced", "difference", "doc_ids", "note"]
+DIRECTION_LABEL = {"to_pay": "To pay", "to_receive": "To receive"}
 EXPORT_HEAD = {"lease_id": "Lease", "asset_id": "Asset", "serial": "Serial", "category": "Category",
+               "direction": "Direction",
                "rate_label": "Line", "quantity": "Quantity", "quantity_unit": "Unit", "rate": "Rate",
                "estimate": "Estimate", "currency": "Currency", "status": "Status", "invoiced": "Invoiced",
                "difference": "Difference", "note": "Basis"}
@@ -182,7 +245,15 @@ EXPORT_HEAD = {"lease_id": "Lease", "asset_id": "Asset", "serial": "Serial", "ca
 def _basis(cat: str, cell: dict, col: dict) -> str:
     if cat == "claims":
         v = cell.get("visit") or {}
-        return f"claim worked out for the shop visit {v.get('visit_id') or ''}".strip()
+        ev = "/".join(v.get("event_ids") or []) or (col.get("event_id") or "")
+        span = ""
+        try:
+            a, b = pd.Timestamp(v.get("start")), pd.Timestamp(v.get("return") or v.get("start"))
+            span = f", {a.day} {a:%b} – {b.day} {b:%b %Y}" if not pd.isna(a) and not pd.isna(b) else ""
+        except (TypeError, ValueError):
+            span = ""
+        who = v.get("serial") or v.get("unit_id") or ""
+        return f"{ev} visit {who}{span}".replace("  ", " ").strip() if v else "claim of the shop visit"
     q, u, r = cell.get("quantity"), cell.get("quantity_unit"), cell.get("rate")
     if q is not None and r is not None:
         if u == "MONTH":
@@ -192,11 +263,15 @@ def _basis(cat: str, cell: dict, col: dict) -> str:
 
 
 def close_estimates(ds, proj, month, invoice_lines: list[dict], docs: dict | None = None) -> dict:
-    """{month, close_date, lines: [CLOSE_KEYS…], totals: [{currency, estimate}]} — every rent /
-    maintenance reserve / claim of ``month`` without an approved invoice, across all leases (approved
-    with a difference listed with the difference)."""
+    """{month, close_date, lines: [CLOSE_KEYS…], totals: [{currency, direction, label, estimate}],
+    approved_with_difference: [CLOSE_KEYS… + amount_to_book 0], difference_totals: [{currency, direction,
+    label, difference}]} — every rent / maintenance reserve / claim of ``month`` without an approved
+    invoice, across all leases. Direction: to_pay (rent, reserves) | to_receive (claims), totalled apart
+    (never summed together). Approved with a difference = already booked: listed apart with its
+    difference, out of the totals."""
     m = ic._ms(month)
-    out = {"month": ic._ymd(m), "close_date": None, "lines": [], "totals": []}
+    out = {"month": ic._ymd(m), "close_date": None, "lines": [], "totals": [], "approved_with_difference": [],
+           "difference_totals": []}
     if ds is None or m is None:
         return out
     cd = close_date(m, ds)
@@ -231,40 +306,60 @@ def close_estimates(ds, proj, month, invoice_lines: list[dict], docs: dict | Non
                     if st == "rejected":
                         note += "; invoice rejected"
                     rows.append({"lease_id": l["lease_id"], "asset_id": l["asset_id"],
-                                 "serial": col.get("serial") or l["asset_id"], "category": cat, "rate_label": lab,
+                                 "serial": col.get("serial") or l["asset_id"], "category": cat,
+                                 "direction": "to_receive" if cat == "claims" else "to_pay", "rate_label": lab,
                                  "quantity": cell.get("quantity"), "quantity_unit": cell.get("quantity_unit"),
                                  "rate": cell.get("rate"), "estimate": cell["estimate"],
                                  "currency": col.get("currency") or l["currency"], "status": status,
                                  "invoiced": cell["invoiced"],
                                  "difference": cell["difference"] if status != "not_received" else None,
                                  "doc_ids": cell["doc_ids"], "note": note})
-    tot: dict[str, float] = {}
+    booked = [dict(r, amount_to_book=0.0) for r in rows if r["status"] == "approved_with_difference"]
+    rows = [r for r in rows if r["status"] != "approved_with_difference"]
+    order = {"to_pay": 0, "to_receive": 1}
+    tot: dict[tuple, float] = {}
     for r in rows:
-        tot[r["currency"] or ""] = ic.fe.r2(tot.get(r["currency"] or "", 0.0) + (r["estimate"] or 0.0))
+        k = (r["currency"] or "", r["direction"])
+        tot[k] = ic.fe.r2(tot.get(k, 0.0) + (r["estimate"] or 0.0))
+    dif: dict[tuple, float] = {}
+    for r in booked:
+        k = (r["currency"] or "", r["direction"])
+        dif[k] = ic.fe.r2(dif.get(k, 0.0) + (r["difference"] or 0.0))
     out["lines"] = rows
-    out["totals"] = [{"currency": k or None, "estimate": v} for k, v in sorted(tot.items())]
+    out["approved_with_difference"] = booked
+    out["totals"] = [{"currency": c or None, "direction": d, "label": DIRECTION_LABEL[d], "estimate": v}
+                     for (c, d), v in sorted(tot.items(), key=lambda kv: (kv[0][0], order[kv[0][1]]))]
+    out["difference_totals"] = [{"currency": c or None, "direction": d, "label": DIRECTION_LABEL[d], "difference": v}
+                                for (c, d), v in sorted(dif.items(), key=lambda kv: (kv[0][0], order[kv[0][1]]))]
     return out
 
 
-def _export_frame(res: dict) -> pd.DataFrame:
+def _export_frame(rows: list[dict]) -> pd.DataFrame:
     recs = []
-    for r in res["lines"]:
+    for r in rows:
         x = {EXPORT_HEAD[k]: r.get(k) for k in EXPORT_HEAD}
         x["Category"] = CATEGORY_LABEL.get(r["category"], r["category"])
+        x["Direction"] = DIRECTION_LABEL.get(r.get("direction"), r.get("direction"))
         x["Status"] = STATUS_LABEL.get(r["status"], r["status"])
         recs.append(x)
     return pd.DataFrame(recs, columns=list(EXPORT_HEAD.values()))
 
 
 def export_csv(res: dict) -> str:
-    return _export_frame(res).to_csv(index=False)
+    """The lines to book, then the approved-with-difference lines (Status tells them apart)."""
+    return _export_frame(res["lines"] + res.get("approved_with_difference", [])).to_csv(index=False)
 
 
 def export_xlsx(res: dict) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-        _export_frame(res).to_excel(xw, sheet_name="Estimates for close", index=False)
+        _export_frame(res["lines"]).to_excel(xw, sheet_name="Estimates for close", index=False)
+        _export_frame(res.get("approved_with_difference", [])).to_excel(xw, sheet_name="Approved with difference",
+                                                                         index=False)
         pd.DataFrame([{"Month": res["month"], "Close date": res["close_date"]}]
-                     + [{"Month": "Total " + (t["currency"] or ""), "Close date": t["estimate"]}
-                        for t in res["totals"]]).to_excel(xw, sheet_name="Summary", index=False)
+                     + [{"Month": f"{t['label']} {t['currency'] or ''}".strip(), "Close date": t["estimate"]}
+                        for t in res["totals"]]
+                     + [{"Month": f"Difference {t['label'].lower()} {t['currency'] or ''}".strip(),
+                         "Close date": t["difference"]} for t in res.get("difference_totals", [])]
+                     ).to_excel(xw, sheet_name="Summary", index=False)
     return buf.getvalue()

@@ -205,7 +205,7 @@ def approval_ledger_rows(lines: list[dict], wb: dict, cashflows=None) -> list[di
     the rows that come from MR lines (Accrual, and Claim for a negative MR line)."""
     # a credit note against a maintenance claim (Category claims, MR > 0) gives money back to the
     # reserve: posted as an Adjustment (a Claim row is always a reduction), never as an Accrual
-    lines = [dict(ln, Approved=True) for ln in lines]
+    lines = [dict(ln, Approved=True) for ln in lines if _s(ln.get("Category")).lower() != "other"]
     adj = {_ref(ln) for ln in lines if _claim_credit(ln)}
     lines = [dict(ln, Line_Type="Adjustment") if _claim_credit(ln) else ln for ln in lines]
     try:
@@ -250,15 +250,46 @@ def _claim_credit(ln: dict) -> bool:
     return (_s(ln.get("Line_Type")) == "MR" and _s(ln.get("Category")).lower() == "claims" and amt > 0)
 
 
-def reversal_rows(rows: list[dict], by: str) -> list[dict]:
-    """MR_Ledger rows that take back ``rows`` (posted for an invoice that a later one replaces):
-    Accrual / Adjustment → the same type with the opposite amount; Claim → an Adjustment giving the
-    amount back. Reference "<ref> replaced"."""
+def reversal_rows(rows: list[dict], by: str, what: str = "replaced") -> list[dict]:
+    """MR_Ledger rows that take back ``rows`` (posted for an invoice that a later one replaces, or for a
+    line that is reopened): Accrual / Adjustment → the same type with the opposite amount; Claim → an
+    Adjustment giving the amount back. Reference "<ref> replaced" / "<ref> reopened"."""
     out = []
     for r in rows:
         t, amt = _s(r.get("Type")), float(r.get("Amount") or 0.0)
+        note = f"replaced by {by}" if what == "replaced" else f"reopened: {by}"
         out.append({**r, "Type": "Adjustment" if t == "Claim" else t, "Amount": abs(amt) if t == "Claim" else -amt,
-                    "Reference": f"{_s(r.get('Reference'))} replaced", "Notes": f"replaced by {by}"})
+                    "Reference": f"{_s(r.get('Reference'))} {what}", "Notes": note})
+    return out
+
+
+def posted_rows(line: dict, ledger: list[dict]) -> list[dict]:
+    """The MR_Ledger rows an approved line posted that are still in force: Reference "<ref>" or
+    "<ref> (n)" (a later approval after a reopen), not yet taken back by a "<ref…> reopened" row."""
+    base = _ref(line)
+    lid, eid = _s(line.get("Lease_ID")), _s(line.get("Event_ID"))
+    mine = [r for r in ledger if _s(r.get("Lease_ID")) == lid and _s(r.get("Event_ID")) == eid
+            and re.fullmatch(re.escape(base) + r"(?: \(\d+\))?(?: reopened)?", _s(r.get("Reference")))]
+    undone = {_s(r.get("Reference"))[:-len(" reopened")] for r in mine if _s(r.get("Reference")).endswith(" reopened")}
+    return [r for r in mine if not _s(r.get("Reference")).endswith(" reopened") and _s(r.get("Reference")) not in undone]
+
+
+def unique_refs(rows: list[dict], ledger: list[dict]) -> list[dict]:
+    """Give a new posting a Reference not used yet for the same reserve, date and type ("<ref> (2)" …): a
+    line approved again after a reopen never overwrites the row its reopen took back."""
+    def key(r, ref):
+        return (_s(r.get("Lease_ID")), _s(r.get("Event_ID")), _s(r.get("Unit_ID")), _s(r.get("Date"))[:10],
+                _s(r.get("Type")), ref)
+    used = {key(r, _s(r.get("Reference"))) for r in ledger}
+    out = []
+    for r in rows:
+        ref, n = _s(r.get("Reference")), 1
+        new = ref
+        while key(r, new) in used:
+            n += 1
+            new = f"{ref} ({n})"
+        used.add(key(r, new))
+        out.append({**r, "Reference": new} if new != ref else r)
     return out
 
 
@@ -284,7 +315,11 @@ def balances(ledger_rows: list[dict], wb: dict) -> list[dict]:
             amt = r.get("Amount")
             if _blank(amt):
                 continue
-            acc[k(r)] = acc.get(k(r), 0.0) + _SIGN.get(_s(r.get("Type")).lower(), 0) * abs(float(amt))
+            t = _s(r.get("Type")).lower()
+            # Accrual / Adjustment keep their sign (a credit note is a negative Accrual); Claim and
+            # Reimbursement always lower the reserve
+            v = float(amt) if t in ("accrual", "adjustment") else _SIGN.get(t, 0) * abs(float(amt))
+            acc[k(r)] = acc.get(k(r), 0.0) + v
         return acc
     existing, new = total(_recs(wb, "MR_Ledger")), total(ledger_rows)
     out = []

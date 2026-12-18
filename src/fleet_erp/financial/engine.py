@@ -108,6 +108,7 @@ leave everything above unchanged:
 from __future__ import annotations
 
 import calendar
+import re
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -123,7 +124,9 @@ LINE_COLUMNS = ["month", "lease_id", "asset_id", "unit_id", "event_id", "type", 
                 # data platform v0.2 (SCHEMA §6) — additive
                 "period_no", "line_type", "balance_after", "tag"]
 # additive columns of a detailed run (opts detail): spec cashflow_by_asset §2.2
-DETAIL_COLUMNS = ["flags", "in_shop_days", "visit_id", "estimate_amount", "cf_source", "quantity_unit"]
+DETAIL_COLUMNS = ["flags", "in_shop_days", "visit_id", "estimate_amount", "cf_source", "quantity_unit",
+                  # MR_CLAIM: what the claim was limited by (balance at return / induction, cost, cap)
+                  "claim_basis"]
 _TYPE_ORDER = {"RENT": 0, "RENT_REDUCTION": 0.5, "MR_ACCRUAL": 1, "GAP": 1.5, "ADJ_DEBIT": 2, "ADJ_CREDIT": 2,
                "EVENT_COST": 2.5,
                "LESSOR_CONTRIBUTION": 2.9, "MR_CLAIM": 3, "MR_REIMBURSEMENT": 3.5, "MR_PAYMENT": 3.5, "MR_BALANCE": 4, "EOL_COMP": 5}
@@ -737,6 +740,53 @@ def _reserve_visits(ctx, lease, uid, eid, pool) -> list[dict]:
     return out
 
 
+CLAIM_BALANCE_AT = ("return", "induction")
+
+
+def claim_balance_at(params: dict | None, lease: dict | None = None) -> str:
+    """Which balance a computed claim draws on: the rate's Params ``claim_balance_at``, else the
+    lease's (Leases Params), else "return" (the balance in the claim month — the engine's default)."""
+    for p in ((params or {}), ((lease or {}).get("params") or {})):
+        v = str(p.get("claim_balance_at") or "").strip().lower()
+        if v in CLAIM_BALANCE_AT:
+            return v
+        if v in ("removal", "induction_date", "shop_entry"):
+            return "induction"
+    return "return"
+
+
+def _ymd_s(d) -> str | None:
+    try:
+        return None if d is None or pd.isna(d) else pd.Timestamp(d).strftime("%Y-%m-%d")
+    except (TypeError, ValueError):
+        return None
+
+
+_REOPENED = re.compile(r"^(.*) reopened$")
+
+
+def _drop_reopened(rows: list[dict]) -> list[dict]:
+    """MR_Ledger rows posted for an approved invoice line that was reopened: the reversal row
+    (Reference "<ref> reopened") and the rows it takes back (Reference "<ref>", same reserve) both
+    drop out, so the month shows its estimate again (the rows stay in MR_Ledger as the trail)."""
+    gone = set()
+    for g in rows:
+        mt = _REOPENED.match(str(g.get("reference") or ""))
+        if mt:
+            gone.add((g["lease_id"], g["event_id"], str(g.get("unit_id") or ""), mt.group(1)))
+    if not gone:
+        return rows
+    out = []
+    for g in rows:
+        ref = str(g.get("reference") or "")
+        mt = _REOPENED.match(ref)
+        base = mt.group(1) if mt else ref
+        if (g["lease_id"], g["event_id"], str(g.get("unit_id") or ""), base) in gone:
+            continue
+        out.append(g)
+    return out
+
+
 def _event_kind(ctx, eid: str) -> str:
     """Unit_Kind of an event (Events sheet), '' when unknown."""
     if ctx is None:
@@ -1285,8 +1335,8 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
     last_entered = max((o["as_of"] for o in ok_obs), default=None)
 
     # ── 2. ledger (spec §8): each row replaces the computed line of its month and reserve, any month ──
-    led_all = [g for g in _rows_for([g for g in fm.ledger if g["lease_id"] == lid and g["event_id"] == eid],
-                                    lev_unit, uid, n_units)
+    led_all = [g for g in _rows_for(_drop_reopened([g for g in fm.ledger if g["lease_id"] == lid
+                                                    and g["event_id"] == eid]), lev_unit, uid, n_units)
                if not (g["currency"] and g["currency"] != lease["currency"])]                # C11 — excluded
     ledger: dict[pd.Timestamp, list[dict]] = {}
     inside = 0
@@ -1367,6 +1417,7 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
     for x in rvs:
         claims_by_month.setdefault(x["claim_month"], []).append(x)
     to_reserve = (lev0["params"] or {}).get("adj_to_reserve", True) not in (False, "false", "False", 0, "no", "No")
+    acc_by_m: dict[pd.Timestamp, float] = {}              # what accrued into the balance, per month
 
     # ── 5. Gap (spec §6, Combined): one line in the status month ──
     S = ctx.as_of_month
@@ -1407,13 +1458,15 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
         def at(date, _D=D):
             return st["y"] if (_D is not None and date is not None and date <= _D) else bal
 
-        def accrue(a, _D=D, _b=before):
+        def accrue(a, _D=D, _b=before, _m=m):
             nonlocal bal
             if _D is None:
                 bal += a
+                acc_by_m[_m] = acc_by_m.get(_m, 0.0) + a
             else:                                           # cash in full; only the share after D builds the balance
                 st["y"] += r2(a * _b)
                 bal += r2(a * (1 - _b))
+                acc_by_m[_m] = acc_by_m.get(_m, 0.0) + r2(a * (1 - _b))
             return bal
 
         def led_line(g, t, amt, bal_after, extra=""):
@@ -1486,6 +1539,7 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                 rate = sl[-1]["accrued_rate"]
                 amt = r2(gap["qty"] * rate)
                 b = move(amt, m_end)
+                acc_by_m[m] = acc_by_m.get(m, 0.0) + amt
                 out.append(_line(lease, uid, eid, month=m, type="GAP", amount=amt, units=gap["qty"], rate=rate,
                                  ratio=sl[-1]["ratio"], derate=sl[-1]["derate"], source="HISTORICAL", period_no=pno,
                                  balance_after=r2(b), cf_source="estimate", quantity_unit=qunit,
@@ -1582,8 +1636,22 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                                  note="lessor contribution at first shop visit" + (" (escalated)" if esc else " (fixed)")
                                  + (f"; {cost_src} {r2(cost):.2f}" if cost is not None else "")))
             cur = at(date)
+            # balance the claim draws on (Params claim_balance_at): "return" (default — the balance in the
+            # claim month, as before) or "induction" (MR for utilisation after the induction month stays
+            # in the reserve)
+            ind = _ms(min(y["start"] for y in vis))
+            after_ind = r2(sum(a for mm, a in acc_by_m.items() if ind < mm <= m))
+            bal_ind = cur - min(max(after_ind, 0.0), max(cur, 0.0))
+            at_mode = claim_balance_at(p, lease)
+            excl = cur - bal_ind if at_mode == "induction" else 0.0
+            basis = {"balance_at": at_mode, "balance": r2(cur - excl), "balance_return": r2(cur),
+                     "balance_induction": r2(bal_ind), "induction_date": _ymd_s(min(y["start"] for y in vis)),
+                     "claim_date": _ymd_s(date), "cost": r2(cost) if cost is not None else None,
+                     "cost_left": r2(left) if left is not None else None, "cap": v["cap"],
+                     "lessor_contribution": r2(cost - left) if cost is not None and left is not None else None,
+                     "reimbursable": bool(v["reimbursable"]), "lesser_of_cost": lesser}
             if llp_use and v["reimbursable"]:
-                room = cur if v["cap"] is None else min(cur, v["cap"])
+                room = (cur - excl) if v["cap"] is None else min(cur - excl, v["cap"])
                 for y, e in x["eids"]:
                     sn = e[4:]
                     pc = y["costs"].get(e)
@@ -1603,12 +1671,12 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                             pc = pc * _factor(v, lease, vm)          # catalogue price, escalated like the rate
                     w = llp_w.get(sn)
                     if llp_use == "per_llp" and w is not None:
-                        share = max(w * (cur + sum(llp_claimed.values())) - llp_claimed.get(sn, 0.0), 0.0)
-                        claim = min(pc, share, room, max(cur, 0.0))
+                        share = max(w * (cur - excl + sum(llp_claimed.values())) - llp_claimed.get(sn, 0.0), 0.0)
+                        claim = min(pc, share, room, max(cur - excl, 0.0))
                         why = f"its own share {r2(share):,.2f}"
                     else:
-                        claim = min(pc, room, max(cur, 0.0))
-                        why = f"engine LLP reserve {r2(cur):,.2f}"
+                        claim = min(pc, room, max(cur - excl, 0.0))
+                        why = f"engine LLP reserve {r2(cur - excl):,.2f}"
                     if claim <= 0:
                         continue
                     cur = move(-claim, date)
@@ -1617,10 +1685,12 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                     out.append(_line(lease, uid, eid, month=m, type="MR_CLAIM", amount=r2(-claim),
                                      source=src, period_no=pno, balance_after=r2(cur), cf_source=csrc,
                                      visit_id=y["visit_id"], flags=list(xflags),
+                                     claim_basis={**basis, "cost": r2(pc), "cost_left": r2(pc)},
                                      note=f"claim at replacement of {y['names'].get(e, e)}"
                                           + (" (Event_History)" if y["source"] == "actual_visit" else " (projected)")
                                           + f"; cost {r2(pc):,.2f}, from {why}"))
-            elif v["reimbursable"] and cur > 0:
+            elif v["reimbursable"] and cur - excl > 0:
+                cur_all, cur = cur, cur - excl
                 claim = cur if v["cap"] is None else min(cur, v["cap"])
                 why = ""
                 if v["cap"] is not None and claim < cur and claim == v["cap"]:
@@ -1641,10 +1711,11 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                     if claim < cur:
                         xflags.append("above_cap_forfeited")
                     newb = move(-cur, date)
+                cur = cur_all
                 evs = sorted({e for _y, e in x["eids"]})
                 out.append(_line(lease, uid, eid, month=m, type="MR_CLAIM", amount=r2(-claim),
                                  source=src, period_no=pno, balance_after=r2(newb), cf_source=csrc, visit_id=vid,
-                                 flags=xflags,
+                                 flags=xflags, claim_basis=basis,
                                  note="; ".join(z for z in (
                                      "claim at shop visit" + (f" of {', '.join(evs)}" if pool else "")
                                      + (" (Event_History)" if actual else " (projected)")

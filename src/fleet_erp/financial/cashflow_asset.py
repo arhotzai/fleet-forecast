@@ -721,6 +721,9 @@ def _rent_from_invoices(ds, rows: list[dict], leases: list[dict], S, mode: str) 
         lid, y, m, amt = _s(r.get("lease_id")), _num(r.get("year")), _num(r.get("month")), _num(r.get("amount"))
         if lid not in ids or y is None or m is None or amt is None:
             continue
+        cur = _s(r.get("currency")).upper()
+        if _s(r.get("category")).lower() == "other" or (cur and cur != _s(ids[lid]["currency"]).upper()):
+            continue              # interest / fees, or another currency: never the lease's rent (review P1-2, P1-10)
         mm = pd.Timestamp(int(y), int(m), 1)
         if (mode == "performed" and mm > S) or (mode == "projection" and mm <= S):
             continue

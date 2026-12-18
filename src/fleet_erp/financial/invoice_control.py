@@ -40,6 +40,48 @@ def _ymd(t) -> str | None:
     return ca._ymd(t)
 
 
+_MONTH_NAMES = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+                "november", "december"]
+_MONTHS = {**{n[:3]: i for i, n in enumerate(_MONTH_NAMES, 1)}, **{n: i for i, n in enumerate(_MONTH_NAMES, 1)},
+           "sept": 9}
+MONTH_HELP = "month must be YYYY-MM (e.g. 2026-10); also accepted: Oct 2026, October 2026, 10/2026, Oct-26"
+
+
+def parse_month(v) -> pd.Timestamp | None:
+    """A month typed by the user → its first day; None when blank. Accepts YYYY-MM, YYYY-MM-DD (time
+    allowed), YYYY/MM, MM/YYYY, MM-YYYY, "Oct 2026", "October 2026", "Oct-2026", "Oct-26", "Oct 26"
+    (two-digit year = 20yy). Anything else (e.g. "26-10", "10/26") → ValueError(MONTH_HELP): never a guess."""
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return None
+    if isinstance(v, pd.Timestamp):
+        return v.normalize().replace(day=1)
+    t = str(v).strip()
+    if not t:
+        return None
+    y = mo = None
+    m_ = re.fullmatch(r"(\d{4})[-/](\d{1,2})(?:[-/](\d{1,2})(?:[T ][0-9:.+Z-]*)?)?", t)
+    if m_:
+        y, mo = int(m_.group(1)), int(m_.group(2))
+        if m_.group(3) is not None:
+            try:
+                pd.Timestamp(y, mo, int(m_.group(3)))
+            except ValueError:
+                raise ValueError(MONTH_HELP)
+    else:
+        m_ = re.fullmatch(r"(\d{1,2})[/.-](\d{4})", t)
+        if m_:
+            mo, y = int(m_.group(1)), int(m_.group(2))
+        else:
+            m_ = re.fullmatch(r"([A-Za-z]{3,9})\.?[\s'’-]*(\d{4}|\d{2})", t)
+            if m_:
+                mo = _MONTHS.get(m_.group(1).lower())
+                y = int(m_.group(2))
+                y = 2000 + y if y < 100 else y
+    if y is None or mo is None or not 1 <= mo <= 12 or not 1900 <= y <= 2200:
+        raise ValueError(MONTH_HELP)
+    return pd.Timestamp(y, mo, 1)
+
+
 def _fmt(x: float, sign: bool = True) -> str:
     x = fe.r2(x)
     txt = f"{abs(x):,.2f}"
@@ -75,6 +117,8 @@ class Control:
         self.est: dict[tuple, dict] = {}
         self.claims: dict[tuple, dict] = {}         # (claim month, rate_label) → computed claim
         self.visits: dict[str, dict] = {}
+        self.claim_basis: dict[tuple, dict] = {}   # (claim month, rate_label) → balance / cost / cap of the claim
+        self.control_from = None                   # months before it: never "awaiting invoice" (set by grid)
         self.status_month = None
         self.issues: list = []
         if ds is None:
@@ -132,6 +176,30 @@ class Control:
                 e["estimate"] = fe.r2(e["estimate"] + abs(x["amount"]))
                 if x["visit_id"] not in e["visits"]:
                     e["visits"].append(x["visit_id"])
+        self._claim_bases(res)
+
+    def _claim_bases(self, res) -> None:
+        """What each computed claim was limited by (engine detail ``claim_basis``), by claim cell."""
+        lab_of = {(x["month"], _s(x.get("event_id")), _s(x.get("visit_id"))): x["rate_label"]
+                  for x in self.lines if x["line_type"] == "MR_CLAIM" and x.get("visit_id")}
+        df = getattr(res, "lines", None)
+        if df is None or df.empty or "claim_basis" not in df.columns:
+            return
+        sel = df[(df["type"] == "MR_CLAIM") & (df["lease_id"].astype(str) == self.lease_id)]
+        for r in sel.to_dict("records"):
+            b = r.get("claim_basis")
+            if not isinstance(b, dict):
+                continue
+            k = (_ymd(_ms(r["month"])), _s(r.get("event_id")), _s(r.get("visit_id")))
+            lab = lab_of.get(k)
+            if lab is None:
+                continue
+            cur = self.claim_basis.get((k[0], lab))
+            if cur is None:
+                self.claim_basis[(k[0], lab)] = dict(b)
+            elif b.get("cost") is not None:             # LLP parts: one cost per part, one balance
+                cur["cost"] = fe.r2((cur.get("cost") or 0.0) + b["cost"])
+                cur["cost_left"] = fe.r2((cur.get("cost_left") or 0.0) + (b.get("cost_left") or 0.0))
 
     # ── columns ──
     def _lev(self, event_id, unit_id):
@@ -413,6 +481,20 @@ def match_line(ln: dict, cands: list[dict], serials: set[str]) -> dict:
         eid, uid = _s(ln.get("Event_ID")).upper(), _s(ln.get("Unit_ID"))
         hit = [c for c in mr if _s(c["event_id"]).upper() == eid and (not uid or uid in (c["unit_id"], c["serial"]))]
         prop = hit[0] if len(hit) == 1 else None
+        if prop is None and len(hit) > 1:              # narrow by serial / position / basis in the wording (P2-3)
+            text = _line_text(ln)
+            found, poss, bases = text_serials(text, serials), text_positions(text), text_bases(text)
+            left = [c for c in hit if (not found or ({c["unit_id"], c["serial"]} & found))
+                    and (not poss or c["position"] in poss) and (not bases or not c["basis"] or c["basis"] in bases)]
+            if (found or poss) and len(left) == 1:
+                c = left[0]
+                if found:
+                    return {"rate_label": c["rate_label"], "confidence": 1.0, "note": f"serial {', '.join(sorted(found))}"}
+                return {"rate_label": c["rate_label"], "confidence": 0.95, "note": f"position {c['position']}"}
+            pool = left or hit
+            tags = ", ".join(c["position"] or c["serial"] or c["rate_label"] for c in pool)
+            return {"rate_label": None, "confidence": 0.0,
+                    "note": f"{len(pool)} {_s(ln.get('Event_ID'))} rates fit ({tags}) — pick one"}
     if prop is None:
         return {"rate_label": None, "confidence": 0.0, "note": "not recognised — assign it"}
     text = _line_text(ln)
@@ -479,6 +561,8 @@ def tag_lines(lines: list[dict], category: str | None = None, doc_type: str | No
         a = _num(ln.get("Amount"))
         if lt == "MR" and category in ("maintenance", "claims"):
             ln["Category"] = category
+        if lt == "Other":                       # interest, fees …: never rent or reserves (P1-10)
+            ln["Category"] = "other"
         if a is not None and lt in ("MR", "Rent", "Adjustment", "EOL"):
             if lt == "MR" and category == "claims":
                 ln["Amount"] = abs(a) if dt == "credit_note" else -abs(a)
@@ -494,13 +578,18 @@ def as_claims(lines: list[dict]) -> list[dict]:
     return tag_lines(lines, "claims", next((doc_type_of(x) for x in lines if _s(x.get("Doc_Type"))), None))
 
 
-def doc_notes(category: str | None, doc_type: str | None = None, refers_to: str | None = None) -> str:
+def doc_notes(category: str | None, doc_type: str | None = None, refers_to: str | None = None,
+              file_hash: str | None = None, manual: bool = False) -> str:
     """Invoice Controlling facts kept in the document's Notes (no extra column needed)."""
     out = "Invoice Controlling" + (f" ({category})" if category else "")
     if doc_type and doc_type != "invoice":
         out += f" · {doc_type}"
     if refers_to:
         out += f" · refers to {refers_to}"
+    if manual:
+        out += " · entered by hand"
+    if file_hash:
+        out += f" · sha256 {file_hash}"
     return out
 
 
@@ -509,8 +598,10 @@ def doc_meta(d: dict) -> dict:
     cat = re.search(r"Invoice Controlling \((rent|maintenance|claims)\)", n)
     dt = re.search(r"· (credit_note|debit_note)\b", n)
     ref = re.search(r"· refers to (\S+)", n)
+    h = re.search(r"· sha256 ([0-9a-f]{16,64})", n)
     return {"category": cat.group(1) if cat else None, "doc_type": dt.group(1) if dt else "invoice",
-            "refers_to": ref.group(1) if ref else None}
+            "refers_to": ref.group(1) if ref else None, "hash": h.group(1) if h else None,
+            "manual": "· entered by hand" in n, "controlled": n.startswith("Invoice Controlling")}
 
 
 def unassigned_lines(lines: list[dict], default_month=None, invoice_date=None, note: str = "") -> list[dict]:
@@ -714,6 +805,189 @@ def _claim_est(control: Control, month, label: str) -> dict | None:
             "reduction": 0.0, "visits": e["visits"]}
 
 
+# ───────────────────────── claim guard (SCHEMA §B5.12 checks on a claim invoice) ─────────────────────────
+_LIMIT_WORDS = {  # claim_check binding name → (short, words in the message, why category)
+    "reserve balance": ("balance", "reserve balance", "over_balance"),
+    "cap left for this shop visit": ("cap", "cap left for this shop visit", "over_cap"),
+    "invoice less lessor contribution": ("cost less lessor share", "shop cost less the lessor's share",
+                                         "over_lessor_share"),
+    "invoice": ("cost", "shop cost", "over_cost"),
+}
+
+
+def claim_guard(control: Control, month, label: str, amount, currency=None) -> dict | None:
+    """The claim check (financial/claim_check.py) of a claim invoice of ``amount`` on the computed claim
+    of (claim month, rate): limits = the reserve balance the claim draws on (lease setting
+    claim_balance_at), the cap left, the shop cost less the lessor's share. None when the cell has no
+    computed claim. Adds ``over`` = [{limit, value, excess, text}] for every limit exceeded, ``why``
+    (one line) and ``message`` (for the approval)."""
+    from fleet_erp.financial.claim_check import check_claim
+    key = (_ymd(_ms(month)), label)
+    b = control.claim_basis.get(key)
+    est = control.claims.get(key)
+    if not control.ok or b is None or est is None:
+        return None
+    col = control.column(label) or {}
+    lev = control._lev(col.get("event_id"), col.get("unit_id")) if col else None
+    visits = [control.visits.get(v) or {} for v in est["visits"]]
+    lc = b.get("lessor_contribution")
+    out = check_claim(
+        lease={"Currency": col.get("currency") or control.lease["currency"],
+               "Delivery_Date": control.lease["delivery"], "Redelivery_Date": control.lease["redelivery"]},
+        rate={"Reimbursable": "Yes" if (lev or {}).get("reimbursable", True) else "No",
+              "Reimbursement_Cap": (lev or {}).get("cap"), "Params": {}},
+        date=b.get("claim_date") or _ymd(_ms(month)), amount=amount, currency=currency,
+        invoice=b.get("cost"), contribution=lc if lc else None, balance=b.get("balance"),
+        visits=[{"start": v.get("start"), "back": v.get("return")} for v in visits if v.get("start")])
+    amt = _num(amount)
+    over = []
+    if amt is not None:
+        for lim in out["limits"]:
+            if amt > lim["value"] + 0.005:
+                short, words, cat = _LIMIT_WORDS.get(lim["name"], (lim["name"], lim["name"], "over_limit"))
+                over.append({"limit": lim["name"], "value": lim["value"], "excess": fe.r2(amt - lim["value"]),
+                             "category": cat, "text": f"Over {short} (+{_fmt(amt - lim['value'], False)})"})
+    over.sort(key=lambda x: x["value"])
+    out.update({"claim_balance_at": b.get("balance_at"), "balance_return": b.get("balance_return"),
+                "balance_induction": b.get("balance_induction"), "cost": b.get("cost"),
+                "lessor_contribution": lc, "cap": (lev or {}).get("cap"), "over": over,
+                "over_limit": bool(over), "why": "; ".join([over[0]["text"]] + [x["text"][0].lower() + x["text"][1:]
+                                                                              for x in over[1:]]) if over else None,
+                "message": None})
+    if over:
+        o = over[0]
+        words = _LIMIT_WORDS.get(o["limit"], (o["limit"], o["limit"], ""))[1]
+        out["message"] = (f"Claim {_fmt(amt, False)} is over the {words} {_fmt(o['value'], False)} — approve the "
+                          "balance only, or approve anyway with a reason.")
+    return out
+
+
+def _claim_why(control: Control, month, label: str, invoiced: float, estimate: float, guard: dict | None) -> dict:
+    diff = fe.r2(invoiced - estimate)
+    base = {"utilisation_part": None, "rate_part": None, "residual": diff}
+    if guard and guard["over"]:
+        return {**base, "category": guard["over"][0]["category"], "text": guard["why"]}
+    if guard:
+        other = guard["balance_induction"] if guard.get("claim_balance_at") != "induction" else guard["balance_return"]
+        if other is not None:
+            alt = other
+            b = control.claim_basis.get((_ymd(_ms(month)), label)) or {}
+            if b.get("lesser_of_cost") and b.get("cost_left") is not None:
+                alt = min(alt, max(b["cost_left"], 0.0))
+            if b.get("cap") is not None:
+                alt = min(alt, b["cap"])
+            alt = fe.r2(max(alt, 0.0))
+            if abs(alt - estimate) >= 0.005 and not fe.flag_difference(invoiced, alt):
+                bd = fe.r2(alt - estimate)
+                return {**base, "category": "balance_date_differs", "text": f"Balance date differs ({_fmt(bd)})",
+                        "rate_part": None, "residual": fe.r2(diff - bd)}
+    return {**base, "category": "unknown", "text": "Unknown"}
+
+
+# ───────────────────────── checks before approval (currency, plausibility, claim guard) ─────────────────────────
+_OTHER_RX = re.compile(r"\b(interest|late\s+(payment|fee|charge)s?|penalt(y|ies)|bank\s+(charge|fee)s?|"
+                       r"admin(istration|istrative)?\s+(fee|charge)s?|handling\s+(fee|charge)s?|legal\s+(fee|cost)s?|"
+                       r"vat|sales\s+tax|withholding\s+tax|default\s+interest)\b", re.I)
+
+
+def is_other_charge(text) -> bool:
+    """Interest, late fees, penalties, bank / admin / legal charges, taxes: never rent or reserves."""
+    return bool(_OTHER_RX.search(_s(text)))
+
+
+def line_currency(ln: dict, docs: dict | None = None) -> str | None:
+    c = _s(ln.get("Currency")) or _s(((docs or {}).get(_s(ln.get("Doc_ID"))) or {}).get("currency"))
+    return c.upper() if c else None
+
+
+def _confirmed(ln: dict) -> set[str]:
+    return {x.strip() for x in _s(ln.get("Confirmed")).split(",") if x.strip()}
+
+
+def line_checks(control: Control, ln: dict, all_lines: list[dict] | None = None, docs: dict | None = None) -> list[dict]:
+    """Checks an assigned line must pass before it is approved: [{id, severity, needs, text, confirmed}].
+    severity "blocking" → never approved; needs "confirm" → approve with confirm = true (currency differs,
+    amount implausible for the rate, quantity unit not the rate's basis, visit outside the lease); needs
+    "approve_over_limit" → decision approve_over_limit with a reason (claim over the most claimable, or
+    on a reserve that is not reimbursable)."""
+    if control is None or not control.ok or not inv.is_assigned(ln):
+        return []
+    k = cell_key(ln, control)
+    if k is None:
+        return []
+    cat, m, lab = k
+    col = control.column(lab) or {}
+    ccy = _s(col.get("currency") or control.lease["currency"]).upper()
+    lc = line_currency(ln, docs)
+    out = []
+    if lc and ccy and lc != ccy:
+        if cat == "claims":
+            out.append({"id": "currency_differs", "severity": "blocking", "needs": None,
+                        "text": f"Currency differs: invoice in {lc}, lease in {ccy} — a claim is never approved "
+                                "in another currency."})
+        else:
+            out.append({"id": "currency_differs", "severity": "warning", "needs": "confirm",
+                        "text": f"Currency differs: invoice in {lc}, lease in {ccy} — no difference worked out; "
+                                "approve only with an explicit confirmation."})
+    amt = _num(ln.get("Amount"))
+    me = (_s(ln.get("Doc_ID")), inv.line_no(ln))
+    same_cell = [x for x in (all_lines if all_lines is not None else [ln]) if cell_key(x, control) == k
+                 and (_s(x.get("Doc_ID")), inv.line_no(x)) != me] + [ln]
+    if cat in ("rent", "maintenance"):
+        est = control.estimate(m, lab) or {}
+        e = est.get("estimate")
+        # the month's total as it would count (a credit note or a supplement nets with its invoice)
+        cell = _cell(control, m, lab, same_cell, docs or {}, cat)
+        mine = next((x for x in cell.get("lines") or [] if (x["doc_id"] or "", x["line_no"] or "") == me), None)
+        tot = cell.get("invoiced") if mine is None or mine["counted"] else \
+            fe.r2((cell.get("invoiced") or 0.0) + (amt or 0.0))        # as if counted too (approve as additional)
+        if tot is not None and e is not None and abs(e) >= 0.005 and abs(tot) >= 0.005:
+            ratio = abs(tot) / abs(e)
+            if ratio < 0.1 or ratio > 10:
+                out.append({"id": "implausible_amount", "severity": "warning", "needs": "confirm",
+                            "text": f"Line is {_fmt(abs(amt or 0.0), False)} against an estimate of "
+                                    f"{_fmt(abs(e), False)} for {lab} — check the rate it is assigned to."})
+        unit = _s(ln.get("Quantity_Unit"))
+        bases = text_bases(unit) if unit else set()
+        basis = col.get("basis")
+        if bases and basis and basis not in bases:
+            out.append({"id": "unit_mismatch", "severity": "warning", "needs": "confirm",
+                        "text": f"Quantity unit {unit} does not fit {lab} (billed per {basis})."})
+    elif cat == "claims":
+        cell = _cell(control, m, lab, same_cell, docs or {}, "claims")
+        g = cell.get("claim_check")
+        if g:
+            if g["over_limit"]:
+                out.append({"id": "claim_over_limit", "severity": "warning", "needs": "approve_over_limit",
+                            "text": g["message"], "why": g["why"]})
+            ids = {w["id"] for w in g["warnings"]}
+            if "C4" in ids:
+                out.append({"id": "claim_not_reimbursable", "severity": "warning", "needs": "approve_over_limit",
+                            "text": "This reserve is not reimbursable under the lease — approve only with a reason."})
+            if "C6" in ids:
+                out.append({"id": "visit_outside_lease", "severity": "warning", "needs": "confirm",
+                            "text": "The shop visit started outside the lease."})
+    ok = _confirmed(ln)
+    for x in out:
+        x["confirmed"] = x["id"] in ok
+    return out
+
+
+def open_checks(checks: list[dict], decision: str, confirm: bool) -> list[dict]:
+    """The checks still stopping an approval with this decision / confirmation."""
+    left = []
+    for x in checks:
+        if x["severity"] == "blocking":
+            left.append(x)
+        elif x.get("confirmed"):
+            continue
+        elif x["needs"] == "approve_over_limit" and decision != "approve_over_limit":
+            left.append(x)
+        elif x["needs"] == "confirm" and not (confirm or decision == "approve_over_limit"):
+            left.append(x)
+    return left
+
+
 def _visit_view(control: Control, vid: str) -> dict | None:
     v = control.visits.get(vid)
     if not v:
@@ -799,14 +1073,21 @@ def _cell(control: Control, month, label: str, lines: list[dict], docs: dict, ca
     if claims:
         out["visit"] = _visit_view(control, est["visits"][0]) if est and est["visits"] else None
     if not lines:
-        due = est is not None and abs(est["estimate"] or 0.0) >= 0.005 and control.closed(month)
+        due = est is not None and abs(est["estimate"] or 0.0) >= 0.005 and control.closed(month) \
+            and (control.control_from is None or _ms(month) >= control.control_from)
         out["status"] = "awaiting_invoice" if due else "none"
         return out
-    total = fe.r2(sum(_num(x.get("Amount")) or 0.0 for x in used))
+    col = control.column(label) or {}
+    ccy = _s(col.get("currency") or (control.lease or {}).get("currency")).upper()
+    odd = [x for x in used if line_currency(x, docs) not in (None, ccy)] if ccy else []
+    same = [x for x in used if x not in odd]
+    total = fe.r2(sum(_num(x.get("Amount")) or 0.0 for x in same))
     invoiced = fe.r2(abs(total)) if claims else total
     estimate = out["estimate"] if out["estimate"] is not None else 0.0
     diff = fe.r2(invoiced - estimate)
     flagged = fe.flag_difference(invoiced, estimate)
+    if odd:                                   # never summed with the lease currency, never "difference 0"
+        flagged = True
     ust = [inv.line_state(x) for x in used]
     if "pending" in ust or dup:
         status = "to_review"
@@ -814,15 +1095,33 @@ def _cell(control: Control, month, label: str, lines: list[dict], docs: dict, ca
         status = "rejected"
     else:
         status = "approved_with_difference" if flagged else "approved"
-    if not flagged:
+    guard = claim_guard(control, month, label, invoiced) if claims and same else None
+    if odd:
+        cur = sorted({line_currency(x, docs) for x in odd})
+        why = {"category": "currency_differs", "text": f"Currency differs: invoice in {', '.join(cur)}, lease in {ccy}",
+               "utilisation_part": None, "rate_part": None, "residual": None}
+    elif not flagged:
         why = None
     elif claims:
-        why = {"category": "unknown", "text": "Unknown", "utilisation_part": None, "rate_part": None,
-               "residual": diff}
+        why = _claim_why(control, month, label, invoiced, estimate, guard)
     else:
         why = explain(control, month, label, est, used, invoiced)
+    if claims:
+        out["claim_check"] = guard
+    if odd:
+        by_ccy: dict[str, float] = {}
+        for x in odd:
+            c = line_currency(x, docs)
+            by_ccy[c] = fe.r2(by_ccy.get(c, 0.0) + (_num(x.get("Amount")) or 0.0))
+        out["currency_differs"] = True
+        out["invoiced_other_currency"] = [{"currency": c, "amount": fe.r2(abs(a)) if claims else a}
+                                          for c, a in sorted(by_ccy.items())]
+        if not same:
+            invoiced = None
+        diff = None
     out.update({"invoiced": invoiced, "difference": diff,
-                "difference_pct": fe.r2(diff / abs(estimate) * 100) if abs(estimate) >= 0.005 else None,
+                "difference_pct": fe.r2(diff / abs(estimate) * 100) if diff is not None and abs(estimate) >= 0.005
+                else None,
                 "flagged": flagged, "status": status, "explanation": why,
                 "doc_ids": list(dict.fromkeys(_s(x.get("Doc_ID")) for x in lines)),
                 "lines": [{**line_ref(x, docs), "doc_type": doc_type_of(x), "role": rl[i][0],
@@ -869,6 +1168,39 @@ def _mine(control: Control, lines: list[dict], docs: dict) -> list[dict]:
                 and _s((docs.get(_s(ln.get("Doc_ID"))) or {}).get("lease_id")) == control.lease_id)]
 
 
+def config_value(ds, name: str):
+    for r in _sheet(ds, "Config") if ds is not None else []:
+        if _s(r.get("Setting")).lower() == name.lower():
+            return r.get("Value")
+    return None
+
+
+def as_of_month(ds) -> pd.Timestamp:
+    d = pd.to_datetime(config_value(ds, "As_Of_Date"), errors="coerce")
+    t = pd.Timestamp.now() if pd.isna(d) else pd.Timestamp(d)
+    return pd.Timestamp(t.year, t.month, 1)
+
+
+def control_from(ds, lines: list[dict] | None, status_month=None) -> pd.Timestamp:
+    """Where invoice control starts (P2-5): Config ``Control_From`` (YYYY-MM), else the first month an
+    uploaded invoice covers, else the status month − 3. Earlier months are never "awaiting invoice" or
+    "not received"."""
+    v = config_value(ds, "Control_From")
+    if _s(v):
+        try:
+            m = parse_month(v if not isinstance(v, (pd.Timestamp,)) else v)
+            if m is not None:
+                return m
+        except ValueError:
+            pass
+    ms = [line_month(x) for x in lines or []]
+    ms = [m for m in ms if m is not None]
+    if ms:
+        return min(ms)
+    s = _ms(status_month) if status_month is not None else as_of_month(ds)
+    return s - pd.offsets.MonthBegin(3)
+
+
 def grid(control: Control, category: str, lines: list[dict], docs: dict | None = None,
          frm=None, to=None) -> dict:
     """GET /db/invoice-control/{lease_id}: months × columns (§9.1) with the board status per cell.
@@ -881,10 +1213,12 @@ def grid(control: Control, category: str, lines: list[dict], docs: dict | None =
     out = {"lease_id": control.lease_id, "category": category, "idle": not control.ok,
            "asset_id": control.lease["asset_id"] if control.lease else None,
            "currency": control.lease["currency"] if control.lease else None,
-           "status_month": _ymd(control.status_month), "threshold": "max(0.5 %, 1.00)",
+           "status_month": _ymd(control.status_month), "control_from": None, "threshold": "max(0.5 %, 1.00)",
            "columns": [], "rows": [], "other_lines": [], "documents": [], "issues": control.issues}
     if not control.ok:
         return out
+    control.control_from = control_from(control.ds, lines, control.status_month)
+    out["control_from"] = _ymd(control.control_from)
     mine = _mine(control, lines, docs)
     by_cell: dict[tuple, list] = {}
     other = []
@@ -920,7 +1254,7 @@ def grid(control: Control, category: str, lines: list[dict], docs: dict | None =
             continue
         key = _ymd(m)
         cells = {lab: _cell(control, key, lab, by_cell.get((category, key, lab), []), docs, category) for lab in labels}
-        row = {"month": key, "cells": cells}
+        row = {"month": key, "cells": cells, "before_control": m < control.control_from}
         if category != "rent":
             tot: dict[str, dict] = {}
             for c in cols:
@@ -996,6 +1330,8 @@ def line_roles(control: Control, lines: list[dict], docs: dict | None = None) ->
 
 def cells_for(control: Control, lines: list[dict], all_lines: list[dict], docs: dict | None = None) -> list[dict]:
     """The grid cells ``lines`` land in (after an upload / assign / decision)."""
+    if control.ok:
+        control.control_from = control_from(control.ds, all_lines, control.status_month)
     want = []
     for ln in lines:
         k = cell_key(ln, control)
@@ -1107,7 +1443,32 @@ def _lease_label(l: dict) -> str:
     return f"{l['lease_id']} · {l['asset_id']} ({who}{span})"
 
 
-def resolve_lease(ds, detected: dict, lines: list[dict], month=None, lease_hint: str | None = None) -> dict:
+_REF_PREFIX = re.compile(r"^\s*(?:APU\s*S/?N|ENGINE\s*S/?N|E?SN|MSN|S/N|SER(?:IAL)?\.?(?:\s*(?:NO|NR|NUMBER)\.?)?|"
+                         r"TAIL(?:\s*NO\.?)?|REG(?:ISTRATION)?\.?(?:\s*(?:NO|MARK)\.?)?|A/C|AIRCRAFT|ENGINE|APU)"
+                         r"\s*[:#.\-]?\s*", re.I)
+
+
+def asset_ref_keys(ref) -> list[str]:
+    """Normalised keys an asset reference may denote: "MSN 9911" → 9911, "ESN QE202" → QE202, "S/N QA801"
+    → QA801, "Tail SX-ABC" / "Reg. SX-ABC" → SXABC; also the reference as printed and each token in it."""
+    t = _s(ref)
+    if not t:
+        return []
+    out = [inv._norm(t)]
+    for part in re.split(r"[;,/|]\s+|\s+/\s+|\s+-\s+|\s{2,}", t):
+        p = part
+        for _ in range(3):
+            q = _REF_PREFIX.sub("", p, count=1)
+            if q == p:
+                break
+            p = q
+        out.append(inv._norm(p))
+        out += [inv._norm(tok) for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-]*", p) if len(inv._norm(tok)) >= 3]
+    return [k for k in dict.fromkeys(out) if k]
+
+
+def resolve_lease(ds, detected: dict, lines: list[dict], month=None, lease_hint: str | None = None,
+                  known: dict | None = None) -> dict:
     """The lease of an uploaded invoice, deterministically from the asset it names (tail / MSN / ESN /
     APU S/N via Leases, Fleet, Components) and its month(s) (lease in force), narrowed by the lessor:
     {lease_id | None, candidates: [{lease_id, asset, label}], reason}. A lease on the asset itself
@@ -1135,10 +1496,20 @@ def resolve_lease(ds, detected: dict, lines: list[dict], month=None, lease_hint:
                                  for mm in months)
     wb = dict(getattr(ds, "sheets", {}) or {})
     ref_index, on_tail = inv._assets(wb)
+    # a credit / debit note (or replacement) naming a known invoice: that invoice's lease (P1-5)
+    ref_no = _s(detected.get("refers_to_invoice_no"))
+    hit = (known or {}).get(ref_no.lower()) if ref_no else None
+    if hit and hit.get("lease_id") in leases:
+        return {"lease_id": hit["lease_id"], "candidates": view([hit["lease_id"]]),
+                "reason": f"refers to invoice {ref_no}", "month": hit.get("month")}
     explicit = [detected.get("asset_ref")] + [ln.get(c) for ln in lines for c in ("Asset_Ref", "Unit_ID")]
     assets = set()
     for r in explicit:
-        assets |= ref_index.get(inv._norm(r), set()) if _s(r) else set()
+        for k in asset_ref_keys(r):
+            got = ref_index.get(k, set())
+            if got:
+                assets |= got
+                break
     for lid in [detected.get("lease_id")] + [ln.get("Lease_ID") for ln in lines]:
         if _s(lid) in leases:
             assets.add(leases[_s(lid)]["asset_id"])

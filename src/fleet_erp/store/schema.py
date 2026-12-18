@@ -100,7 +100,10 @@ INVOICE_LINE_COLUMNS = ["Doc_ID", "Invoice_No", "Line_No", "Lease_ID", "Event_ID
                         "Description", "Rate_Label",
                         # several documents for one item and period (plan §8): the document's type, the
                         # invoice it refers to, the line's category, approved as an additional charge
-                        "Doc_Type", "Refers_To", "Category", "Additional"]
+                        "Doc_Type", "Refers_To", "Category", "Additional",
+                        # checks before approval: ids the user confirmed; why it was approved over a limit /
+                        # reopened; the line a split part came from (all JSON row data: no migration)
+                        "Confirmed", "Decision_Note", "Split_From"]
 DOCUMENT_STATUSES = ("uploaded", "read", "pending_approval", "approved", "approved_with_difference",
                      "rejected")
 APPROVED_STATUSES = ("approved", "approved_with_difference")

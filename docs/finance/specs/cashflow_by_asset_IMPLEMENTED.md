@@ -173,3 +173,94 @@ All test data fictional.
   utilisation, P1-2, P1-3, P1-4, P1-6/P1-7 export, P1-8, P2 end of lease, P3 (period, claim date,
   words, totals, MONTH shop flag), FIX_QUEUE combined cost, FIX_QUEUE LLP escalation;
   `tests/technical/test_inherit_utilisation.py` (3).
+
+## Invoice Controlling review fixes (product review 2026-12-18 08:34)
+
+Regression tests: `tests/store/test_invoice_review_fixes.py` (the review's fake workbook L-QIC / TS-QIC). No DB
+migration: new Invoice_Lines fields are JSON row data (`Confirmed`, `Decision_Note`, `Split_From`); the file
+hash and "entered by hand" live in the document Notes; lease settings in an optional Leases `Params` JSON column
+or the rate's Lease_Events `Params`; no new notification kind.
+
+- **Claim guard (P1-1)** — every claims cell carries `claim_check` (financial/claim_check.py: max_claimable,
+  binding, limits, balance_before/after, warnings, plus `over` [{limit, value, excess, category, text}],
+  `over_limit`, `why`, `message`, `claim_balance_at`, `balance_return`, `balance_induction`, `cost`,
+  `lessor_contribution`, `cap`). Limits: the reserve balance the claim draws on, cap left, shop cost less the
+  lessor's share. A flagged claim's Why: "Over balance (+4,163,744.00); over cost (+400,000.00)"
+  (categories over_balance / over_cost / over_cap / over_lessor_share), else "Balance date differs
+  (−26,059.00)" when the other balance date explains it, else Unknown.
+- **Line checks** — line views carry `checks` [{id, severity, needs, text, confirmed, why?}] and `needs`
+  (blocked | approve_over_limit | confirm | null): `claim_over_limit`, `claim_not_reimbursable` (need
+  decision `approve_over_limit` + reason), `currency_differs` (claims: blocking; others: confirm),
+  `implausible_amount` (month total < 10 % or > 10× the estimate), `unit_mismatch`, `visit_outside_lease`
+  (confirm = true). Plain approve of such a line → 409 {message, line_no, checks}; "all" leaves it pending and
+  lists it in `skipped`. Stored on approval: `Confirmed` (check ids), `Decision_Note` ("Approved over limit:
+  <reason>" / "Confirmed: …").
+- **Currency (P1-2)** — a line in another currency is never summed into the cell: `invoiced` = lease-currency
+  lines only (null if none), `difference` null, `flagged` true, `currency_differs` true,
+  `invoiced_other_currency` [{currency, amount}], Why "Currency differs: invoice in EUR, lease in USD". An
+  approved rent line in another currency (or category other) never becomes the cash-flow rent.
+- **Estimates for close (P1-3, P1-4)** — lines carry `direction` to_pay (rent, reserves) | to_receive (claims);
+  `totals` [{currency, direction, label "To pay"/"To receive", estimate}]; approved-with-difference items move to
+  `approved_with_difference` (with `difference`, `amount_to_book` 0) and `difference_totals`; never in the totals.
+  CSV gains a Direction column (approved-with-difference rows after the others); XLSX sheets Estimates for close,
+  Approved with difference, Summary ("To pay USD", "To receive USD", "Difference to pay USD"). Claim basis text:
+  "PRSV visit QE202, 10 Mar – 9 May 2026".
+- **Lease detection (P1-5)** — `asset_ref_keys`: "MSN 9911", "ESN QE202", "S/N QA801", "APU S/N …", "Tail …",
+  "Reg. …", "Serial No. …" resolve. A note / replacement whose `refers_to_invoice_no` is a known invoice takes its
+  lease (reason "refers to invoice INV-…") and, when the lines have no month, its month.
+- **Month input (P1-6)** — `ic.parse_month`: YYYY-MM, YYYY-MM-DD, YYYY/MM, MM/YYYY, "Oct 2026", "October
+  2026", "Oct-26" (20yy). "26-10", "10/26", "Oct" … → 400 "'26-10' is not a month — use YYYY-MM …" (upload,
+  grid from/to, close-estimates, assign, set-lease, manual entry).
+- **Decide balances (P1-7)** — `balances[].before/after` from the finance run's reserve at the status month
+  (before / after the reload), `source` "cash flow" (else "ledger"); `store.invoices.balances` keeps the sign
+  of Accrual / Adjustment (a credit note lowers it).
+- **claim_balance_at (P1-8)** — Params `claim_balance_at` = return (default, the engine as before) | induction
+  (MR for utilisation after the induction month stays in the reserve; also "removal"). Rate Params first, then
+  the lease's Params. Engine and Invoice Controlling estimate use the same value; engine detail column
+  `claim_basis` on MR_CLAIM lines (balance_at, balance, balance_return, balance_induction, induction_date,
+  claim_date, cost, cost_left, cap, lessor_contribution, reimbursable, lesser_of_cost). QA example: return
+  1,036,256.00, induction 1,010,197.00 (May 26,059.00 stays in the reserve).
+- **Notifications (P1-9)** — one notice per invoice: computed "waits for approval" items of documents the
+  database already notifies are dropped (dedupe by doc_id), per-line "differs from calculation" items of
+  months covered by Invoice Controlling documents are dropped; the rest titled without keys ("Invoice differs
+  from calculation: L-1 PRSV QE201 Oct 2026"), UUID titles replaced. "Approved with N difference(s)" only once
+  the invoice is decided (approved / approved_with_difference).
+- **Assignment sanity (P1-10)** — Line_Type Other lines get Category "other"; interest / late fees / penalties
+  / bank, admin, handling, legal charges / taxes are never assigned to rent or a reserve (422) and never post
+  (approval_ledger_rows, cash-flow rent skip category other). Assign answers `checks`, `needs_confirmation`;
+  `confirm: true` on assign confirms them.
+- **Reopen (P2-1)** — decision `reopen` (reason required): approved lines back to pending, `Decision_Note`
+  "Reopened: …", MR_Ledger reversal rows "<ref> reopened" (a Claim given back as Adjustment). The engine drops a
+  "<ref> reopened" row together with the "<ref>" rows it takes back (the month shows its estimate again); a later
+  approval posts "<ref> (2)". The pending notice comes back, the difference notice is dismissed.
+- **Split (P2-2)** — `POST /db/invoice-control/{lease_id}/split` {doc_id, line_no, parts: [{rate_label, amount,
+  quantity?, month?}]} (≥ 2 parts, amounts add up to the line's, sign of the line kept) → lines "<n>-1", "<n>-2"
+  (`Split_From` n), each matched and decided alone. Answer {doc_id, status, split_from, lines, cells}.
+- **Position words (P2-3)** — the Event_ID fallback narrows two or more rates by serial / position (Eng #1/#2,
+  No.1/No.2, LH/RH) / basis: "LLP Reserve Eng #1" → LLP ESN QE201 (0.95, "position LH"); still several →
+  "2 LLP rates fit (LH, RH) — pick one".
+- **Due dates (P2-4)** — rent in advance: due the 1st, reminded after `Rent_Grace_Days` (Config, default 5);
+  reserves in arrears: due working day `Reserve_Due_Working_Day` (default 10) of the next month; claims sent by
+  the airline: "Claim not sent: …" (`reason` claim_not_sent) after `Claim_Reminder_Days` (default 0) past the
+  claim month. Lease Params overrides rent_grace_days, reserve_due_working_day, claim_reminder_days.
+  `due_date` = the due date.
+- **Control start (P2-5)** — Config `Control_From` (YYYY-MM), else the first month an uploaded invoice covers,
+  else the status month − 3. Grid: `control_from`, rows `before_control`; earlier cells never
+  awaiting_invoice; no not-received reminders before it.
+- **Same file (P2-8)** — sha256 of the upload (Notes "· sha256 …"; older uploads of the same size hashed from
+  their file): identical bytes → 409 {message "Already uploaded on 18 Dec 2026 as INV-…", doc_id, invoice_no,
+  uploaded_at, duplicate_file: true}; not read again.
+- **Manual entry (P2-9)** — `POST /db/invoice-control/documents/manual` {header: {invoice_no, invoice_date?,
+  lessor?, currency?, lease_id?, month?, category?, doc_type?, refers_to?, asset_ref?, total_amount?}, lines:
+  [{description, amount, line_type?, rate_label?, month?, quantity?, quantity_unit?, rate?, currency?}]} → the
+  same lease finding / matching / review answer as an upload, plus `entered_by_hand: true`. A failed read (503)
+  points to it.
+- **Month override (P2-10)** — assign accepts `month` alone (rate_label optional when the line has one).
+- **Inbox (P2-13)** — `GET /db/invoice-control/inbox` → {invoices: [invoice row + lease_candidates,
+  lease_reason, review_url], total}; bell item id `invoice_waiting_for_lease` (kind invoice_pending_approval,
+  `reason` waiting_for_lease, `count`) "Invoices waiting for a lease (n)".
+- **FIX_QUEUE** — `status=awaiting_invoice` is no longer an invoice filter: /db/invoice-control/invoices and
+  /documents answer 400 "status awaiting_invoice is a board cell status …"; dropped from the search model's
+  statuses.
+- **Decide body** — decision approve | approve_over_limit | approve_additional | reject | reject_duplicate |
+  reopen; `reason`; `confirm`. Answer adds `skipped`.

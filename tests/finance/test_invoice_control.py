@@ -160,7 +160,12 @@ def test_grid_rows_from_delivery_to_status_month_and_no_invoice_cells():
     c, lines = matched_i1()
     g = ic.grid(c, "rent", [], {})
     assert [x["month"] for x in g["rows"]][:1] == ["2026-01-01"] and g["rows"][-1]["month"] == "2026-11-01"
-    assert g["rows"][0]["cells"]["Rent"] == {
+    # invoice control starts at the status month − 3 when nothing was uploaded (review P2-5): earlier
+    # months are never "awaiting invoice"
+    assert g["control_from"] == "2026-08-01" and g["rows"][0]["before_control"] is True
+    assert g["rows"][0]["cells"]["Rent"]["status"] == "none"
+    assert g["rows"][7]["month"] == "2026-08-01" and not g["rows"][7]["before_control"]
+    assert g["rows"][7]["cells"]["Rent"] == {
         "estimate": 300000.00, "estimate_source": "estimate", "quantity": 1.0, "quantity_unit": "MONTH",
         "rate": 300000.0, "invoiced": None, "difference": None, "difference_pct": None, "flagged": False,
         "status": "awaiting_invoice", "explanation": None, "doc_ids": [], "lines": [],
@@ -577,8 +582,12 @@ def test_replacing_invoice_counts_instead_of_the_earlier_one():
 def test_doc_meta_round_trip():
     n = ic.doc_notes("claims", "credit_note", "CL-0001")
     assert n == "Invoice Controlling (claims) · credit_note · refers to CL-0001"
-    assert ic.doc_meta({"notes": n}) == {"category": "claims", "doc_type": "credit_note", "refers_to": "CL-0001"}
-    assert ic.doc_meta({"notes": None}) == {"category": None, "doc_type": "invoice", "refers_to": None}
+    assert ic.doc_meta({"notes": n}) == {"category": "claims", "doc_type": "credit_note", "refers_to": "CL-0001",
+                                         "hash": None, "manual": False, "controlled": True}
+    assert ic.doc_meta({"notes": None}) == {"category": None, "doc_type": "invoice", "refers_to": None, "hash": None,
+                                            "manual": False, "controlled": False}
+    h = ic.doc_notes("rent", file_hash="0123456789abcdef0123456789abcdef", manual=True)
+    assert ic.doc_meta({"notes": h})["hash"] == "0123456789abcdef0123456789abcdef" and ic.doc_meta({"notes": h})["manual"]
 
 
 def test_ledger_rows_for_notes_and_replacements():

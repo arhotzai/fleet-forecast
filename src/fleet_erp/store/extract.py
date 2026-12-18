@@ -166,7 +166,8 @@ def _ask(client, key, system: str, content: list, schema: dict, max_tokens: int,
 SEARCH_KEYS = ("category", "lease_id", "asset", "lessor", "from", "to", "status", "min_amount", "max_amount",
                "invoice_no", "text")
 SEARCH_CATEGORIES = ("rent", "maintenance", "claims")
-SEARCH_STATUSES = ("awaiting_invoice", "to_review", "approved", "approved_with_difference", "rejected")
+# "awaiting_invoice" is a board cell status (no invoice exists yet): never an invoice filter (FIX_QUEUE)
+SEARCH_STATUSES = ("to_review", "approved", "approved_with_difference", "rejected")
 SEARCH_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {"category": _STR, "lease_id": _STR, "asset": _STR, "lessor": _STR, "from": _STR, "to": _STR,
@@ -177,7 +178,7 @@ _SEARCH_SYSTEM = (
     "You turn a user's description of the lease invoices they are looking for into search filters. "
     "Fill only what the description says; null otherwise. category: rent | maintenance (maintenance "
     "reserve contributions) | claims (maintenance claims: reimbursements after a shop visit). "
-    "status: awaiting_invoice | to_review | approved | approved_with_difference | rejected. from / to: "
+    "status: to_review | approved | approved_with_difference | rejected. from / to: "
     "months as YYYY-MM (e.g. 'first half of 2026' = 2026-01 to 2026-06). asset: an aircraft tail / MSN or "
     "engine / APU serial; lease_id only when a lease id is named. text: other words to look for in "
     "the invoice lines (event names such as PRSV, LLP). Amounts as plain numbers.")
