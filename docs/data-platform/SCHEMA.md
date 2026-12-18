@@ -1,6 +1,6 @@
 # FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
 
-Version: v1.14 (2026-12-18). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+Version: v1.15 (2026-12-18). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
 downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 added the TAT
 round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
 overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
@@ -66,9 +66,17 @@ from the API `utilisation`, own share per visit, month total columns Rent / MR p
 details, Lines Flags / Note, quick picks from the status month, `CF_TIPS`, claims negative
 everywhere; §B7.6, §B7.7); and backend 7f1f4e0 (month-close wording "1 invoice" / "2 invoices"
 with the day without a leading zero, the claim basis "claim worked out for the shop visit <id>",
-the migrations README; §B3.6, §B5.17).
-It covers both repositories up to backend `7f1f4e0` (`~/fleet-erp`, 2026-10-20 → 2026-12-18) and
-frontend `30c95bc` (`~/fleet-forecast-ui`, 2026-12-18). Uncommitted working-tree edits are not described.
+the migrations README; §B3.6, §B5.17); v1.15 adds the invoice-reading schema with plain-string
+text fields (backend 092c3ba, §B5.16), the Invoice Controlling review fixes (backend fd2fa77:
+claim guard, line checks and confirmations, currency check, "To pay" / "To receive" in Estimates
+for close, lease found from MSN / ESN / S/N and from the invoice a note refers to, typed months,
+reopen, split, position words, due-date rules and `Control_From`, same-file refusal, manual entry,
+inbox, one notice per invoice, `claim_balance_at`; §B3, §B5.4, §B5.16, §B5.17, §B6.3), the
+Engines & APU on-wing cards, Status column and TSN / CSN at installation, "Rent charged from",
+the rate delete with its confirm list and the day format "7 Dec 2026" everywhere (frontend
+1077b95, §B7.5, §B7.6, §B9), and the alignment round of 18 Dec 2026 in progress (§B12).
+It covers both repositories up to backend `fd2fa77` (`~/fleet-erp`, 2026-10-20 → 2026-12-18) and
+frontend `1077b95` (`~/fleet-forecast-ui`, 2026-12-18). Uncommitted working-tree edits are not described.
 
 How this document is built:
 - **Part A** is the approved data-platform schema v0.2 of 2026-12-07, kept word for word. It holds
@@ -445,9 +453,12 @@ fleet-forecast-ui (React SPA, Vercel)  ──HTTPS + user's Supabase JWT──�
   - `invoice_control.py` (backend 8480c71): Invoice Controlling — the estimates of one lease
     (`Control`), rate candidates for the model, the matching post-check, the grid with board
     statuses, the roles of several documents, the lease found from an invoice, the invoice list
-    (§B5.16)
+    (§B5.16); since fd2fa77 also `parse_month` / `MONTH_HELP`, `claim_guard`, `line_checks` /
+    `open_checks`, `is_other_charge`, `control_from`, `asset_ref_keys`, `doc_meta` hash / manual
+    flags
   - `accounting_close.py` (backend 8480c71): close date, invoice reminders, "Estimates for close"
-    and its export (§B5.17)
+    and its export (§B5.17); since fd2fa77 `due_rules` / `due_dates` (`DUE_DEFAULTS`) and the
+    To pay / To receive split
   - `claim_check.py`: claim checks (Max claimable, warnings C1–C8; reads only, §B5.12)
   - `methods/`: the self-registering method registry ("puzzle pieces")
 - `src/fleet_erp/consistency.py`: checks C01–C12, X01, X02 and derived counters
@@ -460,7 +471,8 @@ fleet-forecast-ui (React SPA, Vercel)  ──HTTPS + user's Supabase JWT──�
   - `invoices.py`: invoice allocation, approval ledger rows and, since 8480c71, the per-line
     states (`line_state`, `is_assigned`, `doc_status`) and `reversal_rows`
   - `extract.py`: Claude reads an invoice (structured output); since 8480c71 also the rate
-    candidates, document type / category / asset, and the invoice search parser
+    candidates, document type / category / asset, and the invoice search parser; since 092c3ba
+    text fields are plain strings and "" is read back as None (`_blank_to_none`, §B5.16)
   - the SQLite store and the Supabase store
 - `src/fleet_erp/market/`: Market Intelligence.
 - `src/fleet_erp/export/`: Excel exports.
@@ -478,8 +490,11 @@ fleet-forecast-ui (React SPA, Vercel)  ──HTTPS + user's Supabase JWT──�
   of Invoice Controlling (backend built in 8480c71, frontend in 30c95bc, §B7.8, §B12).
   `docs/finance/specs/cashflow_by_asset_IMPLEMENTED.md` lists what was built (since 8480c71 also
   the Invoice Controlling and product-review sections); `docs/finance/specs/FIX_QUEUE.md` holds
-  small open items (since 7f1f4e0 one item, §B12); `docs/qa/PRODUCT_REVIEW_CASHFLOWS_20261217_1657.md` is the Cash Flows product
-  review the 8480c71 fixes come from.
+  small open items (since 7f1f4e0 one item, since fd2fa77 eight, §B12); `docs/qa/PRODUCT_REVIEW_CASHFLOWS_20261217_1657.md` is the Cash Flows product
+  review the 8480c71 fixes come from; `docs/qa/PRODUCT_REVIEW_INVOICES_20261218_0834.md` (backend
+  fd2fa77) is the Invoice Controlling product review the fd2fa77 fixes come from (items P1-1 …
+  P1-10, P2-1 … P2-13); `docs/finance/ALIGNMENT_ROUND_20261218.md` (fd2fa77) lists the user's
+  alignment requests of 18 Dec 2026 (§B12).
 
 **Frontend `~/fleet-forecast-ui`** (TypeScript, React 19, TanStack Start / Router, TanStack Query,
 Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
@@ -495,7 +510,12 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   `EnginesApu` (the Engines & APU tab, wrapping the `Installations` panel);
   `src/components/db/ReplaceUnit.tsx` holds `ReplaceUnit` (the Overview's "Replace engine / APU"
   form) and the helpers `dayBefore`, `posLabel`, `clashOf`, `replaceProblem` (frontend 06a770d,
-  §B7.5). `src/routes/_authenticated/data-editor.tsx` exports `ASSET_TABS` and `AssetView`.
+  §B7.5); since frontend 1077b95 also `parseLife` and the prop `initialPos`.
+  `src/components/db/OnWingCards.tsx` (1077b95) holds `onWing`, `OnWingCards`, `numOrNull`,
+  `lifeTxt` (the on-wing cards of Engines & APU). `src/lib/rateDelete.ts` (1077b95) holds
+  `rateDeletePlan`, `deleteRate`, `sameRate` (deleting a rate, §B7.5). `src/lib/format.ts` holds
+  `dayLabel` / `dayOrDash`, the one day format of the app since 1077b95 ("7 Dec 2026").
+  `src/routes/_authenticated/data-editor.tsx` exports `ASSET_TABS` and `AssetView`.
 - `src/components/cashflow/` (frontend 964445f): the Cash Flows page — `AssetCashFlow.tsx` (page,
   filter bar, KPI strip, missing status, Notes), `CashFlowCharts.tsx` (cash, reserve-balance and
   utilisation charts), `CashFlowTable.tsx` (Monthly table, Shop visits, source markers),
@@ -552,11 +572,16 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
     search, credit / debit notes, duplicates, replacements, ledger rows (§B5.16)
   - `tests/finance/test_accounting_close.py` (8480c71, 4 tests): close dates, reminders,
     Estimates for close (§B5.17); since 7f1f4e0 it asserts the plural wording ("2 invoices not
-    received", "1 invoice to review"), the close day "7 Dec 2026" and the claim basis "claim
-    worked out for the shop visit …"
+    received", "1 invoice to review"), the close day "7 Dec 2026" and the claim basis; since
+    fd2fa77 the due-date rules, the control start, To pay / To receive and the basis "PRSV visit
+    900111, 10 Jun – 9 Aug 2026"
   - `tests/store/test_invoice_control_api.py` (8480c71, 15 tests; SQLite + fake Supabase, the
     extraction always stubbed): the `/db/invoice-control` routes, `/documents` filters and the
-    reminders (§B6.3)
+    reminders (§B6.3); since fd2fa77 each upload sends distinct bytes (`_pdf()`, the same file is
+    refused) and the CL-0001 claim of 250,000.00 needs `approve_over_limit` with a reason
+  - `tests/store/test_invoice_review_fixes.py` (fd2fa77, 21 test functions, three parametrised —
+    32 cases, all pass): the Invoice Controlling review fixes on the fictional lease L-QIC (§B5.16 "Review
+    fixes", §B5.17)
   - `tests/technical/test_inherit_utilisation.py` (8480c71, 3 tests): installed units fly with
     their aircraft (§B4.1)
   - `tests/finance/test_provisions.py`
@@ -593,7 +618,20 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   (APU-NEW7) is accepted; the three refusals of §B7.5),
   `src/components/db/SpecialProvisions.test.tsx` (Terms heading without the installations panel;
   `EnginesApu` shows "Engine & APU installations · SX-DVS", "Upload file", "Add installation";
-  removal date of a spare saved from the Engines & APU tab),
+  removal date of a spare saved from the Engines & APU tab; since 1077b95 the table heads "Unit,
+  Position, Installed, Status, TSN at install, CSN at install", rows ["V99001 spare", "LH", "20 Nov
+  2026", "On wing", "45,210.5", "20,110"] and ["V99000", "LH", "2 Mar 2015", "Removed 19 Nov
+  2026", "—", "—"], the on-wing cards (LH V99001 V2527-A5 "On wing since 20 Nov 2026", "45,210.5 /
+  20,110", "TSN / CSN now 45,300 / 20,150"; RH V99002 "Installation date not recorded"; APU
+  APU-7131-9A), Replace on a card opens the form on RHENG, the edit form saves Installed_TSN
+  12345.6 / Installed_CSN 6789, a TSN that is not a number disables Save),
+  `src/lib/rateDelete.test.ts` (1077b95: `rateDeletePlan` lists both period rows, the history
+  2026-01-01 / 2027-01-01 and the tables TL1-PRSV-E1-2026 / -2027 (2 rows each); a table another
+  rate uses is kept; the 404 fallback),
+  `src/components/db/RatesByAsset.test.tsx` (since 1077b95: the confirm reads "Delete PRSV?
+  Removed:", "Rate (2 lease periods)", "Rate history (1): $240.00 from 1 Jan 2025", "Rate table
+  3714-PRSV-2025 (2 rows)", then `dbRatesDelete("3714", "PRSV", null)` and two Rate_Tables row
+  deletes; `cardKey` → "PRSV|E1", "PRSV|E1#1", "PRSV|"),
   `src/test/lease-manager-tabs.test.tsx` (frontend 06a770d, 4 tests; 6 since 30c95bc: tab labels
   in order incl. "Invoice Controlling" with id `invoices`, the Engines & APU tab shows the
   installations panel, Terms does not, the Overview has the "Replace engine / APU" button with
@@ -619,7 +657,16 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   `api.rentStep("3714", {date: "2029-01-01", rent: 210000, reason: "Amendment", …})`; with no
   Lease_Periods rows, a lease with `Monthly_Rent` null and a Fleet row with `Monthly_Rent_USD`
   200000 shows "$200,000" and the reason "Fleet record"; `rentOn` finds period 2 on 2027-05-01 and
-  none on 2031-01-01).
+  none on 2031-01-01; since 1077b95 "Rent charged from" shows "4 Dec 2008", the line "Nothing is
+  charged before this date. Later changes: 'Rent changes from a date'.", a date after Period 1
+  ends gives "Must be on or before 28 Feb 2027 (end of the first rent period)", Save updates
+  `{sheet: "Lease_Periods", key: {Lease_ID: "3714", Period_No: 1}, row: {Lease_ID: "3714",
+  Period_No: 1, Period_Start: "2025-01-01"}}`; with no Lease_Periods rows it adds Period 1 from
+  the lease (Period_Start 2026-01-01, Period_End 2031-02-28); `chargedFromProblem("")` = "Pick a
+  date"). `src/components/db/ReplaceUnit.test.tsx` also (1077b95): opened for APU the position
+  is "APU"; "TSN / CSN must be numbers"; the new row carries Installed_TSN 30120.5 /
+  Installed_CSN 15200; `parseLife` "" / "45,210.5" / "45 210,5" / "1,5" → null / 45210.5 /
+  45210.5 / 1.5, "abc" → NaN.
 
 ## B3. Data model
 
@@ -655,7 +702,7 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 
 | Sheet (table) | Key | Columns | Meaning / allowed values |
 |---|---|---|---|
-| Config (wb_config) | Setting | Setting, Value, Notes | One setting per row. `As_Of_Date`: the snapshot date. Blank means today; the engine uses its month end. `LLP_Prorate_By_Aircraft`: Yes/No, default off (§B4.6). `MR_Without_Utilisation`: Yes keeps MONTH-basis MR accruing in months without utilisation; default off. `Close_Working_Day` (backend 8480c71): the close of month M = working day N of month M+1 (Saturday / Sunday are not working days; no holidays), default 5, minimum 1 (§B5.17). `Close_Reminder_Working_Days` (8480c71): the month-close reminder starts this many working days before the close date, default 3. A value that is not a number ≥ 0 is ignored (default used). |
+| Config (wb_config) | Setting | Setting, Value, Notes | One setting per row. `As_Of_Date`: the snapshot date. Blank means today; the engine uses its month end. `LLP_Prorate_By_Aircraft`: Yes/No, default off (§B4.6). `MR_Without_Utilisation`: Yes keeps MONTH-basis MR accruing in months without utilisation; default off. `Close_Working_Day` (backend 8480c71): the close of month M = working day N of month M+1 (Saturday / Sunday are not working days; no holidays), default 5, minimum 1 (§B5.17). `Close_Reminder_Working_Days` (8480c71): the month-close reminder starts this many working days before the close date, default 3. A value that is not a number ≥ 0 is ignored (default used). Since backend fd2fa77 (§B5.17): `Rent_Grace_Days` (default 5; rent is due the 1st of its month and reminded after these days), `Reserve_Due_Working_Day` (default 10, minimum 1; reserves of month M are due on this working day of M+1), `Claim_Reminder_Days` (default 0; "Claim not sent" this many days after the claim month ends), `Control_From` (YYYY-MM or any month `parse_month` reads; Invoice Controlling starts here — earlier months are never "awaiting invoice" nor reminded; blank = the first month an uploaded invoice covers, else the status month − 3). The three due-date keys can be overridden per lease in the Leases `Params` (§B3.4). No hover texts for these four keys in the frontend yet (§B7.6). |
 | Accounting_Calendar (wb_accounting_calendar) — migration 20261217000200 (not run on the live database yet; backend 8480c71) | Month | Month, Close_Date, Notes | Optional per-month close date. `Month` YYYY-MM (the first 10 characters are read, so a date also works); `Close_Date` a date. A row wins over `Close_Working_Day` for its month; rows with an unreadable Month or Close_Date are ignored. Group "status". No upload tab; typed in the workbook or, since frontend 30c95bc, in My Database → Config → "Accounting calendar" (§B7.4). |
 | Unit_Types (wb_unit_types) | Unit_Kind, Unit_Type | Unit_Kind, Unit_Type, LLP_Driver, LLP_Link_To_Event, LLP_Soft_Threshold_Years, Notes | `LLP_Driver` FC / FH / NONE. `LLP_Link_To_Event` is chosen from that unit type's events, and together with `LLP_Soft_Threshold_Years` it soft-bundles LLPs with that event. |
 | Events (wb_events) | Unit_Kind, Unit_Type, Event_ID | Unit_Kind, Unit_Type, Event_ID, Event_Name, Driver, Hard_Limit, Soft_Threshold_Years, Workscope_Class, TAT_Days (+ read: Redelivery_Min_Remaining, legacy Redelivery_Min_Life_Years) | `Driver` FH / FC / CALENDAR_MONTHS / APU hours (`APUH`, `APU_HR`, `APU_HOURS`, `APU_HRS`), always a pick-list. `_Lists.Driver` replaces the built-in list. `Hard_Limit` is in the driver's unit. `TAT_Days`: turnaround time in days, from the start of the shop visit until the unit is back in service; blank (or negative) = none; rounded to whole days (§B4.9). No migration needed: the column lives in `data jsonb`. |
@@ -692,19 +739,19 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
 | Historic_Utilization (wb_historic_utilization) | Tail, Year, Month | Tail, Month, Year, FHs, FCs, Unit_Kind, Period_From, Period_To, TSN, CSN | Actual FH/FC per month. `Tail` = aircraft tail or unit serial. TSN/CSN are at the end of the reported period. |
 | Event_History (wb_event_history) | Unit_ID, Event_ID, Event_Date | Unit_ID, Event_ID, Event_Date, TSN_At_Event, CSN_At_Event, Workscope, Shop, Cost, Currency, Notes | Past shop visits. `Cost` is the actual cost, used for lesser-of-cost and LLP claims. |
 | Derate (wb_derate) | Unit_ID, Year, Month | Unit_ID, Year, Month, Derate_Pct, Assumed_Derate_Pct | Engine derate % per month (actual, or assumed). |
-| Unit_Movements (wb_unit_movements) — migration 20261213000100 | Unit_ID, Installed_Date | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes, Part_No, Installed_TSN, Installed_CSN, Removed_TSN, Removed_CSN | On-wing periods of engines / APUs. `Position` is LH / RH / APU (1/L/Left → LH, 2/R/Right → RH). A blank `Removed_Date` means still on wing. Edited on the Lease Manager Engines & APU tab and written by "Replace engine / APU" (§B7.5). |
+| Unit_Movements (wb_unit_movements) — migration 20261213000100 | Unit_ID, Installed_Date | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes, Part_No, Installed_TSN, Installed_CSN, Removed_TSN, Removed_CSN | On-wing periods of engines / APUs. `Position` is LH / RH / APU (1/L/Left → LH, 2/R/Right → RH). A blank `Removed_Date` means still on wing. Edited on the Lease Manager Engines & APU tab and written by "Replace engine / APU" (§B7.5). `Installed_TSN` / `Installed_CSN` (existing columns, numbers) = the unit's TSN / CSN when it was installed: read by the technical engine's cycles per aircraft type (`cycles_by_application`, with `Removed_CSN`) and, since frontend 1077b95, written by the Engines & APU form and by "Replace engine / APU" (blank = null). The installations upload (`POST /db/movements/read`) does not read them yet (§B8, §B12). |
 
 ### B3.4 Contract sheets
 
 | Sheet (table) | Key | Columns | Meaning / allowed values |
 |---|---|---|---|
-| Leases (wb_leases) | Lease_ID | Lease_ID, Asset_Kind, Asset_ID, Asset_Type, Lessor, Leased_Owned, Delivery_Date, Redelivery_Date, Currency, Monthly_Rent, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Notes | One lease per asset. `Asset_Kind` AIRCRAFT / ENGINE / APU. `Asset_ID` = tail for aircraft, serial for engine / APU. New aircraft leases get `Lease_ID` = the tail code after the dash (SX-DVS → DVS), and engines / APUs get the serial. Owned leases produce no lines. `Monthly_Rent` blank (or not a number) = no rent entered: the forecast, the Rent schedule and the Overview use the Fleet record's rent (`Tail` = Asset_ID; Monthly_Rent_USD, else Monthly_Rent_EUR), else none (§B5.8). `Currency` blank = that Fleet column's currency, else USD. |
-| Lease_Periods (wb_lease_periods) | Lease_ID, Period_No | Lease_ID, Period_No, Period_Start, Period_End, Monthly_Rent, Currency, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Reason, Notes | `Reason` Original / Extension / Amendment. With no rows, one implicit period runs from Delivery_Date to Redelivery_Date with the lease's rent (blank lease rent: the Fleet record's Monthly_Rent_USD, else Monthly_Rent_EUR — in the forecast §B5.8, the Rent schedule and when a rent step writes Period 1). A blank Monthly_Rent is "no rent" (null), never 0; in the forecast a period row with a blank rent takes the lease's rent (after the Fleet fallback). The rows drive the RENT lines (§B5.8). The Lease overview's Rent schedule writes them through the rent-step routes (§B5.8.1): the first step writes the implicit period out as Period 1 (Reason "Original"), each step splits the period containing its date, and periods are renumbered 1…n in date order. `Rent_Escalation_Pct` blank = no escalation in that period. |
+| Leases (wb_leases) | Lease_ID | Lease_ID, Asset_Kind, Asset_ID, Asset_Type, Lessor, Leased_Owned, Delivery_Date, Redelivery_Date, Currency, Monthly_Rent, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Notes | One lease per asset. `Asset_Kind` AIRCRAFT / ENGINE / APU. `Asset_ID` = tail for aircraft, serial for engine / APU. New aircraft leases get `Lease_ID` = the tail code after the dash (SX-DVS → DVS), and engines / APUs get the serial. Owned leases produce no lines. `Monthly_Rent` blank (or not a number) = no rent entered: the forecast, the Rent schedule and the Overview use the Fleet record's rent (`Tail` = Asset_ID; Monthly_Rent_USD, else Monthly_Rent_EUR), else none (§B5.8). `Currency` blank = that Fleet column's currency, else USD. Since backend fd2fa77 an optional column `Params` (JSON object; no migration, rows are JSON; not in the sheet's column list) holds lease-wide settings: `claim_balance_at` (return / induction, §B5.4; a rate's own Params win), `rent_grace_days`, `reserve_due_working_day`, `claim_reminder_days` (§B5.17). Text that is not a JSON object → WARNING "Lease <id>: Params is not a valid JSON object — ignored.". |
+| Lease_Periods (wb_lease_periods) | Lease_ID, Period_No | Lease_ID, Period_No, Period_Start, Period_End, Monthly_Rent, Currency, Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency, Reason, Notes | `Reason` Original / Extension / Amendment. With no rows, one implicit period runs from Delivery_Date to Redelivery_Date with the lease's rent (blank lease rent: the Fleet record's Monthly_Rent_USD, else Monthly_Rent_EUR — in the forecast §B5.8, the Rent schedule and when a rent step writes Period 1). A blank Monthly_Rent is "no rent" (null), never 0; in the forecast a period row with a blank rent takes the lease's rent (after the Fleet fallback). The rows drive the RENT lines (§B5.8). The Lease overview's Rent schedule writes them through the rent-step routes (§B5.8.1): the first step writes the implicit period out as Period 1 (Reason "Original"), each step splits the period containing its date, and periods are renumbered 1…n in date order. `Rent_Escalation_Pct` blank = no escalation in that period. Rent lines start at Period 1's `Period_Start` (the implicit period: Delivery_Date); since frontend 1077b95 the Rent schedule's "Rent charged from" edits Period 1's `Period_Start` (or writes Period 1 when there are no rows, §B7.5). |
 | Lease_Events (wb_lease_events) | Lease_ID, Event_ID, Unit_ID, Period_No | Lease_ID, Event_ID, Unit_ID, Payment_Type, Method, Basis, Rate, Rate_Table_ID, Rate_Start_Date, Escalation_Pct, Escalation_Date, Escalation_Frequency, Reimbursable, Reimbursement_Cap, Delivery_Condition, EOL_Direction, Adjustment_Method, Adjustment_Date, Params, Period_No, Currency | One rate. `Payment_Type` MR / EOL. `Method`: §B5.2. `Basis` FH / FC / MONTH / APU_HR. Blank `Unit_ID` means every unit carrying the event on the asset. `Currency` is the rate's own currency (blank = the lease currency). `Reimbursable` Yes (blank = Yes) / No. `EOL_Direction` MIRROR / ONE_WAY. `Adjustment_Method` ANNUAL_TRUE_UP or blank. `Params`: JSON, §B3.7. `Period_No` blank = the row governs every lease period; a number = only that period (its own row first, else the blank row; a period with neither gets no MR / EOL). Rent steps shift these numbers, copy a split period's rows to its new part and move a removed period's rows to the period it joins (§B5.8.1). |
 | Rate_History (wb_rate_history) | Lease_ID, Event_ID, Unit_ID, Effective_From | Lease_ID, Event_ID, Unit_ID, Effective_From, Period_No, Rate, Rate_Table_ID, Basis, Currency, Escalation_Frequency, Reason, Source, Notes | Dated rates and tables. `Reason` Contract / Escalation / True-up / Amendment. `Source` Invoice / Letter / Calculated. Notes "Applied rate" marks the applied (billed) rate of a reconciliation year. `Period_No` blank = every period; a row numbered for a period follows the rent steps (§B5.8.1). `Escalation_Frequency` blank = the Lease_Events row's. An Amend row (§B7.5) has blank Period_No and Escalation_Frequency, so it escalates with the Lease_Events row's %, frequency and anniversary dates (§B5.3). |
 | Rate_Tables (wb_rate_tables) | Rate_Table_ID, Ratio, Derate | Rate_Table_ID, Ratio, Derate, Derate_To, Rate | Rate matrices. `Ratio` = FH/FC. `Derate` % (and `Derate_To` for bands). Table IDs written by the app: `<Lease_ID>-<Event_ID>[-<Unit_ID>]-<year>`. |
 | MR_Opening_Balances (wb_mr_opening_balances) | Lease_ID, Event_ID, Unit_ID, As_Of_Date | Lease_ID, Event_ID, Unit_ID, As_Of_Date, Balance, Currency, Notes | Reserve balance at the close of a date (e.g. a lessor statement). Every row resets the running balance from its date, also rows dated after Config As_Of_Date; older rows stay in force for their own date (§B5.4, backend e82fdb1). A row dated before delivery stands at delivery; a row dated after redelivery is not used; a row in another currency than the reserve's is left out (C11). Rows entered with a rate carry Notes "Entered with the rate". |
-| MR_Ledger (wb_mr_ledger) | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference, Amount, Currency, Notes | `Type` Accrual / Payment / Claim / Reimbursement / Adjustment. Each row replaces the computed line of its own month and reserve only, in any month (§B5.4, backend e82fdb1). Claims entered on Reserves & claims are `Claim` rows with a positive `Amount`, `Reference` (typed, else `CLAIM-<date>`) and `Currency` = the form's Currency field upper-cased (blank = null = the lease currency; frontend 1051b48). |
+| MR_Ledger (wb_mr_ledger) | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference | Lease_ID, Event_ID, Unit_ID, Date, Type, Reference, Amount, Currency, Notes | `Type` Accrual / Payment / Claim / Reimbursement / Adjustment. Each row replaces the computed line of its own month and reserve only, in any month (§B5.4, backend e82fdb1). Claims entered on Reserves & claims are `Claim` rows with a positive `Amount`, `Reference` (typed, else `CLAIM-<date>`) and `Currency` = the form's Currency field upper-cased (blank = null = the lease currency; frontend 1051b48). Invoice Controlling posts `Reference` "<invoice no.>/<line no.>"; since backend fd2fa77 a reopened line adds the reversal "<ref> reopened" (Notes "reopened: <reason>") and a later approval "<ref> (2)", "(3)" …; the engine drops a "<ref> reopened" row together with the rows it takes back (§B5.4, §B5.16). |
 | Lease_Provisions (wb_lease_provisions) — migration 20261213000100 | Lease_ID, Provision_ID | Lease_ID, Provision_ID, Type, Start_Date, End_Date, Params, Notes | `Type` RENT_REDUCTION ("Rent reduction — spare engine / APU installed") / OTHER ("Other provision"). `Provision_ID` = `RR-` or `SP-` + a base-36 time stamp. `Params`: §B3.7. Shown and edited on the Lease Manager Terms tab (§B7.5). |
 
 ### B3.5 Documents, invoices, notifications, workspace
@@ -724,6 +771,11 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
     (the earlier invoice number the document refers to or replaces), `Category` (maintenance /
     claims on MR lines) and `Additional` (TRUE = approved as an additional charge). They live in
     the row's `data jsonb`: no migration.
+  - **Since backend fd2fa77** also `Confirmed` (the check ids the user confirmed, joined ","),
+    `Decision_Note` ("Approved over limit: <reason>", "Confirmed: <check texts joined "; ">",
+    "Reopened: <reason>") and `Split_From` (the line number a split part came from; parts are
+    numbered "<n>-1", "<n>-2" …). Line_Type Other lines get Category "other". JSON row data: no
+    migration.
   - **Line state** (`store/invoices.line_state`): `approved` when Approved is yes / true / y / 1;
     `rejected` when Notes starts with "Rejected:" (case-insensitive); else `pending`. A line
     "needs a decision" unless its Line_Type is Other; it is "assigned" (may be approved) when it
@@ -743,14 +795,20 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   - Invoice Controlling (backend 8480c71) keeps its facts in `Notes`, no extra column:
     "Invoice Controlling[ (<rent | maintenance | claims>)][ · <credit_note | debit_note>][ · refers
     to <invoice no.>]" (written by `doc_notes`, read back by `doc_meta`; example "Invoice
-    Controlling (claims) · credit_note · refers to CL-0001").
+    Controlling (claims) · credit_note · refers to CL-0001"). Since backend fd2fa77 also "· entered
+    by hand" (manual entry) and "· sha256 <the first 32 hex characters of the file's SHA-256>"
+    (same-file check); `doc_meta` returns `{category, doc_type, refers_to, hash, manual,
+    controlled (Notes starts with "Invoice Controlling")}`. A hand-entered invoice is stored as
+    the file "<invoice no.> (entered by hand).json" (the header and lines as JSON).
   - Board status of a document (`BOARD_DOC_STATUS`): pending_approval / read / uploaded →
     `to_review`; approved, approved_with_difference, rejected unchanged.
 - **notifications:** stored per tenant, with read / dismissed flags. Kinds (`NOTIFICATION_KINDS`):
   off_lease_gap, escalation_due, adjustment_due, redelivery_due, period_ending,
   invoice_pending_approval, invoice_difference, consistency_error and, since backend 8480c71,
   invoice_not_received and month_close_due (the check constraint is widened by migration
-  20261217000200).
+  20261217000200). Since backend fd2fa77 no new kind: "Claim not sent" is an
+  `invoice_not_received` item with `reason` claim_not_sent, and "Invoices waiting for a lease (n)"
+  is a computed `invoice_pending_approval` item with id `invoice_waiting_for_lease` (§B5.17).
 - **tenants:** id, name (default "My workspace"), created_at, last_updated_at, as_of_date,
   updated_at.
 - **tenant_members:** role owner / admin / member.
@@ -836,6 +894,7 @@ runs the sheet reads as empty and saving to it says to run it):
 | ratio_lookup | interpolate (default) / bands | FH/FC lookup in the matrix. |
 | initial_ratio, initial_derate | number | First-year provisional inputs for ANNUAL_TRUE_UP. |
 | reimbursement | full (default) / lesser_of_cost | Claim basis. |
+| claim_balance_at | return (default) / induction (also read: removal, induction_date, shop_entry) | Which reserve balance a claim draws on (backend fd2fa77, §B5.4). The rate's Params first, then the lease's (Leases `Params`). |
 | event_cost, event_cost_date, event_cost_escalation_pct | number, date, % | Estimated shop-visit cost, and how it escalates. |
 | lessor_contribution, lessor_contribution_escalated | number, bool (default escalated) | Lessor contribution paid at the first shop visit. |
 | running_rate, running_rate_date | number, date | Rate running now as entered (shown, not used in the maths). |
@@ -1312,6 +1371,25 @@ its other findings are listed in §B11.
     pooled LLP reserve 10,000 a month, cost 100,000 → one MR_CLAIM −80,000.00 in August 2025);
     `test_performed_mode_uses_recorded_visits_claimed_at_their_return` (Event_History PRSV 20 Jun
     2026, TAT 60 → claim in August 2026, back 19 Aug; §B5.15).
+  - **Balance the claim draws on** (Params `claim_balance_at`, backend fd2fa77; `engine.claim_balance_at`:
+    the rate's Params, else the lease's Params, else "return"):
+    - `return` (default, the engine as before): the balance in the claim month `cur`.
+    - `induction`: `after_ind` = Σ of what accrued into the balance in the months after the
+      induction month (the month of the earliest visit start) up to and including the claim
+      month; `balance_induction = cur − min(max(after_ind, 0), max(cur, 0))`; the claim uses
+      `cur − excl` with `excl = cur − balance_induction` (also in the cap room and the LLP
+      share / pooled formulas); the excluded MR stays in the reserve after the claim.
+    - Every MR_CLAIM line carries the detail column `claim_basis` = `{balance_at, balance,
+      balance_return, balance_induction, induction_date, claim_date, cost, cost_left, cap,
+      lessor_contribution, reimbursable, lesser_of_cost}` (LLP claims: cost = cost_left = the
+      part cost).
+    - Test (`test_claim_balance_at_induction_matches_the_lessor_and_the_cash_flow`, L-QIC, PRSV
+      QE202 visit 10 Mar 2026, TAT 60, back 9 May): induction → claim 1,010,197.00 (balance_return
+      1,036,256.00), May 2026 MR_CLAIM −1,010,197.00 and MR_BALANCE 26,059.00 (May's MR stays);
+      default return → 1,036,256.00.
+  - **Reopened ledger rows** (backend fd2fa77, `_drop_reopened`): an MR_Ledger row "<ref> reopened"
+    and the rows "<ref>" of the same lease / event / unit it takes back are both left out of the
+    run (they stay in MR_Ledger as the trail), so the month shows its estimate again.
   - `claim = min(balance at the claim date, Reimbursement_Cap)`, and the balance resets to 0 (the
     excess is forfeited to the lessor: note "<x> above cap forfeited", flag
     `above_cap_forfeited`). Flag `cap_binding` when the cap is below the balance and is the claim.
@@ -2306,6 +2384,14 @@ the aircraft; label "<event>" on the airframe, "<event> ESN <u>" for an engine, 
   one rate_label, or 'Rent', or null):" and the JSON (first 20,000 characters).
 - Errors as before (503 without `ANTHROPIC_API_KEY`, rate limit, refusal, too long, unreadable
   answer); the shared call is `_ask(client, key, system, content, schema, max_tokens, too_long)`.
+- **Plain-string text fields** (backend 092c3ba). The API allows at most 16 union-typed
+  (nullable) parameters per structured-output schema, so only number fields stay
+  `{"type": ["number", "null"]}`; every text field is `{"type": "string"}` and the prompt says
+  "use null when a number is not printed and an empty string when a text is not printed".
+  `_ask` passes the parsed answer through `_blank_to_none` (recursively over dicts and lists): a
+  string that is empty or only spaces becomes None, so the rest of the code still sees None for
+  "not stated". The search schema (`SEARCH_SCHEMA`) uses the same `_STR`. Before 092c3ba an upload
+  failed with API 400 "too many union-type parameters" (alignment round item 1, §B12).
 
 **Matching post-check** (`match_line`, `match_lines`; deterministic, after the model's pick):
 - Month of a line: its own Year / Month, else the upload month, else the invoice date's month.
@@ -2367,8 +2453,9 @@ eol, adjustment).
 difference, difference_pct, flagged, status, explanation, doc_ids, lines, possible_duplicate}` +
 `parts` when it has lines + `visit` on the claims tab (`{visit_id, unit_id, serial, event_ids,
 start, return, claim_month, cost, claim, own_share, source}` of the first visit, else null).
-- No lines: status `awaiting_invoice` when |estimate| ≥ 0.005 and the month is closed, else
-  `none` (future month or nothing due).
+- No lines: status `awaiting_invoice` when |estimate| ≥ 0.005, the month is closed and (since
+  backend fd2fa77) the month is on or after the control start (`control_from`, §B5.16 "Review
+  fixes"), else `none` (future month, before the control start, or nothing due).
 - With lines: used = the counted lines, else the rejected ones, else all; `invoiced` = Σ their
   Amount (claims: |Σ|); `difference = invoiced − estimate` (no estimate = 0);
   `difference_pct = difference ÷ |estimate| × 100` (2 dp; null when |estimate| < 0.005);
@@ -2399,8 +2486,9 @@ start, return, claim_month, cost, claim, own_share, source}` of the first visit,
   (cells with an invoice; null when none), difference (invoiced − the estimate of those cells)}`.
 
 **Grid** (`grid(control, category, lines, docs, from, to)`, category rent / maintenance / claims):
-`{lease_id, category, idle, asset_id, currency, status_month, threshold "max(0.5 %, 1.00)",
-columns, rows: [{month, cells: {rate_label: cell}, totals}], other_lines, documents, issues}`
+`{lease_id, category, idle, asset_id, currency, status_month, control_from (YYYY-MM-DD, since
+fd2fa77), threshold "max(0.5 %, 1.00)", columns, rows: [{month, cells: {rate_label: cell},
+totals, before_control (true for months before control_from)}], other_lines, documents, issues}`
 (rent rows have no `totals`). Rows: rent and maintenance = `months(last invoiced month)`; claims =
 the claim months up to the status month (or the last invoiced one) ∪ the invoiced claim months,
 columns = the reserves with a computed claim or an invoice. `from` / `to` (YYYY-MM) cut the rows.
@@ -2446,7 +2534,8 @@ the document is deleted and the route answers the extraction error (503 / 502). 
 the one given, else the model's.
 
 **Decisions** (`store.decide_invoice_lines`; route `…/decide`): `decision` approve | reject |
-approve_additional | reject_duplicate; `line_nos` a list or "all".
+approve_additional | reject_duplicate (since backend fd2fa77 also approve_over_limit and reopen,
+plus `confirm`; see "Review fixes" below); `line_nos` a list or "all".
 - "all": approve → every pending, assigned line needing a decision that is not a possible
   duplicate; approve_additional / reject_duplicate → the pending assigned possible duplicates;
   reject → every pending line needing a decision.
@@ -2510,8 +2599,9 @@ min_amount, max_amount, invoice_no, text; max 1,000 tokens) gets "Today is <date
 description (first 1,000 characters) and the known leases (Lease_ID, Asset_ID, Lessor; first 300
 rows, 8,000 characters); the answer passes `validate_search` — never a query. `validate_search`
 keeps only known keys with valid values: category lower case with aliases "maintenance reserves" /
-"mr" → maintenance, "claim" → claims; status lower case, spaces → "_", one of awaiting_invoice,
-to_review, approved, approved_with_difference, rejected; from / to `YYYY-M[M][-DD]` → "YYYY-MM"
+"mr" → maintenance, "claim" → claims; status lower case, spaces → "_", one of to_review, approved,
+approved_with_difference, rejected (`SEARCH_STATUSES`; `awaiting_invoice` dropped in backend
+fd2fa77: it is a board cell status, never an invoice filter); from / to `YYYY-M[M][-DD]` → "YYYY-MM"
 (month 1–12); amounts as numbers; other text trimmed to 120 characters. No key → 503 "AI search is
 not configured on the server (no ANTHROPIC_API_KEY). Use the filters instead." Test: "PRSV claims
 for TS-INV first half of 2026", the stubbed model answering to "2026-6" and status "bogus" →
@@ -2580,6 +2670,211 @@ additional → cell 31,200.00 approved; decision "keep" → 400. Replacement INV
 (Accrual 31,200.00 "INV-0001R/1"), INV-0001's document rejected, the cash flow shows 31,200.00
 invoiced.
 
+**Review fixes** (backend fd2fa77; product review `docs/qa/PRODUCT_REVIEW_INVOICES_20261218_0834.md`;
+spec `cashflow_by_asset_IMPLEMENTED.md` § "Invoice Controlling review fixes"; tests
+`tests/store/test_invoice_review_fixes.py`). No DB migration: the new Invoice_Lines fields are JSON
+row data (§B3.5), the file hash and "entered by hand" live in the document Notes, lease settings
+in the optional Leases `Params` or the rate's Lease_Events `Params`, no new notification kind.
+
+*Test workbook* (`sheets()`, all fictional): lease L-QIC on TS-QIC (MSN 9911, LH QE201, RH QE202,
+APU QA801; family A320X), lessor "Fictional Aero Lessor DAC", 1 Jul 2025 – 31 Dec 2029, USD, rent
+250,000 escalating 2 % annually from 1 Jul 2026; As_Of 30 Nov 2026; Config Close_Working_Day 4,
+Close_Reminder_Working_Days 3; Accounting_Calendar 2026-11 → 9 Dec 2026; TS-QIC flies 310 FH /
+155 FC a month (Jul 2025 – Nov 2026), Oct 2026 own rows QE201 305 / 150, QE202 310 / 155, QA801
+200 APU h; rates PRSV FLAT FH 110.00 all engines, 3 % annual from 1 Jan 2026, reimbursable,
+lesser_of_cost; LLP FLAT FC 60.00 on QE201 and on QE202; APU_SV FLAT APU_HR 25.00 on QA801; 6Y
+FLAT MONTH 8,000.00 with cap 400,000; Event_Costs PRSV CFM56-5B4 5,000,000 (2025, 4 %), APU_SV
+450,000 (2026, 3 %), 6Y 700,000 (2026, 3 %); QE202 PRSV visit 10 Mar 2026 (Event_History, cost
+4,800,000, TAT 60 → back 9 May 2026); opening balance PRSV QE202 1,000,000 on 28 Feb 2026.
+
+- **Claim guard** (P1-1, `claim_guard(control, month, label, amount, currency)`): for a claims cell
+  with a computed claim, the claim check of §B5.12 (`check_claim`) runs with the lease currency,
+  delivery / redelivery, the rate's Reimbursable / cap, the claim date, the cost, the lessor
+  contribution, the balance the claim draws on (`claim_basis.balance`) and the visit(s). Limits
+  exceeded by the invoiced amount (> limit + 0.005) form `over` = [{limit, value, excess, category,
+  text "Over <short> (+<excess>)"}], sorted by value. Limit names → (short, words, category):
+  "reserve balance" → (balance, reserve balance, over_balance); "cap left for this shop visit" →
+  (cap, cap left for this shop visit, over_cap); "invoice less lessor contribution" → (cost less
+  lessor share, shop cost less the lessor's share, over_lessor_share); "invoice" → (cost, shop
+  cost, over_cost). The cell gets `claim_check` = the check + `claim_balance_at`,
+  `balance_return`, `balance_induction`, `cost`, `lessor_contribution`, `cap`, `over`,
+  `over_limit`, `why` (the `over` texts joined "; ", later ones starting lower case) and `message`
+  "Claim <amount> is over the <words> <value> — approve the balance only, or approve anyway with a
+  reason." (first limit).
+  - Claim explanation (`_claim_why`): over a limit → category of the first, text = `why`; else, when
+    the other balance date (induction ↔ return, limited by cost left and cap) equals the invoice
+    within the flag: `balance_date_differs`, "Balance date differs (<other − estimate, signed>)",
+    residual = difference − that; else "Unknown".
+  - Test (CLM-QIC-002, 5,200,000.00, claim month May 2026): estimate 1,036,256.00, max_claimable
+    1,036,256.00, binding "reserve balance", why "Over balance (+4,163,744.00); over cost
+    (+400,000.00)", category over_balance; line `needs` approve_over_limit, check
+    `claim_over_limit` with the message "Claim 5,200,000.00 is over the reserve balance
+    1,036,256.00 — approve the balance only, or approve anyway with a reason."; plain approve →
+    409 with that message; "all" → 409 with `skipped` [line 1]; approve_over_limit without a reason
+    → 400 "A reason is required to approve over the limit."; with "Lessor agreed to pay the full
+    shop cost" → MR_Ledger (CLM-QIC-002/1, Claim, 5,200,000.00) and Decision_Note "Approved over
+    limit: Lessor agreed to pay the full shop cost". CLM-QIC-001 1,010,197.00 → no checks, why
+    "Balance date differs (−26,059.00)", "all" approve → 200.
+- **Line checks** (`line_checks(control, line, all_lines, docs)`; only for assigned lines with a
+  cell; each `{id, severity, needs, text, confirmed, why?}`; `confirmed` = id in the line's
+  Confirmed):
+  - `currency_differs` — line currency (the line's, else the document's) ≠ the column's (else the
+    lease's): claims → severity blocking, "Currency differs: invoice in <L>, lease in <C> — a claim
+    is never approved in another currency."; rent / maintenance → warning, needs confirm,
+    "Currency differs: invoice in <L>, lease in <C> — no difference worked out; approve only with
+    an explicit confirmation."
+  - `implausible_amount` (rent / maintenance) — the month total as it would count (this line
+    included) ÷ |estimate| < 0.1 or > 10 (both ≥ 0.005): warning, confirm, "Line is <|amount|>
+    against an estimate of <|estimate|> for <label> — check the rate it is assigned to."
+  - `unit_mismatch` (rent / maintenance) — the Quantity_Unit words (§B5.16 quantity unit) do not
+    include the column's basis: warning, confirm, "Quantity unit <unit> does not fit <label>
+    (billed per <basis>)."
+  - `claim_over_limit` (claims) — the claim guard is over a limit: warning, needs
+    approve_over_limit, text = its message, why = its why.
+  - `claim_not_reimbursable` (claims, claim-check warning C4): warning, approve_over_limit, "This
+    reserve is not reimbursable under the lease — approve only with a reason."
+  - `visit_outside_lease` (claims, warning C6): warning, confirm, "The shop visit started outside
+    the lease."
+  - Line view `needs` (`_needs`, over the unconfirmed checks): "blocked" (any blocking) |
+    "approve_over_limit" | "confirm" | null.
+  - `open_checks(checks, decision, confirm)`: blocking always stays; confirmed ones go;
+    approve_over_limit ones stay unless the decision is approve_over_limit; confirm ones stay
+    unless `confirm` is true or the decision is approve_over_limit.
+  - On approve / approve_additional / approve_over_limit each pending line with open checks is
+    held: a named line → 409 `{message (the first open check's text), line_no, checks}`; "all"
+    approves the others and lists the held ones in `skipped` [{line_no, message, checks,
+    needs}]; when nothing else is left → 409 "<n> line(s) needs / need a decision one by one:
+    line <no>: <message>; …" with `skipped`. Approved lines store `Confirmed` (the passed check
+    ids, sorted, joined ",") and `Decision_Note` ("Approved over limit: <reason>" for an
+    approve_over_limit line with such a check, else "Confirmed: <texts joined "; ">").
+    approve_over_limit is posted like approve.
+- **Currency** (P1-2): a line in another currency than the lease / column is never summed into
+  the cell: `invoiced` = the lease-currency lines only (null when none), `difference` null,
+  `flagged` true, `currency_differs` true, `invoiced_other_currency` [{currency, amount}],
+  explanation category currency_differs, text "Currency differs: invoice in <list>, lease in
+  <C>". An approved rent line in another currency, or of category other, never becomes the
+  cash-flow rent (`cashflow_asset._rent_from_invoices`). Test (RNT-EUR-1, 255,000.00 EUR): cell
+  flagged, invoiced null, `invoiced_other_currency` [{EUR, 255,000.0}], needs confirm; plain
+  approve 409; approve with confirm → approved_with_difference; the cash flow keeps the rent
+  (255,000.00 USD) as its own figure, not "invoiced".
+- **Estimates for close** (P1-3, P1-4): §B5.17.
+- **Lease found** (P1-5): `asset_ref_keys(ref)` strips the prefixes APU S/N, ENGINE S/N, ESN, SN,
+  MSN, S/N, SER / SERIAL [NO / NR / NUMBER], TAIL [NO], REG / REGISTRATION [NO / MARK], A/C,
+  AIRCRAFT, ENGINE, APU (optionally followed by ":", "#", ".", "-"; up to three times) and keeps
+  the reference as printed, the stripped part and each token of ≥ 3 characters, all normalised.
+  Test: "MSN 9911", "ESN QE202", "S/N QA801", "Tail TS-QIC", "Reg. TS-QIC", "MSN: 9911" → L-QIC.
+  A note / replacement whose `refers_to_invoice_no` is an invoice already uploaded with a lease
+  takes that lease, reason "refers to invoice <no.>", and its month when the lines have none
+  (checked before the asset). Test: CN-QIC-0007 (asset reference unreadable, refers to
+  INV-QIC-2610) → L-QIC, "refers to invoice INV-QIC-2610", line cell {maintenance, 2026-10-01,
+  LLP ESN QE202}.
+- **Typed months** (P1-6, `parse_month`): accepted YYYY-MM, YYYY-MM-DD (time allowed), YYYY/MM,
+  MM/YYYY, MM-YYYY, MM.YYYY, "Oct 2026", "October 2026", "Oct-2026", "Oct-26", "Oct 26" (two-digit
+  year = 20yy; "sept" also read); year 1900–2200, month 1–12. Anything else ("26-10", "10/26",
+  "Oct", "2026-13") → 400 "<name>: '<value>' is not a month — use YYYY-MM (e.g. 2026-10); also
+  accepted: Oct 2026, October 2026, 10/2026, Oct-26." (`MONTH_HELP`), on the upload, grid from /
+  to, close-estimates, assign, set-lease, split and manual entry. Test: "2026-10", "Oct 2026",
+  "10/2026", "Oct-26" → 2026-10-01.
+- **Decide balances** (P1-7): `balances[].before / after` = the finance run's MR_BALANCE of the
+  reserve at the status month (before / after the reload), `source` "cash flow"; else the ledger
+  figure (`source` "ledger"). `store.invoices.balances` keeps the sign of Accrual / Adjustment (a
+  credit note lowers the balance); Claim / Reimbursement always lower it. Test: CN-QIC-0007 −600.00
+  → change −600.00, after = before − 600.00, source "cash flow", before > 100,000;
+  `balances([{Type Accrual, Amount −600}])` → before 0.0, after −600.0.
+- **claim_balance_at** (P1-8): §B5.4. The Invoice Controlling claim estimate uses the same value.
+- **One notice per invoice** (P1-9, `_ic_filter` in `GET /notifications`): a computed "waits for
+  approval" item of a document the database already notifies is dropped (dedupe by doc_id); a
+  title still holding a UUID becomes "Invoice waiting for approval"; a per-line `invoice_difference`
+  item (key "lease|event|unit|YYYY-MM") of a month covered by an Invoice Controlling document is
+  dropped, the others are titled "Invoice differs from calculation: <lease> <event> <unit> <Mon
+  YYYY>" (blank parts left out). The stored "approved with <n> difference(s)" notice comes only
+  once the invoice is decided (approved / approved_with_difference). Test: after approving lines
+  1–2 of INV-QIC-2610 the only notice of that document is `invoice_pending_approval`, no
+  `invoice_difference`, no title with a UUID or "|"; after all lines are decided one
+  `invoice_difference` "… approved with …".
+- **Other charges** (P1-10): `is_other_charge(text)` = interest, late payment / fee / charge(s),
+  penalty / penalties, bank charge / fee(s), admin / administration / administrative fee / charge(s),
+  handling fee / charge(s), legal fee / cost(s), VAT, sales tax, withholding tax, default interest
+  (whole words, any case). Such a line (Description, else Notes) is never assigned to rent or a
+  reserve: assign → 422 "Line <n> is an other charge ('<description>'): interest, fees and taxes
+  never count as rent or maintenance reserves — leave it as other or reject it."; it never posts
+  and never becomes the cash-flow rent. Assign answers `checks` and `needs_confirmation` (true when
+  `needs` is set); `confirm: true` on assign stores the confirm-type check ids in Confirmed. Test:
+  line 7 "Late payment interest Sep 2026" has category other and assign to Rent → 422; line 3
+  (LLP, 9,000.00, Cycles) assigned to Rent → checks {implausible_amount, unit_mismatch}, text
+  "Line is 9,000.00 against an estimate of 255,000.00 …"; approve → 409; "all" leaves line 3 in
+  `skipped`; approve with confirm → 200.
+- **Reopen** (P2-1): decision `reopen` with a reason (else 400 "A reason is required to reopen a
+  line."); only approved lines ("all" = every approved line; a named line that is not approved →
+  409 "Line <n> is not approved: only an approved line can be reopened."; none → 422 "No approved
+  lines to reopen."). The lines go back to pending (Approved FALSE, Decision_Note "Reopened:
+  <reason>"), their postings still in force (`posted_rows`: Reference "<ref>" or "<ref> (n)" not yet
+  taken back) get `reversal_rows(…, reason, "reopened")` — Accrual / Adjustment → opposite amount,
+  Claim → Adjustment +|amount|, Reference "<ref> reopened", Notes "reopened: <reason>"; the pending
+  notice comes back, the difference notice is dismissed; audit "invoice_lines_reopened". A later
+  approval posts a fresh Reference (`unique_refs`: "<ref> (2)", …). Test: INV-QIC-2610 line 1
+  approved → (INV-QIC-2610/1, Accrual, 33,550.00); reopen without a reason 400; with "approved on
+  the wrong rate" → status pending_approval, ledger adds (INV-QIC-2610/1 reopened, Accrual,
+  −33,550.00), the cash flow for Oct 2026 shows PRSV ESN QE201 MR_ACCRUAL 34,556.50 source
+  estimate; approved again → (INV-QIC-2610/1 (2), Accrual, 33,550.00) and the month sums to
+  33,550.00; reopen of pending line 2 → 409.
+- **Split** (P2-2, `POST /db/invoice-control/{lease_id}/split`): {doc_id, line_no, parts:
+  [{rate_label, amount, quantity?, month?}]} — at least two parts; each rate_label must exist on
+  the lease; amounts must add up to the line's (sign of the line kept): else 400 "The parts add up
+  to <sum>; the line is <|amount|>."; a part needs a month when the line has none. The pending line
+  is replaced by "<n>-1", "<n>-2" … (Split_From n), each matched and decided on its own; an
+  approved line → 409 "Line <n> is already approved: reopen it before splitting.". Answer {doc_id,
+  status, split_from, lines, cells}. Test: INV-QIC-2611 line 1 "Engine Reserves - Nov 2026 (2 x 310 EFH)"
+  70,246.00 split 35,123.00 / 35,000.00 → 400 "The parts add up to 70,123.00; the line is
+  70,246.00."; parts
+  PRSV ESN QE201 35,123.00 (quantity 310) and PRSV ESN QE202 35,123.00 → lines ("1-1", PRSV ESN
+  QE201, 35,123.0, "1") and ("1-2", PRSV ESN QE202, 35,123.0, "1"); "1-1" approved alone.
+- **Position words** (P2-3): when the line's Event_ID fits two or more rates and there is no
+  usable Rate_Label, the rates are narrowed by serials, position words (§B5.16 position check) and
+  quantity unit in the wording: one left with a serial → confidence 1.0 "serial <s>", with a
+  position → 0.95 "position <p>"; else not matched, "<n> <Event_ID> rates fit (<positions, else
+  serials, else labels>) — pick one". Test: "LLP Reserve Eng #1 150 Cycles @ 60.00" → LLP ESN QE201
+  "position LH"; "LLP reserves both engines" → none, "2 LLP rates fit (LH, RH) — pick one".
+- **Due dates, control start** (P2-4, P2-5): §B5.17 and `control_from` — Config `Control_From`
+  (read with `parse_month`), else the earliest month of any uploaded invoice line, else the status
+  month − 3 months. The grid sets `control_from` and `before_control`; earlier cells are never
+  awaiting_invoice. Test: no invoices, status Nov 2026 → control_from 2026-08-01; Jul 2026 rent
+  `before_control` true and status none; Aug 2026 awaiting_invoice.
+- **Same file** (P2-8): the upload hashes the bytes (`sha256(...).hexdigest()[:32]`), compares with
+  every Invoice document's Notes hash (older uploads of the same size without a hash and not
+  entered by hand: hashed from the stored file); identical → 409 {message "Already uploaded on <D
+  Mon YYYY> as <invoice no., else file name>.", doc_id, invoice_no, uploaded_at, duplicate_file
+  true}; the file is not read again (no AI cost).
+- **Manual entry** (P2-9, `POST /db/invoice-control/documents/manual`): {header: {invoice_no
+  (required, else 400 "header.invoice_no is required."), invoice_date?, lessor?, currency?,
+  lease_id?, month?, category?, doc_type? (invoice / credit_note / debit_note, else 400), refers_to?,
+  asset_ref?, total_amount?}, lines: [{description, amount (number, else 400 "Line <i>: amount
+  must be a number."), line_type?, rate_label?, month?, quantity?, quantity_unit?, rate?,
+  currency?}] (non-empty, else 400 "lines must be a non-empty list of {description, amount,
+  …}.")}. Line_Type default: Rent when rate_label is "rent", MR when a rate_label is given, else
+  Other (must be one of `INVOICE_LINE_TYPES`). Stored as "<invoice no.> (entered by hand).json",
+  Notes with "· entered by hand"; total = the header's, else Σ lines; then the same lease finding,
+  matching and review answer as an upload, plus `entered_by_hand: true`. A failed AI read now
+  answers its error + " — or enter the lines by hand (POST
+  /db/invoice-control/documents/manual)." Test: RNT-QIC-2611 rent 255,000.00 "Nov 2026" MSN 9911
+  → L-QIC, rate_label Rent, cell to_review with difference 0.0; empty header and lines → 400.
+- **Month override** (P2-10): assign accepts `month` alone (rate_label optional when the line has
+  one; Rent lines default to "Rent"). Test: RNT-QIC-2610 line 1 month "Nov 2026" → cell month
+  2026-11-01.
+- **Inbox** (P2-13, `GET /db/invoice-control/inbox`): {invoices: [invoice row + lease_candidates,
+  lease_reason, review_url "/db/invoice-control/documents/<doc_id>"], total}; the bell adds the
+  computed item {id `invoice_waiting_for_lease`, kind invoice_pending_approval, severity info,
+  reason waiting_for_lease, count n, title "Invoices waiting for a lease (n)", message "<n>
+  uploaded invoice(s) not filed to a lease yet: choose the lease to check it / them."}. Test: a
+  hand-entered invoice with an unknown asset and lessor → needs_lease, the inbox lists it, the
+  bell shows "Invoices waiting for a lease (1)".
+- **awaiting_invoice filter** (FIX_QUEUE): `GET /db/invoice-control/invoices?status=awaiting_invoice`
+  and `GET /documents?status=awaiting_invoice` → 400 "status awaiting_invoice is a board cell status
+  (a month with no invoice yet), not an invoice: open Invoice Controlling to see the awaiting
+  months."
+- **Line view** (upload, review, assign answers) adds `category` (the line's, "other" for an
+  Other line), `split_from`, `decision_note`, `checks`, `needs`.
+
 ### B5.17 Accounting close and invoice reminders (`financial/accounting_close.py`, backend 8480c71)
 Plan §6. Words: "Estimate", "Not received", "To review" (never the reserve-build-up word, §B9).
 
@@ -2592,15 +2887,27 @@ Plan §6. Words: "Estimate", "Not received", "To review" (never the reserve-buil
   the first month whose close date ≥ today (up to six months). Tests: 3 Dec and 7 Dec 2026 → Nov
   2026; 8 Dec 2026 → Dec 2026 (with the 10 Dec override → Nov 2026). `minus_working_days(7 Dec
   2026, 3)` = 2 Dec 2026.
+- **Due dates** (backend fd2fa77, `due_rules(ds, lease_params)` / `due_dates(month, category,
+  rules)`): `DUE_DEFAULTS` = rent_grace_days ← Config `Rent_Grace_Days` (5),
+  reserve_due_working_day ← `Reserve_Due_Working_Day` (10, minimum 1), claim_reminder_days ←
+  `Claim_Reminder_Days` (0); the lease's `Params` keys of the same names (numbers ≥ 0) override.
+  Rent is billed in advance: due the 1st of the month, reminded after the grace days (due + grace).
+  Reserves are billed in arrears: due (and reminded) on working day N of the next month (Saturday /
+  Sunday skipped). Claims are sent BY the airline: due (and reminded) at the claim month's end +
+  N days. Test: `due_dates("2026-11", "maintenance", …)` → 14 Dec 2026.
 - **Bell `invoice_not_received`** (per lease + category + month): for every (lease, category,
   month) with an estimate from the finance run's lines (RENT / RENT_REDUCTION → rent, MR_ACCRUAL /
-  GAP → maintenance, MR_CLAIM → claims as |amount|; |Σ| ≥ 0.005) whose month ended before today
-  and within the last `days` (90), with no Invoice_Lines row of that lease, category and month (any
-  state): `{id "invoice_not_received:<lease>:<category>:<YYYY-MM>", kind, severity warning,
-  lease_id, asset_id, due_date = month end, category, month (YYYY-MM-01), title "Invoice not
-  received: <Rent | Maintenance reserves | Maintenance claims> <Mon YYYY> · <lease>", message "No
-  <rent | maintenance reserves | maintenance claims> invoice for <Mon YYYY> (estimate <amount,
-  2 dp with separators> <currency>)."}`.
+  GAP → maintenance, MR_CLAIM → claims as |amount|; |Σ| ≥ 0.005), on or after the control start
+  (`control_from`, §B5.16), with no Invoice_Lines row of that lease, category and month (any
+  state), shown when today is after the "remind after" date and the due date lies within the last
+  `days` (90): `{id "invoice_not_received:<lease>:<category>:<YYYY-MM>", kind, severity warning,
+  lease_id, asset_id, due_date = the due date, category, month (YYYY-MM-01), reason
+  (invoice_not_received | claim_not_sent), title, message}`. Rent / maintenance: title "Invoice not
+  received: <Rent | Maintenance reserves> <Mon YYYY> · <lease>", message "No <rent | maintenance
+  reserves> invoice for <Mon YYYY> (estimate <amount, 2 dp with separators> <currency>; due <D Mon
+  YYYY>)." Claims: title "Claim not sent: Maintenance claims <Mon YYYY> · <lease>", message "No
+  claim sent to the lessor for <Mon YYYY> (estimate <amount> <currency>)." Before fd2fa77 the item
+  came once the month had ended, due_date = month end, and the message had no "due" part.
 - **Bell `month_close_due`**: from `Close_Reminder_Working_Days` (default 3) working days before
   the close date of the month closing next up to the close date (inclusive), when that month has
   any not-received item or any document with a pending line needing a decision: `{id
@@ -2610,11 +2917,18 @@ Plan §6. Words: "Estimate", "Not received", "To review" (never the reserve-buil
   the day has no leading zero (`cd.day`, "7 Dec 2026") and the noun follows the number: "invoice"
   when n = 1, else "invoices" (also for 0); before it the text read "<n> invoice(s) …" with
   "07 Dec 2026".
-- Tests (I1, today 3 Dec 2026, INV-0001 lines in Oct): not received = maintenance Sep, maintenance
-  Nov, rent Sep, rent Nov (Oct received); rent Nov: title "Invoice not received: Rent Nov 2026 ·
-  L-INV", due 2026-11-30, asset TS-INV, message "No rent invoice for Nov 2026 (estimate 300,000.00
-  USD)."; close: "Month close Nov 2026 on 7 Dec 2026: 2 invoices not received", not_received 2,
-  to_review 0; none on 1 Dec or 8 Dec; December never "not received" before it ends; pending Nov
+- Tests (I1, today 3 Dec 2026, INV-0001 lines in Oct; since fd2fa77 control starts at Oct, the
+  first invoiced month): not received = rent Nov only (Sep never reminded; Nov reserves due 14
+  Dec; Dec rent still in its grace); rent Nov: title "Invoice not received: Rent Nov 2026 ·
+  L-INV", due 2026-11-01, asset TS-INV, message "No rent invoice for Nov 2026 (estimate 300,000.00
+  USD; due 1 Nov 2026)."; on 15 Dec 2026: maintenance Nov, rent Nov, rent Dec. L-QIC
+  (`test_due_dates_and_control_from`, Control_From 2026-10, lease Params rent_grace_days 2) on 4 Dec
+  2026: maintenance Oct, rent Oct, Nov, Dec (Dec rent: 1 Dec + 2 days), not Dec rent on 3 Dec;
+  maintenance Nov not on 14 Dec, shown on 15 Dec; with Control_From 2026-01 on 10 Jun 2026 one
+  claims item "Claim not sent: Maintenance claims May 2026 · L-QIC", reason claim_not_sent. Before
+  fd2fa77 the I1 list was maintenance Sep / Nov, rent Sep / Nov with due 2026-11-30. Close: "Month close Nov 2026 on 7 Dec 2026: 2 invoices not received", not_received 2,
+  to_review 0; none on 1 Dec or 8 Dec; reserves of a month not ended never "not received" (rent,
+  billed in advance, is after its grace: on 15 Dec only rent Dec of December); pending Nov
   lines → not_received 0, to_review 1, title "Month close Nov 2026 on 7 Dec 2026: 0 invoices not
   received", message "0 invoices not received; 1 invoice to review.". The Notifications page
   shows its own one-line text for this kind instead of the title (§B7.2).
@@ -2625,35 +2939,60 @@ Plan §6. Words: "Estimate", "Not received", "To review" (never the reserve-buil
   {month 2026-11-01, close_date 2026-12-07, not_received 2 (L-INV rent + maintenance reserves),
   to_review 0}; `invoice_not_received:L-INV:rent:2026-11` with category rent and `stored` false;
   dismissing it hides it; after a November rent invoice is uploaded it is no longer computed and
-  an `invoice_pending_approval` notice shows instead.
+  an `invoice_pending_approval` notice shows instead. Since fd2fa77 the list also passes
+  `_ic_filter` (one notice per invoice, §B5.16) and ends with the inbox item
+  `invoice_waiting_for_lease` when invoices wait for a lease; `reason` and `count` are kept as
+  extra keys.
 - **Estimates for close** (`close_estimates(ds, proj, month, invoice_lines, docs)`): for every
   leased lease in force in the month and each category, the grid cells of that month (§B5.16)
   except approved ones and empty ones: `{lease_id, asset_id, serial (the column's, else Asset_ID),
-  category, rate_label, quantity, quantity_unit, rate, estimate, currency, status (not_received |
-  to_review | approved_with_difference; awaiting / none / rejected → not_received), invoiced,
-  difference (null when not_received), doc_ids, note}`; note (basis) = "claim worked out for the
-  shop visit <visit id>" (claims; backend 7f1f4e0, before it "computed claim of the shop visit
-  <visit id>"), "rent schedule" (rent), "monthly rate <rate>[ × <q>]" (MONTH),
+  category, direction (to_pay for rent and reserves, to_receive for claims; since fd2fa77),
+  rate_label, quantity, quantity_unit, rate, estimate, currency, status (not_received | to_review |
+  approved_with_difference; awaiting / none / rejected → not_received), invoiced, difference (null
+  when not_received), doc_ids, note}` (`CLOSE_KEYS` in that order); note (basis) of a claim =
+  "<event ids joined "/" (else the column's event)> visit <serial, else unit id>, <D Mon> – <D Mon
+  YYYY of the return, else the start>" (since fd2fa77, e.g. "PRSV visit QE202, 10 Mar – 9 May
+  2026"; "claim of the shop visit" when the visit is unknown; 7f1f4e0 – fd2fa77 "claim worked out
+  for the shop visit <visit id>", before it "computed claim of the shop visit <visit id>"), "rent
+  schedule" (rent), "monthly rate <rate>[ × <q>]" (MONTH),
   "<q 1 dp> <unit> × <rate 2 dp>" (else), "estimate" (no quantity / rate), + "; invoice rejected"
-  for a rejected cell. Totals per currency = Σ estimate. Response `{month, close_date, lines,
-  totals: [{currency, estimate}]}`.
+  for a rejected cell. Since fd2fa77 approved-with-difference items are already booked: they
+  leave `lines` and go to `approved_with_difference` (each + `amount_to_book` 0.0), never in the
+  totals. Totals per (currency, direction) = Σ estimate, never summed across directions, sorted by
+  currency then To pay before To receive. Response `{month, close_date, lines, totals: [{currency,
+  direction, label "To pay" | "To receive", estimate}], approved_with_difference,
+  difference_totals: [{currency, direction, label, difference (Σ)}]}` (before fd2fa77 `totals:
+  [{currency, estimate}]` and approved-with-difference rows inside `lines`).
 - **Export**: columns Lease, Asset, Serial, Category ("Rent" / "Maintenance reserves" /
-  "Maintenance claims"), Line, Quantity, Unit, Rate, Estimate, Currency, Status ("Not received" /
-  "To review" / "Approved with difference"), Invoiced, Difference, Basis. CSV = that table; xlsx
-  sheets "Estimates for close" (the table) and "Summary" (Month, Close date, then "Total
-  <currency>" rows with the estimate in the Close date column). File name
+  "Maintenance claims"), Direction ("To pay" / "To receive"; since fd2fa77), Line, Quantity, Unit,
+  Rate, Estimate, Currency, Status ("Not received" / "To review" / "Approved with difference"),
+  Invoiced, Difference, Basis. CSV = the lines to book, then the approved-with-difference lines
+  (Status tells them apart); xlsx sheets "Estimates for close" (the lines), "Approved with
+  difference" (since fd2fa77) and "Summary" (Month, Close date, then "<To pay | To receive>
+  <currency>" rows with the estimate in the Close date column and "Difference <to pay | to
+  receive> <currency>" rows; before fd2fa77 "Total <currency>"). File name
   `estimates_for_close_<YYYY-MM>.csv / .xlsx`.
 - Tests (`test_estimates_for_close`, I1 with lines 1 and 5 approved): Oct 2026, close 2026-11-06;
-  lines Rent, LLP ESN 900111, PRSV ESN 900111, PRSV ESN 900222, APU S/N 7001 (6Y approved, left
-  out); PRSV ESN 900111 approved_with_difference 31,200.00 / 30,000.00 / −1,200.00; PRSV ESN
+  lines Rent, LLP ESN 900111, PRSV ESN 900222, APU S/N 7001 (6Y approved, left out); PRSV ESN
+  900111 in `approved_with_difference` 31,200.00 / 30,000.00 / −1,200.00, amount_to_book 0.0;
+  difference_totals [{USD, to_pay, "To pay", −1,200.00}]; totals [{USD, to_pay, "To pay", Σ lines}];
+  PRSV ESN
   900222 to_review, 290.0 FH × 104.0, serial 900222, note "290.0 FH × 104.00"; Rent note "rent
   schedule", difference 2,000.00. Nov 2026: six lines, all not_received; 6Y 12,480.00 note
   "monthly rate 12,480.00"; total USD 392,880.00 (rent 300,000 + 6Y 12,480 + LLP 150 FC × 60 +
-  PRSV 2 × 300 FH × 104 + APU 300 h × 30, the aircraft's hours). The CSV header is exactly
-  "Lease,Asset,Serial,Category,Line,Quantity,Unit,Rate,Estimate,Currency,Status,Invoiced,Difference,Basis".
-  Claims (`test_estimates_for_close_include_claims`, Aug 2026): one claims line PRSV ESN 900111,
-  estimate = |the visit's claim|, not_received, note "claim worked out for the shop visit
-  900111|2026-06-10".
+  PRSV 2 × 300 FH × 104 + APU 300 h × 30, the aircraft's hours) as {USD, to_pay, "To pay"}. The
+  CSV header is exactly
+  "Lease,Asset,Serial,Category,Direction,Line,Quantity,Unit,Rate,Estimate,Currency,Status,Invoiced,Difference,Basis";
+  the xlsx has the sheets "Estimates for close", "Approved with difference", "Summary" with "To
+  pay USD". Claims (`test_estimates_for_close_include_claims`, Aug 2026): one claims line PRSV ESN
+  900111, estimate = |the visit's claim|, not_received, direction to_receive, note "PRSV visit
+  900111, 10 Jun – 9 Aug 2026"; totals directions [to_pay, to_receive]. L-QIC
+  (`test_close_estimates_split_to_pay_and_to_receive`, May 2026): To receive USD 1,036,256.00,
+  claim note "PRSV visit QE202, 10 Mar – 9 May 2026", Summary has "To pay USD" and "To receive
+  USD"; (`test_approved_with_difference_is_out_of_the_close_total`, Oct 2026, INV-QIC-2610 line 1
+  33,550.00 approved against 34,556.50) → PRSV ESN QE201 out of `lines`, in
+  approved_with_difference (34,556.50 / 33,550.00 / −1,006.50 / 0.0), difference_totals [{USD,
+  to_pay, "To pay", −1,006.50}].
 - **Screen:** Lease Manager → Invoice Controlling → "Estimates for close" (frontend 30c95bc,
   §B7.8).
 
@@ -2713,7 +3052,7 @@ has an in-memory session bucket.
 | POST | /db/rates/{lease}/event | Edit a rate in place: editable columns + Params keys reimbursement, event_cost, event_cost_escalation_pct, event_cost_date, lessor_contribution, lessor_contribution_escalated, ratio_lookup, initial_ratio, running_rate, running_rate_date, llp_source, llp_reserve, stub_pct, llp_escalation |
 | POST | /db/rates/{lease}/setting {mode monthly \| annual_reconciliation} | Rate adjustment |
 | POST | /db/rates/{lease}/escalation {year, pct, onward} | One year's or "from year on" escalation; pct null removes it |
-| DELETE | /db/rates/{lease}/event?event_id&unit_id | Delete a rate: its Lease_Events rows (all periods) and Rate_History rows; 404 if none |
+| DELETE | /db/rates/{lease}/event?event_id&unit_id | Delete a rate: its Lease_Events rows (all periods) and Rate_History rows; 404 "No such rate." if none (ids compared as stored, untrimmed). Since frontend 1077b95 the app sends `&drop_tables=true` and reads `removed.rate_tables`; the backend has no such parameter and answers no `removed`, so the frontend removes the unused rate tables itself (§B7.5) |
 | POST | /db/rate-table | Save a whole rate table + the Lease_Events / Rate_History row that uses it, in one change |
 | POST | /db/leases/{lease}/rename {new_id} | Rename a Lease_ID everywhere (sheets, table IDs `<id>-…`, documents) |
 | POST | /db/leases/{lease}/rent-steps?reload=true, body `{date, rent, currency?, esc_pct?, esc_date?, esc_freq?, reason = "Amendment", notes?}` | The rent changes from a date: split the Lease_Periods period containing it (first day = update that period), renumber, shift later Period_No of Lease_Events / Rate_History, copy the split period's Lease_Events rows to the new part; a lease with no rent writes the Fleet record's rent into Period 1 (§B5.8.1). 404 unknown lease; 400 bad date, negative rent, no delivery / redelivery dates, date outside the lease |
@@ -2724,19 +3063,22 @@ has an in-memory session bucket.
 | POST | /db/movements/read, /db/movements/save | Installations file for provisions |
 | POST | /contracts/read (file, amendment, lease_id), /contracts/apply | Claude reads a contract → proposal → apply; the file is kept |
 | POST/GET/DELETE | /documents, /documents/{id}/file, /documents/{id}, /documents/{id}/extract, /documents/{id}/lines, /approval-preview, /approve, /reject | Documents and invoice workflow (Part A §7.1). Since backend 8480c71 `POST /documents/{id}/lines` (`save_invoice_lines`) refuses with 409 "Lines of this invoice are already approved." once any line is approved |
-| GET | /documents?kind&invoice_no&doc_type&category&from&to&status | Every document (database + this session). Filters (8480c71, plan §8, for the Documents Contracts / Invoices tabs): `kind` Contract / Invoice / Statement / Other (any case; else 400 "kind must be Contract, Invoice, Statement, Other."); `invoice_no` (contains); `doc_type` invoice / credit_note / debit_note (else 400 "doc_type must be invoice, credit_note or debit_note."); `category` rent / maintenance / claims; `from` / `to` YYYY-MM (the invoice's months overlap); `status` board or stored status (an invalid category / from / to / status → 400 "Invalid <key>: <value>."). Invoices carry `doc_type`, `doc_type_label`, `refers_to`, `categories`, `month_from`, `month_to`, `board_status`. No filter → the full list (invoices enriched). Test `test_documents_filters`: a contract, INV-0001 (maintenance, Oct), INV-0002 (rent, Nov, approved with difference), CN-0003 (credit note refers INV-0001) → kind=Contract → [contract]; kind=invoice → the three; invoice_no=CN → [CN-0003]; doc_type=credit_note → [CN-0003]; category=rent → [INV-0002]; from=2026-11&to=2026-12 → [INV-0002]; to=2026-10 → [INV-0001, CN-0003]; status=to_review → [INV-0001, CN-0003]; kind=Fax, doc_type=receipt, category=fuel, from=2026-13, status=lost → 400 |
+| GET | /documents?kind&invoice_no&doc_type&category&from&to&status | Every document (database + this session). Filters (8480c71, plan §8, for the Documents Contracts / Invoices tabs): `kind` Contract / Invoice / Statement / Other (any case; else 400 "kind must be Contract, Invoice, Statement, Other."); `invoice_no` (contains); `doc_type` invoice / credit_note / debit_note (else 400 "doc_type must be invoice, credit_note or debit_note."); `category` rent / maintenance / claims; `from` / `to` YYYY-MM (the invoice's months overlap); `status` board or stored status (an invalid category / from / to / status → 400 "Invalid <key>: <value>."). Invoices carry `doc_type`, `doc_type_label`, `refers_to`, `categories`, `month_from`, `month_to`, `board_status`. No filter → the full list (invoices enriched). Test `test_documents_filters`: a contract, INV-0001 (maintenance, Oct), INV-0002 (rent, Nov, approved with difference), CN-0003 (credit note refers INV-0001) → kind=Contract → [contract]; kind=invoice → the three; invoice_no=CN → [CN-0003]; doc_type=credit_note → [CN-0003]; category=rent → [INV-0002]; from=2026-11&to=2026-12 → [INV-0002]; to=2026-10 → [INV-0001, CN-0003]; status=to_review → [INV-0001, CN-0003]; kind=Fax, doc_type=receipt, category=fuel, from=2026-13, status=lost → 400. Since backend fd2fa77 `status=awaiting_invoice` → 400 "status awaiting_invoice is a board cell status (a month with no invoice yet), not an invoice: open Invoice Controlling to see the awaiting months." |
 | GET/POST | /notifications?today&days&include_dismissed, /notifications/{id}/read, /notifications/{id}/dismiss | Notifications: stored + computed (Track A) + since 8480c71 the Invoice Controlling reminders `invoice_not_received` / `month_close_due` (§B5.17), which keep the keys category, month, close_date, not_received, to_review and are de-duplicated by `id` (other kinds by kind + lease + asset + due date) |
-| GET | /db/invoice-control/{lease_id}?category&from&to | Invoice Controlling grid of one lease (8480c71, §B5.16): `{lease_id, category, idle, asset_id, currency, status_month, threshold, columns, rows: [{month, cells: {rate_label: cell}, totals}], other_lines, documents, issues}`. `category` rent / maintenance (default) / claims (else 400 "category must be rent, maintenance or claims."); `from` / `to` YYYY-MM (else 400 "from must be YYYY-MM." / "to …"); unknown lease 404 "Lease <id> not found."; no finance sheets → `idle` true. Reads the database's Invoice_Lines, else the opened workbook's |
-| POST | /db/invoice-control/upload (form: file, lease_id?, month?, category?) | Upload an invoice from anywhere: Claude reads it with the rate candidates of every lease (or of the given lease) and detects lessor, asset, month(s), category, document type; the lease is found from the asset + month (§B5.16); the lines are matched and saved pending. → `{doc_id, status, category, month, file_name, model, warnings, invoice_no, invoice_date, lessor, currency, total_amount, lease_id, asset_id, doc_type, refers_to, needs_lease, lease_candidates, lease_reason, detected {lessor, asset_ref, lease_id, category, doc_type, refers_to_invoice_no}, lines, cells}`; each line = the line view (`doc_id, invoice_no, line_no, status, amount, description, line_type, month, quantity, quantity_unit, rate, currency, rate_label, event_id, unit_id, assigned, confidence, match_note, notes`) + `doc_type, role, role_note, cell {category, month, rate_label} or null, matched`; `cells` = the grid cells the lines land in (with category, month, rate_label). Not sure of the lease → `needs_lease` true with `lease_candidates`. Errors: 400 empty file / bad month / category, 413 "File too large (max 25 MB).", 409 "no database: Invoice Controlling saves invoices in the database — save or open it first.", 415 "Only PDF (or PNG/JPEG) invoices can be read.", 503 without the AI key / 502 reading failed (the document is not kept) |
+| GET | /db/invoice-control/{lease_id}?category&from&to | Invoice Controlling grid of one lease (8480c71, §B5.16): `{lease_id, category, idle, asset_id, currency, status_month, control_from, threshold, columns, rows: [{month, cells: {rate_label: cell}, totals, before_control}], other_lines, documents, issues}` (`control_from` / `before_control` since fd2fa77). `category` rent / maintenance (default) / claims (else 400 "category must be rent, maintenance or claims."); `from` / `to` any month `parse_month` reads (since fd2fa77; else 400 "from: '<v>' is not a month — use YYYY-MM (e.g. 2026-10); also accepted: Oct 2026, October 2026, 10/2026, Oct-26."); unknown lease 404 "Lease <id> not found."; no finance sheets → `idle` true. Reads the database's Invoice_Lines, else the opened workbook's |
+| POST | /db/invoice-control/upload (form: file, lease_id?, month?, category?) | Upload an invoice from anywhere: Claude reads it with the rate candidates of every lease (or of the given lease) and detects lessor, asset, month(s), category, document type; the lease is found from the asset + month (§B5.16); the lines are matched and saved pending. → `{doc_id, status, category, month, file_name, model, warnings, invoice_no, invoice_date, lessor, currency, total_amount, lease_id, asset_id, doc_type, refers_to, needs_lease, lease_candidates, lease_reason, detected {lessor, asset_ref, lease_id, category, doc_type, refers_to_invoice_no}, lines, cells}`; each line = the line view (`doc_id, invoice_no, line_no, status, amount, description, line_type, month, quantity, quantity_unit, rate, currency, rate_label, event_id, unit_id, assigned, confidence, match_note, notes`) + `doc_type, role, role_note, cell {category, month, rate_label} or null, matched`; `cells` = the grid cells the lines land in (with category, month, rate_label). Not sure of the lease → `needs_lease` true with `lease_candidates`. Errors: 400 empty file / bad month / category, 413 "File too large (max 25 MB).", 409 "no database: Invoice Controlling saves invoices in the database — save or open it first.", 415 "Only PDF (or PNG/JPEG) invoices can be read.", 503 without the AI key / 502 reading failed (the document is not kept). Since backend fd2fa77: the same bytes again → 409 `{message "Already uploaded on <D Mon YYYY> as <invoice no.>.", doc_id, invoice_no, uploaded_at, duplicate_file: true}` (not read again); a read failure's text ends " — or enter the lines by hand (POST /db/invoice-control/documents/manual)."; a note referring to a known invoice takes its lease (`lease_reason` "refers to invoice <no.>"); the line view adds `category, split_from, decision_note, checks, needs`; claims cells carry `claim_check` (§B5.16 "Review fixes") |
 | POST | /db/invoice-control/{lease_id}/upload (form: file, category = maintenance, month?) | The same with the lease given (409 when the lease has no rates or rent) |
 | POST | /db/invoice-control/documents/{doc_id}/lease {lease_id, month?, category?} | The user picks the lease of an uploaded invoice: its lines are matched to that lease's rates (no new AI call); 400 without lease_id; 409 when a line is already approved or the lease has no rates / rent. → as the upload, `lease_reason` "lease chosen" |
 | GET | /db/invoice-control/documents/{doc_id} | Review of one invoice: `{document (+ board_status), file_url "/db/invoice-control/documents/<id>/file", lease_id, asset_id, category, needs_lease, lease_candidates, lines, cells}` (409 without a database) |
 | GET | /db/invoice-control/documents/{doc_id}/file | The stored file, inline (`Content-Disposition: inline; filename="…"`); another user gets 404 |
-| POST | /db/invoice-control/{lease_id}/assign {doc_id, line_no, rate_label, month?} | Assign one line to a rate or "Rent" and a month → `{doc_id, status, line, cells}`. 400 when a field is missing, the lease has no such rate ("Lease <id> has no rate '<label>'.") or no month is known ("month is required (YYYY-MM): the line has none."); 404 line / invoice not on the lease; 409 approved line |
-| POST | /db/invoice-control/{lease_id}/decide?reload=true {doc_id, line_nos: [..] \| "all", decision: approve \| reject \| approve_additional \| reject_duplicate, reason?} | Decide lines (§B5.16) → `{doc_id, decision, status, line_nos, lines, replaced: [{doc_id, line_no}], ledger, balances, cells}`; approved MR lines posted to MR_Ledger; then the session reloads (`_after_edit`) |
-| GET | /db/invoice-control/invoices?category&lease_id&asset&lessor&from&to&status&min_amount&max_amount&invoice_no&text&doc_type | Find invoices across leases, newest first → `{invoices, total, filters}` (row keys §B5.16); an invalid value → 400 "invalid filter value: <keys>." |
+| POST | /db/invoice-control/{lease_id}/assign {doc_id, line_no, rate_label?, month?, confirm?} | Assign one line to a rate or "Rent" and a month → `{doc_id, status, line, cells, checks, needs_confirmation}` (`checks` / `needs_confirmation` since fd2fa77). Since fd2fa77 `rate_label` may be left out to change only the month (the line keeps its rate; a Rent line → "Rent"; none → 400 "rate_label is required: the line has no rate yet."); an other charge → 422 "Line <n> is an other charge ('<description>'): interest, fees and taxes never count as rent or maintenance reserves — leave it as other or reject it."; `confirm: true` confirms the confirm-type checks at once. 400 when doc_id / line_no is missing ("doc_id and line_no are required."), the lease has no such rate ("Lease <id> has no rate '<label>'.") or no month is known ("month is required (YYYY-MM): the line has none."); 404 line / invoice not on the lease; 409 approved line |
+| POST | /db/invoice-control/{lease_id}/decide?reload=true {doc_id, line_nos: [..] \| "all", decision: approve \| approve_over_limit \| approve_additional \| reject \| reject_duplicate \| reopen, reason?, confirm?} | Decide lines (§B5.16) → `{doc_id, decision, status, skipped, line_nos, lines, replaced: [{doc_id, line_no}], ledger, balances, cells}`; approved MR lines posted to MR_Ledger; then the session reloads (`_after_edit`). Since fd2fa77: lines with open checks are held (named line → 409 `{message, line_no, checks}`; "all" → listed in `skipped`, 409 when nothing else is left); approve_over_limit needs a reason (400 "A reason is required to approve over the limit."); reopen needs a reason and takes the postings back; `balances[]` carry `before`, `after`, `change`, `source` ("cash flow" / "ledger") |
+| POST | /db/invoice-control/{lease_id}/split {doc_id, line_no, parts: [{rate_label, amount, quantity?, month?}]} | Since fd2fa77: split one pending line across rates (§B5.16) → `{doc_id, status, split_from, lines, cells}`. 400 "doc_id, line_no and at least two parts are required." / "each part must be {rate_label, amount, quantity?}." / "Part <i>: lease <id> has no rate '<label>'." / "Part <i>: amount must be a number." / "Part <i>: quantity must be a number." / "Part <i>: month is required (the line has none)." / "Line <n> has no amount to split." / "The parts add up to <sum>; the line is <amount>."; 404 "Line <n> not found on this invoice."; 409 no rates / rent, or the line is approved |
+| POST | /db/invoice-control/documents/manual {header, lines} | Since fd2fa77: enter an invoice by hand (§B5.16) → the upload answer + `entered_by_hand: true`. 400 on a missing invoice_no, empty lines, bad doc_type, line_type, amount or month; 409 when the given lease has no rates or rent |
+| GET | /db/invoice-control/inbox | Since fd2fa77: invoices waiting for a lease → `{invoices: [invoice row + lease_candidates, lease_reason, review_url], total}`; without a database `{invoices: [], total: 0}`. Pick the lease with `POST …/documents/{doc_id}/lease` |
+| GET | /db/invoice-control/invoices?category&lease_id&asset&lessor&from&to&status&min_amount&max_amount&invoice_no&text&doc_type | Find invoices across leases, newest first → `{invoices, total, filters}` (row keys §B5.16); an invalid value → 400 "invalid filter value: <keys>."; since fd2fa77 `status=awaiting_invoice` → 400 (the text of `GET /documents`) |
 | POST | /db/invoice-control/search/parse {text} | A description → `{filters, model}` (the keys of the route above, validated; never a query); 400 "text is required."; 503 without the AI key |
-| GET | /db/invoice-control/close-estimates?month&format&today | "Estimates for close" across leases → `{month, close_date, lines, totals}` (§B5.17); `month` default = the month closing next from `today` (default the server date; bad → 400 "today must be YYYY-MM-DD."); `format` xlsx / csv → attachment `estimates_for_close_<YYYY-MM>`; else 400 "format must be xlsx or csv." |
+| GET | /db/invoice-control/close-estimates?month&format&today | "Estimates for close" across leases → `{month, close_date, lines, totals, approved_with_difference, difference_totals}` (§B5.17; the last two and `direction` since fd2fa77); `month` default = the month closing next from `today` (default the server date; bad → 400 "today must be YYYY-MM-DD."); `format` xlsx / csv → attachment `estimates_for_close_<YYYY-MM>`; else 400 "format must be xlsx or csv." |
 | POST | /claims/read | Claude reads a claim invoice |
 | GET/POST | /db/utilisation/template, /read (file, sheet), /save {rows, update_status} | Utilisation upload |
 | GET/POST | /db/derate/template, /read, /save | Derate upload |
@@ -2830,8 +3172,11 @@ has an in-memory session bucket.
     <Mon YYYY> on <DD Mon YYYY of close_date, else due_date>: <not_received or 0> not received,
     <to_review or 0> to review"; every other kind its `title`. The backend `message` stays as
     the grey second line. Tests: "Invoice not received: L-T1 Maintenance reserves Oct 2026",
-    "Invoice not received: L-T1 Rent Oct 2026", "Month close Nov 2026 on 07 Dec 2026: 4 not
-    received, 2 to review".
+    "Invoice not received: L-T1 Rent Oct 2026", "Month close Nov 2026 on 7 Dec 2026: 4 not
+    received, 2 to review" (since frontend 1077b95 the day has no leading zero; before it "07 Dec
+    2026"). At frontend 1077b95 a backend "Claim not sent" item (`invoice_not_received` with reason
+    claim_not_sent, §B5.17) is still shown as "Invoice not received: …", and the inbox item
+    `invoice_waiting_for_lease` (no doc_id) opens `/documents`.
   - "Open" (`notificationTarget`): `invoice_pending_approval` with a doc_id →
     `/data-editor?tab=invoices&review=<doc_id>[&asset=<asset_id>][&lease=<lease_id>]` (the review
     drawer of §B7.8), without one → `/documents`; `invoice_not_received` →
@@ -3092,8 +3437,16 @@ table, Rent schedule, Maintenance compensation).
   - **Fields** (label → control): "Position" (select above; changing it clears New unit); "New
     unit" (text input, aria-label "New unit", placeholder "Serial", with a suggestions list);
     "Date" (date input, aria-label "Replacement date"); "Notes" (text input, aria-label
-    "Replacement notes"); buttons "Save" (spinner while saving; disabled while there is a
-    problem or a save runs) and ghost "Cancel".
+    "Replacement notes"); since frontend 1077b95 "TSN at install" and "CSN at install" (text
+    inputs, `inputMode="decimal"`, right-aligned, aria-labels the same, blank allowed); buttons
+    "Save" (spinner while saving; disabled while there is a problem or a save runs) and ghost
+    "Cancel".
+  - **Opened for a position** (1077b95, prop `initialPos`): the on-wing card's "Replace" opens the
+    form on that position (LHENG / RHENG / APU); when the asset has no such position, the first
+    one.
+  - **TSN / CSN typed** (`parseLife`): spaces removed; "," before exactly three digits is a
+    thousands separator, another "," is the decimal point ("45,210.5" and "45 210,5" → 45210.5,
+    "1,5" → 1.5); blank → null; not a number → NaN.
   - **Suggestions** (datalist): Components rows whose `Unit_Kind` (upper case) contains "APU"
     for the APU position, else contains "ENG"; their `Component_ID`, without the unit now at
     that position and, once the date is a full `YYYY-MM-DD`, without any unit fitted elsewhere
@@ -3106,13 +3459,15 @@ table, Rent schedule, Maintenance compensation).
     3. date not `YYYY-MM-DD` → "Pick the date"
     4. same serial as now (case-insensitive) → "<serial> is already fitted there"
     5. date on or before the current row's Installed_Date (when it has one) → "Date must be after
-       <serial> was installed (<dd Mon yyyy>)"
+       <serial> was installed (<D Mon YYYY>)"
     6. clash → "<serial> is on <tail, or "another aircraft"> (<LHENG|RHENG|APU>) on that date"
        (the bracket is left out when the clash row has no Position).
+    7. (1077b95) a typed TSN or CSN that is not a number ≥ 0 → "TSN / CSN must be numbers"
     The message shows in amber (`role="alert"`) once New unit or Date is filled.
-  - **Lines under the form:** when valid, "<old serial> off <dd Mon yyyy of date − 1> · <new
-    serial> on <dd Mon yyyy>" (the first part only when there is a row to close); when the date is
-    after today, "Fleet shows the new unit from <dd Mon yyyy>". Dates `en-GB` (e.g. "01 Mar 2027").
+  - **Lines under the form:** when valid, "<old serial> off <D Mon YYYY of date − 1> · <new
+    serial> on <D Mon YYYY>" (the first part only when there is a row to close); when the date is
+    after today, "Fleet shows the new unit from <D Mon YYYY>". Dates by `dayLabel` since frontend
+    1077b95 (e.g. "1 Mar 2027"; before it `en-GB` "01 Mar 2027").
   - **Save, in this order:**
     1. When the current position has an open row: `dbUpdateRow({sheet: "Unit_Movements", key:
        {Unit_ID, Installed_Date}, row: {…the row without "_" columns, Unit_ID, Tail, Installed_Date,
@@ -3120,7 +3475,8 @@ table, Rent schedule, Maintenance compensation).
        2027-02-28).
     2. `dbAddRow({sheet: "Unit_Movements", row: {Unit_ID: new serial (trimmed), Tail, Position:
        the current row's Position, else "LH" / "RH" / "APU", Installed_Date: date, Removed_Date:
-       null, Notes: notes trimmed or null}})`.
+       null, Installed_TSN, Installed_CSN (typed values, null when blank; since 1077b95), Notes:
+       notes trimmed or null}})`.
     3. Only when date ≤ today (ISO, UTC): `dbUpdateRow({sheet: "Fleet", key: {Tail}, row: {Tail,
        <LHENG_ESN|RHENG_ESN|APU_SN>: new serial}})`. A later date leaves Fleet unchanged (the
        "Fleet shows the new unit from …" note).
@@ -3131,6 +3487,24 @@ table, Rent schedule, Maintenance compensation).
   - Heading "Rent schedule" with ⓘ: "Each line is the rent from one date to another. A change
     from a date (amendment, step-up, reduced rent until a date) adds a line and keeps the older
     rent for history and past invoices. Example: 200,000 until 28 Feb 2027, then 180,000."
+  - **"Rent charged from"** (frontend 1077b95; alignment round item 4): a line above the table
+    "Rent charged from <D Mon YYYY>" (bold, `data-testid="rent-charged-from"`) with a pencil
+    button (aria-label "Edit rent charged from"). The date = the first rent row's start (Period
+    1's Period_Start; with no Lease_Periods rows the lease's Delivery_Date). Editing shows a date
+    input (aria-label "Rent charged from"), "Save" (spinner; disabled while there is a problem or
+    a save runs) and ghost "Cancel"; problems (`chargedFromProblem`, amber, `role="alert"`): not
+    `YYYY-MM-DD` → "Pick a date"; after the first period's end → "Must be on or before <D Mon
+    YYYY> (end of the first rent period)". Save: when the lease has Lease_Periods rows,
+    `dbUpdateRow({sheet: "Lease_Periods", key: {Lease_ID, Period_No: the lowest}, row: {Lease_ID,
+    Period_No, Period_Start: date}})`; else `dbAddRow` of Period 1 from the lease header
+    (`firstPeriodRow`: Period_No 1, Period_Start date, Period_End = Redelivery_Date (else the
+    row's end, else null), Monthly_Rent = the shown rent (Fleet fallback included), Currency,
+    Rent_Escalation_Pct, Rent_Escalation_Date, Escalation_Frequency of the lease, Reason
+    "Original"). Then every query is refreshed, toast "Rent start saved"; errors show the report
+    messages joined " · " (else "Not saved"). Below it the plain line "Nothing is charged before
+    this date. Later changes: 'Rent changes from a date'." The forecast's RENT lines start at
+    Period 1's Period_Start (§B3.4); the rule "nothing before each rate's Rate_Start_Date" of the
+    same alignment item is backend work in progress (§B12).
   - Rows (`useRentPeriods(lease, fleetRow)`): the lease's Lease_Periods sorted by Period_No; with
     none, one row from the Leases header (Delivery_Date → Redelivery_Date, Monthly_Rent, Currency,
     Reason "Lease").
@@ -3142,7 +3516,8 @@ table, Rent schedule, Maintenance compensation).
     (§B5.8.1).
   - A blank or non-numeric rent (header or Lease_Periods row) is null and shows "—", never $0
     (`amt`).
-  - Columns: From, Until (`en-GB` "01 Mar 2027", "—" when blank), Monthly rent (right-aligned,
+  - Columns: From, Until (`dayOrDash` since frontend 1077b95, "1 Mar 2027"; before it `en-GB` "01
+    Mar 2027"; "—" when blank), Monthly rent (right-aligned,
     `en-US` currency, no decimals; currency = the row's, else the lease's, else USD), Escalation
     ("<pct>% <frequency in lower case>", frequency blank = annual; "None" when the % is 0 / blank),
     Reason ("—" when blank), Notes (truncated, full text on hover; "—" when blank).
@@ -3186,8 +3561,30 @@ table, Rent schedule, Maintenance compensation).
   - Reimbursement, Lessor contribution, Running now.
 - **Applies-to text:** "each engine: LH … · RH …", or "not used — every engine has a separate X
   rate". A combined rate shows "covers …".
-- **Delete:** inline confirm "Delete this rate?". It deletes every period of the rate and its
-  applied rates.
+- **Delete** (since frontend 1077b95; alignment round item 7): the bin button (title and
+  aria-label "Delete this rate") opens a confirm row under the card (`DeleteRateConfirm`,
+  `role="alertdialog"`, aria-label "Delete this rate", light red background):
+  - "Delete <Event_ID>[ · <Unit_ID>]? Removed:" then a list: "Rate[ (<n> lease periods)]" (n =
+    the Lease_Events rows when more than one); "Rate history (<n>): <rate as money, else the
+    Rate_Table_ID, else "table"> from <D Mon YYYY>" joined " · " (when there is history); one
+    "Rate table <id> (<rows> rows)" per rate table only this rate uses; "Kept (used by another
+    rate): <ids>" (grey) for tables another rate uses. Buttons "Delete" (red, spinner) and ghost
+    "Cancel".
+  - Plan (`rateDeletePlan`): rows of Lease_Events and Rate_History with the same Lease_ID,
+    Event_ID and Unit_ID (compared trimmed); their Rate_Table_IDs; a table is removed only when no
+    other Lease_Events / Rate_History row uses it and it has rows.
+  - Delete (`deleteRate`): `DELETE /db/rates/{lease}/event?event_id&unit_id&drop_tables=true`; when
+    that answers 404 (stored ids differ from the trimmed ones shown) the history and the rate rows
+    are removed one by one by their stored keys (`_key`, else Lease_Events (Lease_ID, Event_ID,
+    Unit_ID, Period_No) / Rate_History (Lease_ID, Event_ID, Unit_ID, Effective_From)); then each
+    planned rate table row not reported as removed (`DELETE /db/table/Rate_Tables/row`, key
+    Rate_Table_ID, Ratio, Derate; a 404 there is ignored). Every row delete but the last sends
+    `?reload=false` (one forecast reload at the end). A result with `ok: false` throws its
+    messages (else "Not deleted"), shown as an error.
+  - Card keys are unique (`cardKey`: "<event>|<unit>", repeats "#1", "#2" …), because a rate can
+    have one card per lease period and a repeated key left a deleted row on screen.
+  - Before 1077b95: inline confirm "Delete this rate?" deleting every period of the rate and its
+    applied rates (no rate tables).
 - **Expanded row:**
   - "Edit rate".
   - For a matrix, tabs "Rates applied by year" / "Matrix" ("Edit matrix"). Escalation cells are
@@ -3356,17 +3753,38 @@ Reads `GET /db/provisions/{lease}` (query key `["db", "provisions", leaseId]`); 
 spinner, an error in red, then the panel "Engine & APU installations · <tail>" (moved here from
 the Terms tab):
 - **Panel actions:** `ExportMenu` (compact; file `installations_<tail>`, columns Unit, Position,
-  Installed, Removed), "Upload file" (`.xlsx,.xls,.csv`, aria-label "Installations file",
+  Installed, Status, TSN at install, CSN at install (since frontend 1077b95; before it Unit,
+  Position, Installed, Removed); values: Installed as YYYY-MM-DD, Status as on screen, TSN / CSN
+  as numbers or empty), "Upload file" (`.xlsx,.xls,.csv`, aria-label "Installations file",
   `POST /db/movements/read` → preview "<n> installation(s) read" with Unit / Aircraft / Position /
-  Installed / Removed (first 50 rows, up to 5 issues in amber "(+n)"), "Save all" / "Cancel" →
+  Installed / Status / TSN at install / CSN at install (first 50 rows, up to 5 issues in amber
+  "(+n)"; the reader returns no TSN / CSN, so those show "—"), "Save all" / "Cancel" →
   `POST /db/movements/save`, toast "Installations saved"), "Add installation".
+- **On-wing cards** (frontend 1077b95, `OnWingCards`; alignment round item 3): three cards in a row
+  above the table — "LH engine", "RH engine", "APU" (`data-testid` on-wing-LHENG / -RHENG /
+  -APU). Each card (`onWing(movements, fleetRow, Components, Unit_Status, today)`): the unit = the
+  movement row at that position (`posLabel`) installed on or before today and not removed before
+  today (the latest Installed_Date), else the Fleet row's LHENG_ESN / RHENG_ESN / APU_SN; type =
+  its Components `Unit_Type` (small, grey); "On wing since <D Mon YYYY>" (the open row's
+  Installed_Date), else "Installation date not recorded"; "TSN / CSN at install" "<TSN> / <CSN>"
+  (`lifeTxt`: en-US up to 2 decimals, "—" when blank); "TSN / CSN now" "<TSN> / <CSN>" only when
+  known — the largest Unit_Status TSN / CSN of the unit, else the Components row's TSN / CSN
+  (Components has no such columns in the sheet spec, §B3.2); a ghost "Replace" button (aria-label
+  "Replace <title>") opens "Replace engine / APU" on that position (`initialPos`) inside this
+  tab; no unit → "None recorded".
 - **Form** (Add / Edit): "Unit (ESN / APU S/N) *" (suggestions = the lease's spares), "Position"
-  (LH engine / RH engine / APU; default LH), "Installed *", "Removed", Save / Cancel. Save needs a
-  unit, a full Installed date and Removed blank or ≥ Installed; an edit that changes the unit or
-  installed date deletes the old row first; toast "Installation saved".
-- **Table** (newest Installed first): Unit (with a "spare" tag for the lease's spares), Position
-  ("—" when blank), Installed, Removed ("On wing" when blank), Edit and a trash button (title
-  "Remove", toast "Installation removed").
+  (LH engine / RH engine / APU; default LH), "Installed *", "Removed", since 1077b95 "TSN at
+  install" and "CSN at install" (decimal inputs, aria-labels the same, read with `parseLife`),
+  Save / Cancel. Save needs a unit, a full Installed date, Removed blank or ≥ Installed and (since
+  1077b95) TSN / CSN blank or a number ≥ 0; it sends Installed_TSN / Installed_CSN with the row;
+  an edit that changes the unit or installed date deletes the old row first; toast "Installation
+  saved".
+- **Table** (newest Installed first; heads since 1077b95 "Unit, Position, Installed, Status, TSN
+  at install, CSN at install, <blank>"): Unit (with a "spare" tag for the lease's spares), Position
+  ("—" when blank), Installed (`dayOrDash`), Status ("Removed <D Mon YYYY>", or a green pill "On
+  wing" when Removed_Date is blank; before 1077b95 the column was "Removed"), TSN at install, CSN
+  at install (right-aligned, `lifeTxt`, "—" when blank), Edit and a trash button (title "Remove",
+  toast "Installation removed").
 - **Empty state:** "No installations recorded on <tail> yet."
 
 **Terms** (`?tab=provisions`; component `SpecialProvisions`; data still the Lease_Provisions
@@ -3629,8 +4047,12 @@ and contains none of accrual / computed / performed / correction):
 
 | Setting | Hover text |
 |---|---|
-| Close_Working_Day | Month M closes on this working day of month M+1 (Sat/Sun skipped). Example: 5 → Nov 2026 closes on 07 Dec 2026. |
-| Close_Reminder_Working_Days | The bell starts warning this many working days before the close. Example: 3 → from 02 Dec 2026. |
+| Close_Working_Day | Month M closes on this working day of month M+1 (Sat/Sun skipped). Example: 5 → Nov 2026 closes on 7 Dec 2026. |
+| Close_Reminder_Working_Days | The bell starts warning this many working days before the close. Example: 3 → from 2 Dec 2026. |
+
+(Texts since frontend 1077b95; before it "07 Dec 2026" / "02 Dec 2026". The backend Config keys
+`Rent_Grace_Days`, `Reserve_Due_Working_Day`, `Claim_Reminder_Days` and `Control_From` of backend
+fd2fa77 have no hover text yet.)
 
 - **Sub-tab notes** (`PART_NOTE`, `SheetParts.tsx`; a plain line, not a hover): Event_Costs →
   "Cost of one shop visit. Used in Cash Flows at each projected visit, escalated to the visit
@@ -3663,8 +4085,8 @@ hides and formats.
   `monthRows`, `checkedMonths`, `chartMonths`, `kpis`, `rateLabels`, `visitSort`, `FLAG_TEXT`,
   `BADGE_FLAGS`, `TYPE_LABEL`, `typeLabel`, `sourceLabel`, `serialOf`, `eventOf`, `LINE_COLS`,
   `lineValue`, `lineOptions`, `filterSortLines`, `NO_LINE_FILTER`, `KIND_LABEL`, `MODES`; since
-  frontend 30c95bc also `dayLabel` ("2026-12-15" → "15 Dec 2026", day with two digits, no time
-  zone shift), `anchorMonth`, `unitSerials`, `eolRows`, `visitSourceLabel`, `missingDetailText`,
+  frontend 30c95bc also `dayLabel` (no time zone shift; since frontend 1077b95 it calls
+  `format.dayLabel`: "2026-12-07" → "7 Dec 2026", no leading zero; before it "07 Dec 2026"), `anchorMonth`, `unitSerials`, `eolRows`, `visitSourceLabel`, `missingDetailText`,
   `MISSING_REASON`, `flagWords`, `CF_TIPS`).
 - `src/lib/hints.ts` `CASHFLOW_HINTS` and, since 30c95bc, `CF_TIPS` in `cashflow-asset.ts`
   (§B7.6).
@@ -3999,7 +4421,7 @@ footer):
   An unknown flag would show its name with "_" as spaces.
 
 **Shop visits** (panel "Shop visits · <n>", only when the result has visits; sorted by `start`).
-Since frontend 30c95bc (exact dates, `dayLabel` "DD Mon YYYY"; claims negative):
+Since frontend 30c95bc (exact dates, `dayLabel` "D Mon YYYY" since 1077b95; claims negative):
 - Columns: **Start** (a link showing the visit's `start` date, else its month "Mon YYYY";
   aria-label = the visit month "Mon YYYY"; click selects and scrolls to that month in the Monthly
   table), **Unit** (serial, else unit_id), **Events** (joined ", "), **TAT days** + ⓘ
@@ -4115,7 +4537,8 @@ The screens of the backend of §B5.16 / §B5.17 (routes §B6.3). The page never 
 estimates, invoiced amounts, differences, flags, statuses and explanations come from the API.
 Words on screen: Estimate, Invoiced, Difference, Why, To review, Not received, Approved,
 Approved with difference, Rejected, Awaiting invoice (never "accrual", "computed", "performed",
-"correction"; §B9). Months "Mon YYYY" and days "DD Mon YYYY" with fixed English month names
+"correction"; §B9). Months "Mon YYYY" and days "D Mon YYYY" (no leading zero since frontend
+1077b95, `format.dayLabel`; "—" when blank) with fixed English month names
 (`monLabel` / `dayLabel` in `src/lib/invoice-control.ts`: Jan … Dec, the same as the backend,
 whatever the browser locale); money 2 dp with separators (`money2`, "—" when null); signed
 differences "+200.00" / "−1,200.00" (`signedMoney`, real minus sign; 0 has no sign).
@@ -4239,6 +4662,10 @@ min(1500px, 96vw)). With several documents, tabs "Document 1", "Document 2", …
   the reject box).
 - After a decision a toast "Approved" / "Rejected" / "Saved" (by the returned status); errors as
   toasts. Footer line: "Approving never changes utilisation."
+- [code ≠ backend at frontend 1077b95: the committed review drawer does not yet offer the
+  decisions of backend fd2fa77 — approve_over_limit with a reason, `confirm`, reopen, split,
+  manual entry, the inbox — nor show a line's `checks` / `needs`; a held line's 409 shows as an
+  error toast. This work is in the frontend working tree, not committed, so not described here.]
 
 **Upload** (two ways; accepted files: PDF, PNG, JPEG):
 - **Header "Upload invoice"** (`GlobalUploadInvoice`, §B7.1): picks a file → `icUpload` (button
@@ -4276,7 +4703,8 @@ min(1500px, 96vw)). With several documents, tabs "Document 1", "Document 2", …
 
 **Estimates for close** (`CloseEstimates`):
 - "Month" + ⓘ (`closeMonth`; aria-label "Close month"; blank = the month closing next, the
-  input then shows the API's month), "Closes on <DD Mon YYYY>" (`data-testid="close-date"`).
+  input then shows the API's month), "Closes on <D Mon YYYY>" (`data-testid="close-date"`, e.g.
+  "7 Dec 2026").
 - Right: the screen export menu (file `estimates_for_close_<m>`, PNG; columns Lease, Asset,
   Serial, Category, Line, Quantity, Unit, Rate, Estimate, Currency, Status, Difference, Basis),
   **Export Excel** and **CSV** (the backend files, §B5.17; spinner while busy; error toast) + ⓘ
@@ -4284,8 +4712,12 @@ min(1500px, 96vw)). With several documents, tabs "Document 1", "Document 2", …
 - Table: Lease, Asset, Serial, Category, Line (rate label), Quantity ("<q> <unit>"), Rate,
   Estimate (+ currency), Status (chip "Not received" / "To review" / "Approved with difference",
   + the signed difference in amber), Basis (the note). A row with documents opens their review.
-  Under it "Total <currency> <amount>" per currency. Empty: "Nothing to estimate for <Mon
-  YYYY>.".
+  Under it "Total <currency> <amount>" per totals entry. Empty: "Nothing to estimate for <Mon
+  YYYY>.". [code ≠ backend at frontend 1077b95: since backend fd2fa77 `totals` has one entry per
+  currency and direction (To pay / To receive) and approved-with-difference rows come apart in
+  `approved_with_difference`; the committed screen still labels each entry "Total <currency>"
+  (two "Total USD" when there are claims, keyed by currency) and does not show
+  `approved_with_difference`, `difference_totals` or `direction`.]
 
 **Documents → Invoices** (`InvoiceDocuments`, §B7.5): filters (ⓘ each) Invoice no. (placeholder
 "Search…"), Type, Category, From, To, Status (as in Find) → `GET /documents?kind=Invoice&…`; the
@@ -4314,7 +4746,7 @@ aliases. Each tab offers a sample file with 2–3 example rows.
 | LLP catalogue | Engine type, P/N, Thrust, Description, Life limit, Price, Currency, Price year, year columns ("2025", "Price 2026") | One row per engine type + P/N + thrust. Year columns become Price_History. Save merges years with the saved ones; Price_Year / Catalog_Price = the latest year. Engine type can be given on screen. | V2500-A5 PN-0001: 2026 520,000, 2027 548,600; PW1100G-JM PN-0101 33K 690,000 |
 | LLP registry | Engine_SN, LLP_PN, LLP_SN, Description, CSN, Life_Limit, Cycles_Remaining (aliases) | CSN = limit − to-go, or to-go = limit − CSN. Rows get Unit_Kind ENGINE and Counter FC; SLSV = CSN (or 0). Replace (default on) removes that unit's parts not in the file → `removed`. | 3 rows |
 | Thrust map | Aircraft_Type, Engine_Type, Thrust, Notes | Thrust normalised (27,000 → 27K) | A320neo PW1100G-JM 27K; A321neo 33K; A320ceo V2500-A5 27K |
-| Installations (Lease Manager → Engines & APU, "Upload file") | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes (aliases) | Positions normalised to LH / RH / APU | — |
+| Installations (Lease Manager → Engines & APU, "Upload file") | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes (aliases) | Positions normalised to LH / RH / APU. Installed_TSN / Installed_CSN are not read from the file yet (they are typed in the Engines & APU form; alignment round item 3, §B12) | — |
 | Full workbook | All sheets of §B3 | Excel upload (session) → optional save to the database with preview and conflict resolutions | Guide & Templates: template and test database |
 | Invoice (Invoice Controlling; routes `POST /db/invoice-control/upload` and `/{lease_id}/upload`, backend 8480c71; screens since frontend 30c95bc: header "Upload invoice" and the board's "Upload invoice" dialog, §B7.8) | A PDF (or PNG / JPEG) lessor invoice, credit note or debit note, max 25 MB; read by Claude (no column names) | Database mode only. Lines saved to Invoice_Lines as pending; nothing reaches the calculations before a decision (§B5.16) | — (tests use fictional, stubbed readings) |
 | Accounting_Calendar (sheet of the full workbook; backend 8480c71; no upload tab; typed in My Database → Config → Accounting calendar since frontend 30c95bc) | Month (YYYY-MM), Close_Date, Notes | Merged by Month; saving needs migration 20261217000200 on Supabase | — |
@@ -4336,9 +4768,13 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   Controlling hover texts are tested to contain none of accrual / computed / performed /
   correction (§B7.6). Money back (claims) is shown negative everywhere on the Cash Flows page
   (KPI, Monthly table, Shop visits, End of lease; frontend 30c95bc).
-- **Dates on screen.** Months "Mon YYYY"; days "DD Mon YYYY" with two-digit day in the frontend
-  (`dayLabel`, e.g. "07 Dec 2026"), while backend texts write the day without a leading zero
-  since 7f1f4e0 ("7 Dec 2026", month-close title; the cash-flow notes "30 Jun 2026").
+- **Dates on screen.** Months "Mon YYYY"; days "D Mon YYYY" without a leading zero everywhere:
+  the backend texts since 7f1f4e0 ("7 Dec 2026", month-close title; the cash-flow notes "30 Jun
+  2026") and the frontend since 1077b95 (`dayLabel` / `dayOrDash` in `src/lib/format.ts`, used by
+  Notifications, `SETTING_HINTS`, Cash Flows visit dates, Invoice Controlling, Rent schedule,
+  Rates, Engines & APU, Replace engine / APU, the Overview; `fmtDate` default and the calendar /
+  SV dashboard dates use `day: "numeric"`; Reserves & claims `nice` too). Before 1077b95 the
+  frontend wrote "07 Dec 2026".
 - **Text.** Minimal on-screen explanation. No small explanation lines under fields, and hover help
   (ⓘ InfoTip, §B7.6) instead of paragraphs. A hover text says what the item is, how to fill it
   and gives one example.
@@ -4373,6 +4809,74 @@ aliases. Each tab offers a sample file with 2–3 example rows.
   Active_From_Year, and older rows stay as history (§B5.14).
 
 ## B10. Change log (newest first)
+
+### 2026-12-18 — v1.15 (invoice reading schema; Invoice Controlling review fixes; Engines & APU cards, Rent charged from, rate delete, day format)
+Backend 092c3ba (13:04), frontend 1077b95 (13:16), backend fd2fa77 (13:19).
+- **Backend 092c3ba — invoice reading** (§B2, §B5.16). Why: uploads failed with API 400 "too
+  many union-type parameters" (alignment round item 1). Text fields of the structured-output
+  schema are plain strings ("" = not stated) so only the number fields stay nullable (the API
+  allows 16 nullable parameters); `_blank_to_none` turns "" back into None; the prompt says "an
+  empty string when a text is not printed". File: `src/fleet_erp/store/extract.py`.
+- **Backend fd2fa77 — Invoice Controlling review fixes** (§B3.2, §B3.4, §B3.5, §B3.7, §B5.4,
+  §B5.16 "Review fixes", §B5.17, §B6.3). Why: the product review of 18 Dec 2026 08:34
+  (`docs/qa/PRODUCT_REVIEW_INVOICES_20261218_0834.md`, P1-1 … P1-10, P2-1 … P2-13) and the
+  FIX_QUEUE item. What: claim guard (`claim_check` on claims cells, `approve_over_limit` with a
+  reason); line checks (currency differs, implausible amount, unit mismatch, claim over limit /
+  not reimbursable, visit outside the lease) with `needs` / `confirm` / `skipped`; another
+  currency never summed; Estimates for close split into To pay / To receive with
+  approved-with-difference apart (`direction`, `approved_with_difference`, `difference_totals`,
+  CSV Direction column, xlsx sheet "Approved with difference", Summary "To pay USD"); claim basis
+  "PRSV visit QE202, 10 Mar – 9 May 2026"; lease found from "MSN / ESN / S/N / Tail / Reg."
+  references and from the invoice a note refers to; typed months (`parse_month`, 400 text with
+  `MONTH_HELP`); reserve balances before / after from the cash flow, signed; `claim_balance_at`
+  return / induction in the engine and the estimate (detail column `claim_basis`); one notice per
+  invoice and titles without ids; other charges never rent or reserves (422); reopen with ledger
+  take-back ("<ref> reopened", "<ref> (2)"); split; position words in the fallback match; due-date
+  rules (`Rent_Grace_Days`, `Reserve_Due_Working_Day`, `Claim_Reminder_Days`, lease Params) and
+  "Claim not sent"; `Control_From` and the grid's `control_from` / `before_control`; same-file
+  refusal by SHA-256; manual entry; inbox and "Invoices waiting for a lease (n)";
+  `status=awaiting_invoice` refused as a filter. Files: `api/db_routes.py`,
+  `src/fleet_erp/financial/{invoice_control,accounting_close,engine,loader,cashflow_asset}.py`,
+  `src/fleet_erp/store/{base,invoices,extract,schema}.py`, tests
+  `tests/store/test_invoice_review_fixes.py` (new, 32 cases), `tests/finance/test_accounting_close.py`,
+  `tests/finance/test_invoice_control.py`, `tests/store/test_invoice_control_api.py`; docs
+  `docs/finance/specs/cashflow_by_asset_IMPLEMENTED.md` (new section), `docs/finance/specs/FIX_QUEUE.md`
+  (eight items), `docs/finance/ALIGNMENT_ROUND_20261218.md` (new), the review file. No migration.
+- **Frontend 1077b95** (§B2, §B3.3, §B3.4, §B6.3, §B7.2, §B7.5, §B7.6, §B7.7, §B7.8, §B8, §B9). Why:
+  alignment round items 3, 4 and 7 and the FIX_QUEUE day-format item. What: Engines & APU on-wing
+  cards (LH engine, RH engine, APU; "On wing since …", TSN / CSN at install and now, Replace),
+  table column "Status" ("Removed <date>" / "On wing") and the columns / fields "TSN at install",
+  "CSN at install" (Unit_Movements `Installed_TSN` / `Installed_CSN`), also in "Replace engine /
+  APU" (opened on a position, `initialPos`); Rent schedule "Rent charged from" (Period 1's
+  Period_Start); rate delete with a confirm list, rate tables only that rate uses removed, 404
+  fallback by stored keys, unique card keys, errors shown; `dayLabel` "7 Dec 2026" everywhere.
+  Files: `src/components/db/{OnWingCards (new),SpecialProvisions,ReplaceUnit,LeaseDetails,RatesByAsset,ReservesClaims}.tsx`,
+  `src/lib/{rateDelete (new),format,api,hints,cashflow-asset,invoice-control}.ts`,
+  `src/routes/_authenticated/{calendar,data-editor,sv-dashboard}.tsx`; tests `LeaseDetails.test.tsx`,
+  `RatesByAsset.test.tsx`, `ReplaceUnit.test.tsx`, `SpecialProvisions.test.tsx`,
+  `src/lib/rateDelete.test.ts` (new), `InvoiceControl.test.tsx`,
+  `src/test/invoice-reminders-config.test.tsx`.
+- **This document:** version v1.15; header; §B2 files and tests; §B3.2 Config keys; §B3.3
+  Unit_Movements TSN / CSN; §B3.4 Leases Params, Lease_Periods rent start, MR_Ledger references;
+  §B3.5 Invoice_Lines fields, document Notes, notices; §B3.7 `claim_balance_at`; §B5.4 claim
+  balance and reopened rows; §B5.16 extraction and "Review fixes"; §B5.17 due dates, notices, To pay
+  / To receive; §B6.3 routes; §B7.2, §B7.5, §B7.6, §B7.7, §B7.8; §B8; §B9 dates; §B12.
+- **Differences noted (code ≠ code / doc):**
+  - Alignment item 3 asks for new Unit_Movements columns `TSN_At_Install` / `CSN_At_Install`; the
+    frontend writes the existing columns `Installed_TSN` / `Installed_CSN` instead (open item:
+    they are now written by the UI; the installations upload and its sample do not read them yet).
+  - The frontend's rate delete sends `drop_tables=true` and reads `removed.rate_tables`; the
+    backend route has neither, so the frontend deletes the unused rate tables row by row.
+  - The committed Estimates for close screen still shows "Total <currency>" per totals entry and
+    ignores `direction` / `approved_with_difference`; the committed review drawer does not offer
+    approve_over_limit / confirm / reopen / split / manual entry / inbox (frontend working tree has
+    uncommitted Invoice Controlling edits).
+  - Notifications show their own "Invoice not received: …" text also for a backend "Claim not sent"
+    item; the inbox item has no doc_id and opens `/documents`.
+  - `FIX_QUEUE.md` still lists the `awaiting_invoice` filter item, done in fd2fa77, and the
+    dayLabel item, done in 1077b95.
+  - The spec text says "sha256 of the upload"; the code stores the first 32 hex characters.
+  - The four new Config keys have no frontend hover texts (`SETTING_HINTS`).
 
 ### 2026-12-18 — v1.14 (Invoice Controlling frontend; Cash Flows review follow-up; close wording)
 Frontend 30c95bc (2026-12-18 08:26) and backend 7f1f4e0 (2026-12-18 08:27).
@@ -5114,10 +5618,13 @@ Controlling** — Lease Manager tab "Invoice Controlling" with Monthly board, re
 PDF, assign / decide, lease picker, Find invoices with "All assets" and describe-to-Claude chips,
 Estimates for close with export, header "Upload invoice", Documents → Contracts | Invoices, the
 notification texts and links, My Database → Config → Accounting calendar (§B7.2, §B7.4, §B7.5,
-§B7.8). **Invoice Controlling is built.** What remains:
+§B7.8). **Invoice Controlling is built.** Since backend fd2fa77 the review fixes are built in
+the backend (§B5.16 "Review fixes"); their screens (checks, approve over limit, confirm, reopen,
+split, manual entry, inbox, To pay / To receive) are not in a frontend commit yet. What remains:
 - the forwarding e-mail address that drops invoices into the review list (plan §5, "later");
-- the FIX_QUEUE item: the invoice list / documents `status=awaiting_invoice` filter never matches
-  (a board-only status) — drop it from the accepted values or map it (the screens do not offer it);
+- the frontend of the fd2fa77 review fixes (see above; uncommitted work in the frontend tree);
+- the FIX_QUEUE `status=awaiting_invoice` item is done in backend fd2fa77 (400 with a hint), though
+  the file still lists it;
 - migration `20261217000200_accounting_calendar.sql` (and `20261217000100_event_costs.sql`) not
   yet run on the live database: until then Accounting_Calendar reads as empty there (and the
   widened `notifications_kind_check` for `invoice_not_received` / `month_close_due` is not in
@@ -5259,3 +5766,40 @@ frontend 30c95bc:
   (`ReservesClaims.tsx`; "builds up from the latest one" is no longer true and "accruals" breaks
   the word rule, §B9); the old page helpers `filterLines`, `monthlyTagged`, `tagOf` … are still in
   `src/lib/db.ts` with their tests.
+
+**8. Alignment round 18 Dec 2026 — in progress** (`docs/finance/ALIGNMENT_ROUND_20261218.md`,
+committed with backend fd2fa77; user requests structured by the main session). Live facts recorded
+there (read-only, lease 3714 / SX-DVS): PRSV V13103 / V13105 RATIO_CURVE FH tables
+3714-PRSV-V13103-2026 / -V13105-2026 (10 rows, 189.21–409.72), escalation 3.5 %, Rate_History "251
+from 2026-01-01, Contract" for both, while the Rates tab shows "Rate charged now $251", the list
+$246.44 and Cash Flows the monthly interpolated table rate (409.72, 245.77, 233.04 …); orphan
+MR_Opening_Balances (PRSV unit blank 2,220,131.82; PRSV V13090 2,180,057.35) and unused tables
+3714-PRSV-2025 / -2026 / -V13090-2025 / -2026; LLP all-units row labelled "LLP RH V13105" on Rates
+and "LLP each unit — None (starts at 0) — $538,439" on Reserves; engines V13103 / V13105 without
+Unit_Type (aircraft A320ceo → V2500). Requests and state:
+
+| # | Area | Request (short) | Owner | State (backend fd2fa77 / frontend 1077b95) |
+|---|---|---|---|---|
+| 1 | Invoices | Upload failed: API 400 "too many union-type parameters" | backend | done (092c3ba, §B5.16) |
+| 2 | Event Log | An event with no status (no Unit_Status, Event_History or last-SV date) is never projected (Event Log, dashboard, cash flows); listed as missing status | backend | in progress (backend alignment agent) |
+| 3 | Engines & APU | "Installed" = the date, "Removed" → "Status" ("Removed <date>" / "On wing"), TSN / CSN at installation (asked as new columns TSN_At_Install / CSN_At_Install, editable, in the upload + sample), three on-wing cards; fleet-wide upload stays | backend + frontend | frontend done in 1077b95 with the existing columns Installed_TSN / Installed_CSN (§B7.5); upload + sample not yet (open item) |
+| 4 | Rent | Rent from a "Rent charged from" date, nothing before it; same for each rate from its Rate_Start_Date | backend + frontend | frontend "Rent charged from" done in 1077b95 (writes Period 1 Period_Start); backend part in progress |
+| 5 | LLP registry | Sample file gets Unit_Kind and every column the table shows; check all sample files against their tables | backend | in progress |
+| 6 | Reserves vs Rates | One label rule for every rate everywhere (event + position + serial; an all-units row names the units it covers now); orphan balances in a "Balances without a rate" block with Move to rate / Remove | backend + frontend | in progress (backend) |
+| 7 | Rates | Delete a rate works; it also removes its Rate_History and unused rate table, confirm lists what goes | backend + frontend | frontend done in 1077b95 (§B7.5); backend part in progress |
+| 8 | Cash flows / PRSV | Annual adjustment: monthly the rate charged (Rate_History) × FH; at each adjustment date ratio = ΣFH ÷ ΣFC of the year → matrix (escalated) → adjusted rate; true-up line "Annual adjustment" = (adjusted − charged) × ΣFH; next year's charged = adjusted × contract %; monthly adjustment as today; Rates, list, Cash Flows, Reserves show the same rate charged | backend + frontend | in progress (backend) |
+| 9 | Cash flows | Classic lessor layout (per rate Qty / Rate charged / MR paid / Adjustment / Claim / Balance; months as columns or rows; adjustment rows highlighted; year subtotals; sections Rent · Reserves · Adjustments · Claims · Event costs · Net) | frontend | pending |
+| 10 | Cash flows | Understandable missing-status texts; unit type inferred from Thrust_Map / aircraft family | backend + frontend | in progress (backend) |
+| 11 | Cash flows | Edit rate / Rate charged / Balance actions on each rate header (same dialogs as Lease Manager) | frontend | pending |
+| 12 | Alignment | Every screen reads rate, label, balance and dates from one backend source; consistency test Rates "rate now" == Cash Flows rate charged == Reserves | backend | in progress |
+
+**9. Fix queue after fd2fa77** (`docs/finance/specs/FIX_QUEUE.md`, eight items): "[backend] invoice
+list / documents `status=awaiting_invoice` filter never matches — drop it or map it." (done in
+fd2fa77, still listed); "[frontend] dayLabel "07 Dec 2026" → "7 Dec 2026" everywhere" (done in
+1077b95, still listed); open: Notifications show the backend title for invoice_not_received /
+month_close_due and label invoice_pending_approval "Invoice to review" (the kind word is still
+"Invoice to approve"); the ReservesClaims balance panel text without "builds up from the latest
+one" and "accruals"; remove the unused helpers in `src/lib/db.ts` (filterLines, monthlyTagged,
+tagOf …) and their tests; `IC_HINTS.lessor` example with a fictional lessor name (it reads "Part of
+the lessor name. Example: Aercap."); show or delete the unused hints (CASHFLOW_HINTS mode / rates /
+ownShare / inShop; CF_TIPS entered / diff).
