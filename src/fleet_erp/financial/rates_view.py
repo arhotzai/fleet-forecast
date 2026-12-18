@@ -46,8 +46,12 @@ def _params(v) -> dict:
 
 
 def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate_tables: list[dict],
-               rate_history: list[dict], until_year: int | None = None) -> dict:
+               rate_history: list[dict], until_year: int | None = None, fleet: list[dict] | None = None,
+               components: list[dict] | None = None, events: list[dict] | None = None) -> dict:
+    from fleet_erp.financial import labels as L
     lease = next((r for r in leases if _s(r.get("Lease_ID")) == lease_id), None)
+    pos = L.positions(fleet or [], components or [])
+    today = pd.Timestamp(date.today())
     tables: dict[str, list[dict]] = {}
     for r in rate_tables:
         if _s(r.get("Rate_Table_ID")) and _f(r.get("Rate")) is not None:
@@ -117,8 +121,24 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
                 c["rates"][str(y)] = round(v, 2) if v is not None else None
             cells[(None, None, None)] = c
         rows = sorted(cells.values(), key=lambda c: (c["Derate"] if c["Derate"] is not None else -1, c["Ratio"] or 0))
+        annual = _s(ev.get("Adjustment_Method")).upper() == "ANNUAL_TRUE_UP"
+        # the RATE CHARGED (alignment #8): with the annual adjustment, the applied rate (Rate_History rate row)
+        # in force; the forecast (db route, charged_from_lines) replaces it with what Cash Flows charges
+        cur = [a for a in applied if pd.Timestamp(a["effective_from"]) <= today]
+        charged_now = cur[-1]["rate"] if annual and cur else None
+        charged_by_year = {}
+        if annual:
+            for y in years:
+                c_ = [a for a in applied if pd.Timestamp(a["effective_from"]) <= at_of(y)
+                      and pd.Timestamp(a["effective_from"]).year == y]
+                if c_:
+                    charged_by_year[str(y)] = c_[-1]["rate"]
         cards.append({
             "lease_id": lease_id, "event_id": eid, "unit_id": uid or None,
+            # one label rule for every screen (financial/labels.py)
+            "label": L.label_for_row(ev, lease, [r for r in lease_events if _s(r.get("Lease_ID")) == lease_id],
+                                     fleet or [], components or [], events or [], pos),
+            "rate_charged_now": charged_now, "charged_by_year": charged_by_year, "charged_source": "applied" if charged_now is not None else None,
             "payment_type": _s(ev.get("Payment_Type")), "method": _s(ev.get("Method")), "basis": _s(ev.get("Basis")),
             "currency": _s(ev.get("Currency")) or _s((lease or {}).get("Currency")) or "USD",
             "rate": _f(ev.get("Rate")), "rate_table_id": base_id or None,
@@ -128,7 +148,7 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
                            "frequency": freq, "schedule": {str(k): v for k, v in sched.items()}},
             "rate_start": start.strftime("%Y-%m-%d") if start is not None else None,
             "rate_from": rate_from,
-            "adjustment": {"method": _s(ev.get("Adjustment_Method")) or None,
+            "adjustment": {"method": _s(ev.get("Adjustment_Method")) or None, "mode": "annual" if annual else "monthly",
                            "date": _d(ev.get("Adjustment_Date")).strftime("%Y-%m-%d") if _d(ev.get("Adjustment_Date")) is not None else None},
             "escalation_by_year": {str(y): (sched.get(y, pct) if esc is not None and y >= esc.year else None) for y in years},
             "raw_schedule": params.get("escalation_schedule") or {},
@@ -152,3 +172,63 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
         })
     return {"lease_id": lease_id, "lease": {k: (None if v is None else str(v)) for k, v in (lease or {}).items() if not str(k).startswith("_")},
             "cards": sorted(cards, key=lambda c: (c["event_id"], c["unit_id"] or ""))}
+
+
+def charged_from_lines(card: dict, lines, today=None, own_units=None) -> None:
+    """Overlay what the forecast charges (engine MR_ACCRUAL lines) on a rate card, so Rates, Cash Flows,
+    Reserves and Invoice Controlling show ONE rate charged (alignment #8 / #12):
+    ``running`` = per unit, the rate of the latest month ≤ today; ``history`` = per unit and past year;
+    ``rate_charged_now`` = that rate when every unit has the same; ``charged_by_year`` = per year, the rate
+    in force at the year's ``rate_from`` date (current year = the rate charged now; later years = the
+    projected rates charged). ``own_units`` = units with their own rate row (left out of an all-units card)."""
+    card.setdefault("running", [])
+    card.setdefault("history", [])
+    if lines is None or getattr(lines, "empty", True):
+        return
+    today = (pd.Timestamp(today) if today is not None else pd.Timestamp.today()).normalize().replace(day=1)
+    acc = lines[(lines["lease_id"].astype(str) == str(card["lease_id"])) & (lines["type"] == "MR_ACCRUAL")
+                & (lines["event_id"].astype(str) == card["event_id"])]
+    if card.get("unit_id"):
+        acc = acc[acc["unit_id"].astype(str) == card["unit_id"]]
+    elif own_units:
+        acc = acc[~acc["unit_id"].astype(str).isin(set(own_units))]
+    if acc.empty:
+        return
+    acc = acc.assign(_m=pd.to_datetime(acc["month"]))
+    f = lambda v: None if v is None or pd.isna(v) else float(v)            # noqa: E731
+    running, hist, by_unit_year = [], [], {}
+    for uid, g in acc.groupby(acc["unit_id"].astype(str)):
+        g = g.sort_values("_m")
+        past = g[g["_m"] <= today]
+        if not past.empty:
+            r = past.iloc[-1]
+            running.append({"unit_id": uid, "month": r["_m"].strftime("%Y-%m"), "rate": f(r["rate"]), "ratio": f(r["ratio"]),
+                            "derate": f(r["derate"]), "source": None if pd.isna(r["source"]) else str(r["source"]),
+                            "note": None if pd.isna(r["note"]) else str(r["note"])})
+        for y, gy in past.groupby(past["_m"].dt.year):
+            rs = gy["rate"].dropna().astype(float)
+            if not rs.empty:
+                hist.append({"unit_id": uid, "year": int(y), "rate": round(float(rs.iloc[-1]), 2),
+                             "min": round(float(rs.min()), 2), "max": round(float(rs.max()), 2)})
+        yrs = {}
+        for y in card.get("years") or []:
+            at = pd.Timestamp((card.get("rate_from") or {}).get(y) or f"{y}-01-01").replace(day=1)
+            hit = g[g["_m"] <= at]
+            hit = hit[hit["_m"].dt.year == int(y)] if not hit.empty else hit
+            if hit.empty:
+                hit = g[g["_m"].dt.year == int(y)].head(1)
+            if not hit.empty and f(hit.iloc[-1]["rate"]) is not None:
+                yrs[y] = round(f(hit.iloc[-1]["rate"]), 2)
+        by_unit_year[uid] = yrs
+    card["running"], card["history"] = running, hist
+    now = {round(x["rate"], 2) for x in running if x["rate"] is not None}
+    if len(now) == 1:
+        card["rate_charged_now"], card["charged_source"] = now.pop(), "forecast"
+    years = sorted({y for d in by_unit_year.values() for y in d})
+    same_year = {}
+    for y in years:
+        vals = {d[y] for d in by_unit_year.values() if y in d}
+        if len(vals) == 1:
+            same_year[y] = vals.pop()
+    card["charged_by_year"] = same_year
+    card["charged_by_unit_year"] = by_unit_year

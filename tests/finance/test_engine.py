@@ -191,9 +191,9 @@ def test_trueup_example1_credit():
     df = _trueup((320, 200), (300, 2000 / 12))
     acc = _lines(df, "MR_ACCRUAL")
     assert (acc[acc["month"].dt.year == 2025]["amount"] == 82200.00).all()
-    adj = df[df["type"].isin(["ADJ_DEBIT", "ADJ_CREDIT"])]
+    adj = df[df["type"] == "ANNUAL_ADJUSTMENT"]
     assert len(adj) == 1
-    assert adj.iloc[0]["type"] == "ADJ_CREDIT" and adj.iloc[0]["amount"] == -43200.00
+    assert adj.iloc[0]["amount"] < 0 and adj.iloc[0]["amount"] == -43200.00
     assert adj.iloc[0]["month"] == pd.Timestamp("2026-01-01")
     # 2026 provisional = 2025 actual (262.00); stub year at the same ratio → no adjustment
     assert acc[acc["month"] == pd.Timestamp("2026-02-01")]["rate"].iloc[0] == pytest.approx(262.0)
@@ -201,9 +201,9 @@ def test_trueup_example1_credit():
 
 def test_trueup_example2_debit_with_escalation():
     df = _trueup((220, 100), (250, 2500 / 12), esc=True)
-    adj = df[df["type"].isin(["ADJ_DEBIT", "ADJ_CREDIT"])]
+    adj = df[df["type"] == "ANNUAL_ADJUSTMENT"]
     first = adj[adj["month"] == pd.Timestamp("2026-01-01")]
-    assert first.iloc[0]["type"] == "ADJ_DEBIT" and first.iloc[0]["amount"] == 163620.00
+    assert first.iloc[0]["amount"] > 0 and first.iloc[0]["amount"] == 163620.00
 
 
 # ─────────────── historical vs projected (historical_vs_projected.md, ex. 1) ───────────────

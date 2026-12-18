@@ -4,3 +4,4 @@
 - [frontend] ReservesClaims balance panel text ("builds up from the latest one", "accruals").
 - [frontend] Remove unused old helpers in src/lib/db.ts.
 - [frontend] IC_HINTS.lessor example: fictional lessor name.
+- [frontend] Manual entry: invoice total and per-line type/rate/currency fields; inbox table: show lease reason on screen.

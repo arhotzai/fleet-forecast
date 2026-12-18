@@ -53,7 +53,8 @@ def _tol(kind: str, calc_value: float | None) -> float:
     return max(BAND["qty_abs"], c * BAND["qty_pct"] / 100.0) + 1e-9
 
 _ENGINE_TYPE = {"RENT": "Rent", "RENT_REDUCTION": "Rent", "MR_ACCRUAL": "MR", "MR_CLAIM": "Claim", "EOL_COMP": "EOL",
-                "ADJ_DEBIT": "Adjustment", "ADJ_CREDIT": "Adjustment"}
+                "ADJ_DEBIT": "Adjustment", "ADJ_CREDIT": "Adjustment",
+                "ANNUAL_ADJUSTMENT": "Adjustment"}
 _MATCHABLE = {"Rent", "MR", "Claim", "EOL", "Adjustment"}
 
 

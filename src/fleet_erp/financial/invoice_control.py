@@ -22,6 +22,7 @@ import pandas as pd
 
 from fleet_erp.financial import cashflow_asset as ca
 from fleet_erp.financial import engine as fe
+from fleet_erp.financial.labels import legacy_key, rate_label
 from fleet_erp.store import invoices as inv
 
 CATEGORIES = ("rent", "maintenance", "claims")
@@ -216,7 +217,8 @@ class Control:
         basis = x.get("quantity_unit") or (fe._QTY_UNIT.get(lev["basis"]) if lev else None)
         lab = x["rate_label"]
         rest = lab[len(eid):].strip() if eid and lab.startswith(eid) else ""
-        return {"key": lab, "rate_label": lab, "label": f"{eid} · {rest}" if rest else lab, "event_id": eid,
+        nice = lab if (not rest or rest.startswith("·")) else f"{eid} · {rest}"
+        return {"key": lab, "rate_label": lab, "label": nice, "event_id": eid,
                 "event_name": self.event_names.get((eid or "").upper()) or eid, "unit_id": uid,
                 "serial": x["serial"], "unit_kind": "AIRFRAME" if kind in ("AIRFRAME", "AIRCRAFT") else kind or None,
                 "position": self._static_position(uid), "basis": basis, "currency": x["currency"],
@@ -238,7 +240,15 @@ class Control:
     def column(self, label: str) -> dict | None:
         if _nl(label) == _nl(RENT):
             return self.rent_column() if self.rent else None
-        return next((c for c in self.columns if _nl(c["rate_label"]) == _nl(label)), None)
+        hit = next((c for c in self.columns if _nl(c["rate_label"]) == _nl(label)), None)
+        if hit is None and label:
+            # a Rate_Label stored in the earlier wording ("PRSV ESN 900111"): same event and serial
+            from fleet_erp.financial.labels import legacy_key
+            k = legacy_key(label)
+            if k is not None:
+                cands = [c for c in self.columns if _s(c["event_id"]) == k[0] and k[1] in (_s(c["unit_id"]), _s(c["serial"]))]
+                hit = cands[0] if len(cands) == 1 else None
+        return hit
 
     def rent_column(self) -> dict:
         cur = next((x["currency"] for x in self.lines if x["line_type"] == "RENT"), self.lease["currency"])
@@ -475,6 +485,12 @@ def match_line(ln: dict, cands: list[dict], serials: set[str]) -> dict:
                 {"rate_label": None, "confidence": 0.0, "note": "the lease has no rent"})
     mr = [c for c in cands if c["rate_label"] != RENT]
     prop = by_label.get(_nl(ln.get("Rate_Label")))
+    if prop is None and _s(ln.get("Rate_Label")):
+        # a label in the earlier wording ("PRSV ESN 900111") or another position text: event + serial
+        k = legacy_key(_s(ln.get("Rate_Label")))
+        if k is not None:
+            hit = [c for c in mr if _s(c["event_id"]).upper() == k[0].upper() and k[1] in (_s(c["unit_id"]), _s(c["serial"]))]
+            prop = hit[0] if len(hit) == 1 else None
     if prop is not None and prop["rate_label"] == RENT:
         prop = None
     if prop is None and _s(ln.get("Event_ID")):
@@ -683,7 +699,7 @@ def _rate_label_of(ln: dict, control: Control) -> str | None:
     eid, uid = _s(ln.get("Event_ID")), _s(ln.get("Unit_ID"))
     if not eid:
         return None
-    want = control.fleet.label(uid or None, eid)
+    want = control.fleet.label(uid or None, eid, control.lease)
     if control.column(want) is not None and _nl(want) != _nl(RENT):
         return control.column(want)["rate_label"]
     hit = [c for c in control.columns if c["event_id"] == eid and (not uid or uid in (c["unit_id"], c["serial"]))]
@@ -1402,19 +1418,23 @@ def global_candidates(ds, month=None) -> list[dict]:
                 units = [a]
             else:
                 k = ev_kind.get(e.upper(), "")
-                units = ([u for u in (f.get("LH"), f.get("RH")) if u] if k == "ENGINE" else
-                         [f["APU"]] if k == "APU" and f.get("APU") else []) or [a]
+                own = {w["unit_id"] for w in fm.lease_events if w["lease_id"] == l["lease_id"] and w["event_id"] == e
+                       and w["unit_id"]}
+                units = [u for u in ([u for u in (f.get("LH"), f.get("RH")) if u] if k == "ENGINE" else
+                                     [f["APU"]] if k == "APU" and f.get("APU") else []) if u not in own] or [a]
+            others = any(w["unit_id"] for w in fm.lease_events if w["lease_id"] == l["lease_id"] and w["event_id"] == e)
             for u in units:
                 if (e, u) in seen:
                     continue
                 seen.add((e, u))
                 k = kinds.get(u) or ("ENGINE" if pos.get(u) in ("LH", "RH") else "APU" if pos.get(u) == "APU" else "")
+                # the label rule of financial/labels.py (same as Cash Flows and Rates)
                 if u == a and l["asset_kind"] == "AIRCRAFT":
                     lab, k = e, "AIRFRAME"
-                elif k == "ENGINE" or (u == a and l["asset_kind"] == "ENGINE"):
-                    lab = f"{e} ESN {u}"
+                elif v["unit_id"] or l["asset_kind"] != "AIRCRAFT":
+                    lab = rate_label(e, u, pos)
                 else:
-                    lab = f"{e} S/N {u}"
+                    lab = rate_label(e, None, pos, covered=[u], others=others)
                 out.append({**base, "rate_label": lab, "event_id": e, "unit_id": u,
                             "serial": f.get("msn") if k == "AIRFRAME" else u, "position": pos.get(u),
                             "basis": fe._QTY_UNIT.get(v["basis"], v["basis"])})
@@ -1562,8 +1582,7 @@ def invoice_list(docs: dict, lines: list[dict], ds, f: dict) -> list[dict]:
         assets = sorted({leases.get(l, {}).get("asset") for l in lids} - {None, ""}
                         | ({_s(d.get("asset_id"))} - {""}))
         units = {_s(x.get(c)) for x in lns for c in ("Unit_ID", "Asset_Ref")} - {""}
-        units |= {_s(x.get("Rate_Label")).split()[-1] for x in lns
-                  if re.search(r"\b(ESN|S/N)\b", _s(x.get("Rate_Label")))}
+        units |= {k[1] for k in (legacy_key(_s(x.get("Rate_Label"))) for x in lns) if k is not None and k[1]}
         cats = {line_category(x) for x in lns} - {None}
         meta = doc_meta(d)
         if meta["category"]:

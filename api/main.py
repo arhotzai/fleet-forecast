@@ -879,6 +879,15 @@ def forecast_events():
     return _events(ds) if ds is not None else []
 
 
+@app.get("/forecast/missing-status")
+def forecast_missing_status():
+    """Unit × event with no status (no Unit_Status counter / Last_SV_Date, no Event_History): not
+    projected anywhere (Event Log, dashboard, cash flows) — listed here so the user can add it."""
+    ds = _ds()
+    proj = STATE.get("proj") if ds is not None else None
+    return list(getattr(proj, "missing_status", None) or [])
+
+
 @app.get("/llps")
 def llps():
     ds = _ds()

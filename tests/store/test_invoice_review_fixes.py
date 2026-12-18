@@ -93,12 +93,12 @@ def L(desc, lt, amount, label=None, y=2026, m=10, qty=None, unit=None, rate=None
 DOCS = {
     "INV-QIC-2610": {"invoice_date": "2026-11-03", "asset_ref": "MSN 9911", "category": "maintenance", "lines": [
         L("No. 1 Engine (ESN QE201) Performance Restoration Reserve 305 EFH @ USD 110.00", "MR", 33550.00,
-          "PRSV ESN QE201", qty=305, unit="EFH", rate=110.00),
-        L("Engine Pos. 2 PR Reserve 310 EFH @ 113.30", "MR", 35123.00, "PRSV ESN QE202", qty=310, unit="EFH",
+          "PRSV · LH QE201", qty=305, unit="EFH", rate=110.00),
+        L("Engine Pos. 2 PR Reserve 310 EFH @ 113.30", "MR", 35123.00, "PRSV · RH QE202", qty=310, unit="EFH",
           rate=113.30),
         L("LLP Reserve Eng #1 150 Cycles @ 60.00", "MR", 9000.00, None, qty=150, unit="Cycles", rate=60.0, ev="LLP"),
-        L("LLP Reserve Eng #2 165 Cycles @ 60.00", "MR", 9900.00, "LLP ESN QE202", qty=165, unit="Cycles", rate=60.0),
-        L("APU Reserve 210 APU Hrs @ 25.00", "MR", 5250.00, "APU_SV S/N QA801", qty=210, unit="APU Hrs", rate=25.0),
+        L("LLP Reserve Eng #2 165 Cycles @ 60.00", "MR", 9900.00, "LLP · RH QE202", qty=165, unit="Cycles", rate=60.0),
+        L("APU Reserve 210 APU Hrs @ 25.00", "MR", 5250.00, "APU_SV · APU QA801", qty=210, unit="APU Hrs", rate=25.0),
         L("Airframe Heavy Check Reserve (6Y) - monthly", "MR", 8000.00, None, ev="6Y"),
         L("Late payment interest Sep 2026", "Other", 120.00, None)]},
     "RNT-QIC-2610": {"invoice_date": "2026-09-25", "asset_ref": "TS-QIC", "category": "rent", "lines": [
@@ -106,12 +106,12 @@ DOCS = {
           rate=255000)]},
     "CN-QIC-0007": {"invoice_date": "2026-11-20", "asset_ref": "MSN 9911", "category": "maintenance",
                     "doc_type": "credit_note", "refers_to_invoice_no": "INV-QIC-2610", "lines": [
-        L("Credit: LLP Reserve Eng #2 - 10 cycles over-billed (ref INV-QIC-2610)", "MR", -600.00, "LLP ESN QE202",
+        L("Credit: LLP Reserve Eng #2 - 10 cycles over-billed (ref INV-QIC-2610)", "MR", -600.00, "LLP · RH QE202",
           qty=-10, unit="Cycles", rate=60.0, y=None, m=None)]},
     "CLM-QIC-001": {"invoice_date": "2026-06-20", "asset_ref": "ESN QE202", "category": "claims", "lines": [
-        L("Reimbursement PRSV ESN QE202 (shop visit Mar-May 2026)", "MR", 1010197.00, "PRSV ESN QE202", m=6)]},
+        L("Reimbursement PRSV ESN QE202 (shop visit Mar-May 2026)", "MR", 1010197.00, "PRSV · RH QE202", m=6)]},
     "CLM-QIC-002": {"invoice_date": "2026-07-01", "asset_ref": "QE202", "category": "claims", "lines": [
-        L("Reimbursement PRSV ESN QE202 shop visit 2026", "MR", 5200000.0, "PRSV ESN QE202", m=6)]},
+        L("Reimbursement PRSV ESN QE202 shop visit 2026", "MR", 5200000.0, "PRSV · RH QE202", m=6)]},
     "RNT-EUR-1": {"invoice_date": "2026-10-01", "asset_ref": "TS-QIC", "category": "rent", "currency": "EUR",
                   "lines": [L("Monthly rent Oct 2026", "Rent", 255000.0, "Rent", ccy="EUR")]},
     "INV-QIC-2611": {"invoice_date": "2026-12-02", "asset_ref": "TS-QIC", "category": "maintenance", "lines": [
@@ -219,17 +219,17 @@ def test_claim_balance_at_induction_matches_the_lessor_and_the_cash_flow():
     sh["Lease_Events"][0]["Params"] = json.dumps({"reimbursement": "lesser_of_cost", "claim_balance_at": "induction"})
     ds = ic._est_dataset({k: pd.DataFrame(v) for k, v in sh.items()})
     ctl = ic.Control(ds, _proj(), "L-QIC")
-    assert ctl.claims[("2026-05-01", "PRSV ESN QE202")]["estimate"] == 1010197.00
-    b = ctl.claim_basis[("2026-05-01", "PRSV ESN QE202")]
+    assert ctl.claims[("2026-05-01", "PRSV · RH QE202")]["estimate"] == 1010197.00
+    b = ctl.claim_basis[("2026-05-01", "PRSV · RH QE202")]
     assert (b["balance_at"], b["balance"], b["balance_return"]) == ("induction", 1010197.00, 1036256.00)
     from fleet_erp.financial import cashflow_asset as ca
     cf = ca.cashflow_by_asset(ds, _proj(), "TS-QIC", mode="combined")
-    may = {x["line_type"]: x["amount"] for x in cf["lines"] if x["rate_label"] == "PRSV ESN QE202"
+    may = {x["line_type"]: x["amount"] for x in cf["lines"] if x["rate_label"] == "PRSV · RH QE202"
            and x["month"] == "2026-05-01"}
     assert may["MR_CLAIM"] == -1010197.00 and may["MR_BALANCE"] == 26059.00     # May MR stays in the reserve
     # default: the engine as before (balance in the return month)
     ds0 = ic._est_dataset({k: pd.DataFrame(v) for k, v in sheets().items()})
-    assert ic.Control(ds0, _proj(), "L-QIC").claims[("2026-05-01", "PRSV ESN QE202")]["estimate"] == 1036256.00
+    assert ic.Control(ds0, _proj(), "L-QIC").claims[("2026-05-01", "PRSV · RH QE202")]["estimate"] == 1036256.00
 
 
 def _proj():
@@ -279,8 +279,8 @@ def test_approved_with_difference_is_out_of_the_close_total(api):
     mr = up(c, "INV-QIC-2610")
     assert decide(c, mr["doc_id"], [1], "approve").status_code == 200      # 33,550 vs 34,556.50
     oct_ = c.get("/db/invoice-control/close-estimates?month=2026-10").json()
-    assert all(x["rate_label"] != "PRSV ESN QE201" for x in oct_["lines"])
-    (b,) = [x for x in oct_["approved_with_difference"] if x["rate_label"] == "PRSV ESN QE201"]
+    assert all(x["rate_label"] != "PRSV · LH QE201" for x in oct_["lines"])
+    (b,) = [x for x in oct_["approved_with_difference"] if x["rate_label"] == "PRSV · LH QE201"]
     assert (b["estimate"], b["invoiced"], b["difference"], b["amount_to_book"]) == (34556.50, 33550.00, -1006.50, 0.0)
     to_pay = next(t["estimate"] for t in oct_["totals"] if t["direction"] == "to_pay")
     assert to_pay == round(sum(x["estimate"] for x in oct_["lines"] if x["direction"] == "to_pay"), 2)
@@ -308,7 +308,7 @@ def test_credit_note_inherits_the_lease_and_month_of_its_invoice(api):
     finally:
         DOCS["CN-QIC-0007"]["asset_ref"] = "MSN 9911"
     assert (cn["lease_id"], cn["lease_reason"], cn["needs_lease"]) == ("L-QIC", "refers to invoice INV-QIC-2610", False)
-    assert cn["lines"][0]["cell"] == {"category": "maintenance", "month": "2026-10-01", "rate_label": "LLP ESN QE202"}
+    assert cn["lines"][0]["cell"] == {"category": "maintenance", "month": "2026-10-01", "rate_label": "LLP · RH QE202"}
     assert sh  # fixture untouched
 
 
@@ -402,12 +402,12 @@ def test_reopen_reverses_the_postings_and_the_cash_flow_estimate_returns(api):
     assert r.status_code == 200 and r.json()["status"] == "pending_approval"
     assert ledger(c) == [("INV-QIC-2610/1", "Accrual", 33550.0), ("INV-QIC-2610/1 reopened", "Accrual", -33550.0)]
     cf = c.get("/finance/cashflows/asset?asset=TS-QIC&mode=combined&from=2026-10&to=2026-10").json()
-    acc = [x for x in cf["lines"] if x["rate_label"] == "PRSV ESN QE201" and x["line_type"] == "MR_ACCRUAL"]
+    acc = [x for x in cf["lines"] if x["rate_label"] == "PRSV · LH QE201" and x["line_type"] == "MR_ACCRUAL"]
     assert [(x["amount"], x["source"]) for x in acc] == [(34556.50, "estimate")]
     assert decide(c, mr["doc_id"], [1], "approve").status_code == 200                 # approved again
     assert ledger(c)[-1] == ("INV-QIC-2610/1 (2)", "Accrual", 33550.0)
     cf = c.get("/finance/cashflows/asset?asset=TS-QIC&mode=combined&from=2026-10&to=2026-10").json()
-    acc = [x for x in cf["lines"] if x["rate_label"] == "PRSV ESN QE201" and x["line_type"] == "MR_ACCRUAL"]
+    acc = [x for x in cf["lines"] if x["rate_label"] == "PRSV · LH QE201" and x["line_type"] == "MR_ACCRUAL"]
     assert sum(x["amount"] for x in acc) == 33550.0
     assert decide(c, mr["doc_id"], [2], "reopen", reason="x").status_code == 409     # not approved
 
@@ -417,8 +417,8 @@ def test_split_a_combined_line_across_rates(api):
     c = api
     db(c)
     nv = up(c, "INV-QIC-2611")
-    body = {"doc_id": nv["doc_id"], "line_no": 1, "parts": [{"rate_label": "PRSV ESN QE201", "amount": 35123.00,
-                                                             "quantity": 310}, {"rate_label": "PRSV ESN QE202",
+    body = {"doc_id": nv["doc_id"], "line_no": 1, "parts": [{"rate_label": "PRSV · LH QE201", "amount": 35123.00,
+                                                             "quantity": 310}, {"rate_label": "PRSV · RH QE202",
                                                                                 "amount": 35000.00}]}
     r = c.post("/db/invoice-control/L-QIC/split", json=body)
     assert r.status_code == 400 and "add up to 70,123.00" in r.json()["detail"]
@@ -426,7 +426,7 @@ def test_split_a_combined_line_across_rates(api):
     r = c.post("/db/invoice-control/L-QIC/split", json=body)
     assert r.status_code == 200, r.text
     assert [(x["line_no"], x["rate_label"], x["amount"], x["split_from"]) for x in r.json()["lines"]] == \
-        [("1-1", "PRSV ESN QE201", 35123.0, "1"), ("1-2", "PRSV ESN QE202", 35123.0, "1")]
+        [("1-1", "PRSV · LH QE201", 35123.0, "1"), ("1-2", "PRSV · RH QE202", 35123.0, "1")]
     assert decide(c, nv["doc_id"], ["1-1"], "approve").status_code == 200
 
 
@@ -435,7 +435,7 @@ def test_fallback_uses_position_words():
     ds = ic._est_dataset({k: pd.DataFrame(v) for k, v in sheets().items()})
     ctl = ic.Control(ds, _proj(), "L-QIC")
     (ln,) = ic.match_lines([L("LLP Reserve Eng #1 150 Cycles @ 60.00", "MR", 9000.0, ev="LLP")], ctl, "2026-10")
-    assert (ln["Rate_Label"], ln["match"]["note"]) == ("LLP ESN QE201", "position LH")
+    assert (ln["Rate_Label"], ln["match"]["note"]) == ("LLP · LH QE201", "position LH")
     (ln,) = ic.match_lines([L("LLP reserves both engines", "MR", 18600.0, ev="LLP")], ctl, "2026-10")
     assert ln["Rate_Label"] is None and ln["match"]["note"] == "2 LLP rates fit (LH, RH) — pick one"
 

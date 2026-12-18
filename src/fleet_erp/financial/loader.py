@@ -401,8 +401,9 @@ def _load(ds, fm: FinanceModel) -> None:
                 issues.append(("WARNING", f"{where}: unknown Adjustment_Method '{adj_id}' — ignored."))
                 adj_id = ""
             elif _d(r.get("Adjustment_Date")) is None:
-                issues.append(("WARNING", f"{where}: Adjustment_Method needs an Adjustment_Date — ignored."))
-                adj_id = ""
+                # alignment #8: no date = adjusted at each year end (posted on 1 January for the closed year)
+                issues.append(("INFO", f"{where}: no Adjustment_Date — the annual adjustment is made at each "
+                                       "year end (posted in January for the year before)."))
         basis = _s(r.get("Basis"), "FH").upper()
         if basis not in ("FH", "FC", "MONTH", "APU_HR"):
             issues.append(("WARNING", f"{where}: unknown Basis '{basis}', using FH."))
@@ -427,7 +428,8 @@ def _load(ds, fm: FinanceModel) -> None:
             "delivery_condition": dc,
             "eol_direction": direction,
             "adjustment_method": adj_id or None,
-            "adjustment_date": _d(r.get("Adjustment_Date")) if adj_id else None,
+            "adjustment_date": (_d(r.get("Adjustment_Date")) or pd.Timestamp(year=(_d(r.get("Rate_Start_Date")) or pd.Timestamp("2000-01-01")).year + 1, month=1, day=1))
+            if adj_id else None,
             "params": params,
             "period_no": _int(r.get("Period_No")),
             "esc_freq": _freq(r.get("Escalation_Frequency"), issues, where),

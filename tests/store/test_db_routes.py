@@ -805,7 +805,7 @@ def test_rate_setting_switch_and_running_rate(api):
     assert "running" in card                     # computed by the forecast (may be empty without utilisation)
     r = c.post("/db/rates/3714/setting", json={"event_id": "PRSV", "mode": "annual_reconciliation"}, headers=as_("A"))
     card = c.get("/db/rates/3714", headers=as_("A")).json()["cards"][0]
-    assert card["adjustment"] == {"method": "ANNUAL_TRUE_UP", "date": "2026-01-01"}
+    assert card["adjustment"] == {"method": "ANNUAL_TRUE_UP", "date": "2026-01-01", "mode": "annual"}
     assert c.post("/db/rates/3714/setting", json={"event_id": "X", "mode": "monthly"}, headers=as_("A")).status_code == 404
 
 
@@ -928,7 +928,8 @@ def test_special_provision_rent_reduction(api):
     assert r.status_code == 200, r.text
     got = r.json()
     assert got["rows"] == [{"Unit_ID": "V99001", "Tail": "SX-DVS", "Position": "#1", "Installed_Date": "2026-03-16",
-                            "Removed_Date": "2026-05-10", "Notes": ""}]
+                            "Removed_Date": "2026-05-10", "Notes": "", "Installed_TSN": None, "Installed_CSN": None,
+                            "Removed_TSN": None, "Removed_CSN": None}]
     assert got["issues"] and "no aircraft" in got["issues"][0]
     assert c.post("/db/movements/save", json={"rows": got["rows"]}, headers=as_("A")).status_code == 200
     v = c.get("/db/provisions/3714", headers=as_("A")).json()

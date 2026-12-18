@@ -109,7 +109,7 @@ def extract_invoice_lines(data: bytes, content_type: str, file_name: str = "",
                    + json.dumps(hints, separators=(",", ":"), default=str)[:20000])
     if candidates:
         prompt += ("\n\nCandidate rates of this lease (set Rate_Label to one rate_label, or 'Rent', "
-                   "or null):\n" + json.dumps(candidates, separators=(",", ":"), default=str)[:20000])
+                   "or null):\n" + json.dumps(candidates, separators=(",", ":"), default=str, ensure_ascii=False)[:20000])
     msg, out = _ask(client, key, _SYSTEM, [block, {"type": "text", "text": prompt}], SCHEMA, 16000,
                     "The invoice is too long to read in one go.")
     lines = []

@@ -122,8 +122,8 @@ def test_i1_upload_match_approve_reject_and_cash_flow(api, monkeypatch):
     assert (up["lease_id"], up["asset_id"], up["needs_lease"]) == ("L-INV", "TS-INV", False)
     assert (up["status"], up["invoice_no"], up["month"]) == ("pending_approval", "INV-0001", "2026-10-01")
     cands = {x["rate_label"]: x for x in seen[0]}
-    assert cands["PRSV ESN 900222"]["position"] == "RH" and cands["PRSV ESN 900222"]["serial"] == "900222"
-    assert cands["Rent"]["basis"] == "MONTH" and cands["APU S/N 7001"]["basis"] == "APUH"
+    assert cands["PRSV · RH 900222"]["position"] == "RH" and cands["PRSV · RH 900222"]["serial"] == "900222"
+    assert cands["Rent"]["basis"] == "MONTH" and cands["APU · APU 7001"]["basis"] == "APUH"
     lines = up["lines"]
     assert set(lines[0]) == {"doc_id", "invoice_no", "line_no", "status", "amount", "description", "line_type",
                              "month", "quantity", "quantity_unit", "rate", "currency", "rate_label", "event_id",
@@ -131,20 +131,20 @@ def test_i1_upload_match_approve_reject_and_cash_flow(api, monkeypatch):
                              "doc_type", "role", "role_note", "category", "split_from", "decision_note", "checks",
                              "needs"}
     assert [(x["line_no"], x["rate_label"], x["matched"]) for x in lines] == [
-        ("1", "PRSV ESN 900111", True), ("2", "PRSV ESN 900222", True), ("3", "LLP ESN 900111", True),
-        ("4", "APU S/N 7001", True), ("5", "6Y", True), ("6", "Rent", True), ("7", None, False)]
-    assert lines[1]["cell"] == {"category": "maintenance", "month": "2026-10-01", "rate_label": "PRSV ESN 900222"}
+        ("1", "PRSV · LH 900111", True), ("2", "PRSV · RH 900222", True), ("3", "LLP · LH 900111", True),
+        ("4", "APU · APU 7001", True), ("5", "6Y", True), ("6", "Rent", True), ("7", None, False)]
+    assert lines[1]["cell"] == {"category": "maintenance", "month": "2026-10-01", "rate_label": "PRSV · RH 900222"}
     assert lines[1]["confidence"] == 0.95 and lines[6]["cell"] is None
     cells = {x["rate_label"]: x for x in up["cells"]}
-    assert (cells["PRSV ESN 900222"]["estimate"], cells["PRSV ESN 900222"]["invoiced"],
-            cells["PRSV ESN 900222"]["flagged"]) == (30160.00, 30000.00, True)
+    assert (cells["PRSV · RH 900222"]["estimate"], cells["PRSV · RH 900222"]["invoiced"],
+            cells["PRSV · RH 900222"]["flagged"]) == (30160.00, 30000.00, True)
     assert cells["Rent"]["difference"] == 2000.00 and cells["6Y"]["flagged"] is False
     # nothing reaches the calculations before a decision
     assert _export(c).get("MR_Ledger") is None or _export(c)["MR_Ledger"].empty
 
     g = _grid(c)
     row = g["rows"][0]["cells"]
-    assert row["APU S/N 7001"]["status"] == "to_review" and row["APU S/N 7001"]["explanation"]["category"] == "wrong_rate"
+    assert row["APU · APU 7001"]["status"] == "to_review" and row["APU · APU 7001"]["explanation"]["category"] == "wrong_rate"
     assert [o["line_no"] for o in g["other_lines"]] == ["7"]
     assert g["documents"][0]["doc_id"] == up["doc_id"] and g["documents"][0]["status"] == "pending_approval"
 
@@ -178,17 +178,17 @@ def test_i1_upload_match_approve_reject_and_cash_flow(api, monkeypatch):
     # the per-asset cash flow shows the approved amounts as invoiced; the rejected rent stays an estimate
     cf = c.get("/finance/cashflows/asset?asset=TS-INV&mode=combined&from=2026-10&to=2026-10", headers=as_()).json()
     mr = {x["rate_label"]: x for x in cf["lines"] if x["line_type"] == "MR_ACCRUAL"}
-    want = {"PRSV ESN 900111": (30000.00, 31200.00), "PRSV ESN 900222": (30000.00, 30160.00),
-            "LLP ESN 900111": (9480.00, 9000.00), "APU S/N 7001": (8125.00, 7500.00), "6Y": (12500.00, 12480.00)}
+    want = {"PRSV · LH 900111": (30000.00, 31200.00), "PRSV · RH 900222": (30000.00, 30160.00),
+            "LLP · LH 900111": (9480.00, 9000.00), "APU · APU 7001": (8125.00, 7500.00), "6Y": (12500.00, 12480.00)}
     for lab, (amt, est) in want.items():
         assert (mr[lab]["amount"], mr[lab]["source"], mr[lab]["estimate_amount"]) == (amt, "invoiced", est), lab
     rent = next(x for x in cf["lines"] if x["line_type"] == "RENT")
     assert (rent["amount"], rent["source"]) == (300000.00, "estimate")
-    assert mr["PRSV ESN 900111"]["quantity"] == 300.0                          # our utilisation stays
+    assert mr["PRSV · LH 900111"]["quantity"] == 300.0                          # our utilisation stays
 
     g = _grid(c)["rows"][0]["cells"]
-    assert g["PRSV ESN 900111"]["status"] == "approved_with_difference" and g["6Y"]["status"] == "approved"
-    assert g["PRSV ESN 900111"]["estimate"] == 31200.00                       # the estimate never becomes invoiced
+    assert g["PRSV · LH 900111"]["status"] == "approved_with_difference" and g["6Y"]["status"] == "approved"
+    assert g["PRSV · LH 900111"]["estimate"] == 31200.00                       # the estimate never becomes invoiced
     rg = _grid(c, "rent")["rows"][0]["cells"]["Rent"]
     assert (rg["status"], rg["invoiced"], rg["lines"][0]["status"]) == ("rejected", 302000.00, "rejected")
 
@@ -196,7 +196,7 @@ def test_i1_upload_match_approve_reject_and_cash_flow(api, monkeypatch):
 def test_assign_and_approve_whole_invoice(api, monkeypatch):
     c = api
     _db(c)
-    _reader(monkeypatch, [fx._ln(1, "Engine Reserves – Oct 2026", "MR", 30160.00, "PRSV ESN 900111"),
+    _reader(monkeypatch, [fx._ln(1, "Engine Reserves – Oct 2026", "MR", 30160.00, "PRSV · LH 900111"),
                           fx._ln(2, "Basic Rent October 2026", "Rent", 300000.00, "Rent")], invoice_no="INV-0002")
     up = _upload(c, "rent").json()
     did = up["doc_id"]
@@ -220,8 +220,8 @@ def test_assign_and_approve_whole_invoice(api, monkeypatch):
     assert r.status_code == 200, r.text
     a = r.json()
     assert set(a) == {"doc_id", "status", "line", "cells", "checks", "needs_confirmation"}
-    assert a["status"] == "pending_approval" and a["line"]["rate_label"] == "PRSV ESN 900222"
-    assert a["line"]["cell"] == {"category": "maintenance", "month": "2026-10-01", "rate_label": "PRSV ESN 900222"}
+    assert a["status"] == "pending_approval" and a["line"]["rate_label"] == "PRSV · RH 900222"
+    assert a["line"]["cell"] == {"category": "maintenance", "month": "2026-10-01", "rate_label": "PRSV · RH 900222"}
     assert (a["cells"][0]["invoiced"], a["cells"][0]["flagged"], a["cells"][0]["status"]) == (30160.00, False, "to_review")
     assert c.post("/db/invoice-control/L-INV/assign", json={"doc_id": did, "line_no": 2, "rate_label": "6Y"},
                   headers=as_()).status_code == 409                           # approved lines are final
@@ -243,10 +243,10 @@ def test_reject_whole_invoice(api, monkeypatch):
     assert r.status_code == 200 and r.json()["status"] == "rejected" and r.json()["line_nos"] == ["1", "2"]
     wb = _export(c)
     assert wb.get("MR_Ledger") is None or wb["MR_Ledger"].empty
-    cell = _grid(c)["rows"][0]["cells"]["PRSV ESN 900111"]
+    cell = _grid(c)["rows"][0]["cells"]["PRSV · LH 900111"]
     assert (cell["status"], cell["estimate"]) == ("rejected", 31200.00)
     cf = c.get("/finance/cashflows/asset?asset=TS-INV&mode=combined&from=2026-10&to=2026-10", headers=as_()).json()
-    mr = next(x for x in cf["lines"] if x["line_type"] == "MR_ACCRUAL" and x["rate_label"] == "PRSV ESN 900111")
+    mr = next(x for x in cf["lines"] if x["line_type"] == "MR_ACCRUAL" and x["rate_label"] == "PRSV · LH 900111")
     assert (mr["amount"], mr["source"]) == (31200.00, "estimate")
 
 
@@ -310,9 +310,9 @@ def test_global_upload_finds_the_lease_from_the_asset(api, monkeypatch):
         ("L-INV", "TS-INV", False, "asset", "maintenance")
     assert up["detected"] == {"lessor": "Fictional Lessor One", "asset_ref": "TS-INV", "lease_id": None,
                               "category": "maintenance", "doc_type": "invoice", "refers_to_invoice_no": None}
-    assert {x["lease_id"] for x in seen[0]} == {"L-INV"} and "PRSV ESN 900222" in {x["rate_label"] for x in seen[0]}
-    assert [x["rate_label"] for x in up["lines"]] == ["PRSV ESN 900111", "PRSV ESN 900222", "LLP ESN 900111",
-                                                      "APU S/N 7001", "6Y", "Rent", None]
+    assert {x["lease_id"] for x in seen[0]} == {"L-INV"} and "PRSV · RH 900222" in {x["rate_label"] for x in seen[0]}
+    assert [x["rate_label"] for x in up["lines"]] == ["PRSV · LH 900111", "PRSV · RH 900222", "LLP · LH 900111",
+                                                      "APU · APU 7001", "6Y", "Rent", None]
     assert len(up["cells"]) == 6
     doc = next(x for x in c.get("/documents", headers=as_()).json() if x["doc_id"] == up["doc_id"])
     assert (doc["lease_id"], doc["asset_id"]) == ("L-INV", "TS-INV")
@@ -336,7 +336,7 @@ def test_global_upload_unsure_then_the_user_picks_the_lease(api, monkeypatch):
     assert r.status_code == 200, r.text
     got = r.json()
     assert (got["lease_id"], got["needs_lease"]) == ("L-INV", False)
-    assert [x["rate_label"] for x in got["lines"]] == ["PRSV ESN 900111", "PRSV ESN 900222"]   # the model's picks, checked
+    assert [x["rate_label"] for x in got["lines"]] == ["PRSV · LH 900111", "PRSV · RH 900222"]   # the model's picks, checked
     assert c.post(f"/db/invoice-control/documents/{did}/lease", json={"lease_id": "L-NONE"},
                   headers=as_()).status_code == 404
     # review screen + the PDF inline
@@ -344,7 +344,7 @@ def test_global_upload_unsure_then_the_user_picks_the_lease(api, monkeypatch):
     assert set(rv) == {"document", "file_url", "lease_id", "asset_id", "category", "needs_lease", "lease_candidates",
                        "lines", "cells"}
     assert (rv["lease_id"], rv["category"], rv["document"]["board_status"]) == ("L-INV", "maintenance", "to_review")
-    assert [x["rate_label"] for x in rv["cells"]] == ["PRSV ESN 900111", "PRSV ESN 900222"]
+    assert [x["rate_label"] for x in rv["cells"]] == ["PRSV · LH 900111", "PRSV · RH 900222"]
     assert rv["cells"][0]["explanation"]["category"] == "escalation_not_applied"
     f = c.get(rv["file_url"], headers=as_())
     assert f.status_code == 200 and f.content.startswith(PDF) and f.headers["content-disposition"].startswith("inline")
@@ -451,7 +451,7 @@ def test_claims_upload_approve_posts_a_claim(api, monkeypatch):
     claim = abs(v["claim"])
     assert claim > 0
     _reader(monkeypatch, [dict(fx._ln(1, "PRSV reimbursement ESN 900111 shop visit June 2026", "MR", 250000.00,
-                                      "PRSV ESN 900111"), Month=9)], invoice_no="CL-0001")
+                                      "PRSV · LH 900111"), Month=9)], invoice_no="CL-0001")
     up = _upload(c, "claims", "2026-09").json()
     (cell,) = up["cells"]
     assert (cell["category"], cell["month"], cell["estimate"], cell["invoiced"], cell["status"]) == \
@@ -459,7 +459,7 @@ def test_claims_upload_approve_posts_a_claim(api, monkeypatch):
     assert cell["difference"] == round(250000.00 - claim, 2)
     assert up["lines"][0]["amount"] == -250000.00
     g = c.get("/db/invoice-control/L-INV?category=claims", headers=as_()).json()
-    assert g["rows"][0]["cells"]["PRSV ESN 900111"]["visit"]["visit_id"] == "900111|2026-06-10"
+    assert g["rows"][0]["cells"]["PRSV · LH 900111"]["visit"]["visit_id"] == "900111|2026-06-10"
     # 250,000 is over the reserve balance the claim draws on: the claim guard (review P1-1) stops a plain approve
     assert cell["claim_check"]["binding"] == "reserve balance" and cell["claim_check"]["over_limit"]
     assert cell["explanation"]["category"] == "over_balance"
@@ -488,7 +488,7 @@ P1 = fx.I1_LINES[0]                                   # PRSV ESN 900111, Oct 202
 
 
 def _cell_p1(c):
-    return _grid(c)["rows"][0]["cells"]["PRSV ESN 900111"]
+    return _grid(c)["rows"][0]["cells"]["PRSV · LH 900111"]
 
 
 def _ledger(c):
@@ -569,7 +569,7 @@ def test_replacing_invoice_takes_back_the_earlier_one(api, monkeypatch):
     assert docs[d1]["status"] == "rejected" and docs[up["doc_id"]]["status"] == "approved"
     # the per-asset cash flow shows the replacement only
     cf = c.get("/finance/cashflows/asset?asset=TS-INV&mode=combined&from=2026-10&to=2026-10", headers=as_()).json()
-    mr = [x for x in cf["lines"] if x["line_type"] == "MR_ACCRUAL" and x["rate_label"] == "PRSV ESN 900111"]
+    mr = [x for x in cf["lines"] if x["line_type"] == "MR_ACCRUAL" and x["rate_label"] == "PRSV · LH 900111"]
     assert round(sum(x["amount"] for x in mr), 2) == 31200.00 and {x["source"] for x in mr} == {"invoiced"}
 
 

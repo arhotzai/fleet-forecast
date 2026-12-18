@@ -264,3 +264,62 @@ or the rate's Lease_Events `Params`; no new notification kind.
   statuses.
 - **Decide body** — decision approve | approve_over_limit | approve_additional | reject | reject_duplicate |
   reopen; `reason`; `confirm`. Answer adds `skipped`.
+
+## Alignment round 2026-12-18 (backend: items 2, 4, 5, 6, 7, 8, 10, 12)
+
+- **#8 Annual adjustment** — a matrix rate whose adjustment is "Annually" (Lease_Events
+  `Adjustment_Method = ANNUAL_TRUE_UP`, written by `POST /db/rates/{lease}/setting` mode
+  `annual_reconciliation`): each month MR = the RATE CHARGED × FH (or the basis). The rate charged is the latest
+  Rate_History rate row (no table) effective ≤ the month, held flat until the next adjustment date; without one,
+  the previous year's adjusted rate escalated (the year's escalation factor). At each adjustment date
+  (`Adjustment_Date` + n years; blank = year end, posted in January for the year before) ratio = Σ FH ÷ Σ FC of
+  the year → matrix escalated to that year → adjusted rate; one line **`ANNUAL_ADJUSTMENT`** (label "Annual
+  adjustment", Line_Type Adjustment) = (adjusted − charged) × Σ FH of the year, > 0 debit to the lessee, < 0
+  credit, in the adjustment month; it moves the reserve balance (`balance_after`). Line `rate` = adjusted −
+  charged per unit; note "Annual adjustment YYYY-MM..YYYY-MM: FH/FC r → adjusted rate a vs rate charged c × q".
+  Projected years: the same on projected utilisation. Monthly adjustment unchanged (interpolated each month).
+  The computed adjustment replaces the former ADJ_DEBIT / ADJ_CREDIT of the annual method (MR_Ledger
+  adjustments stay ADJ_DEBIT / ADJ_CREDIT). The analyst's true-up examples give the same amounts.
+  Worked example (tests/finance/test_alignment_20261218.py): charged 251.00, 2026 = 2,800 FH / 1,400 FC →
+  2.0 → 260.00 × 1.035 = 269.10 → 50,680.00 debit in Jan 2027; 2027 charged 278.5185.
+- **#12 One rate** — `rates_view` cards: `label`, `rate_charged_now`, `charged_by_year` {year: rate},
+  `charged_source` (applied | forecast), `adjustment.mode` (monthly | annual). `GET /db/rates/{lease}` overlays the
+  forecast through `rates_view.charged_from_lines` (`running`, `history`, `rate_charged_now`, `charged_by_year`,
+  `charged_by_unit_year`): current year = the rate charged now; later years = the projected rates charged.
+  Consistency test: Rates "rate now" = Cash Flows MR_ACCRUAL rate of the status month = Invoice Controlling
+  `rate_in_force`; labels equal on Rates, Reserves, Cash Flows, Invoice Controlling.
+- **#6 Labels** — `financial/labels.py` (`rate_label`, `label_for_row`, `covered_now`, `positions`,
+  `legacy_key`): "PRSV · LH V13103"; an all-units row lists the units it covers now ("LLP · RH V13105 (other
+  units)" when other units have their own row, "PRSV · LH V1, RH V2" when none has); airframe / combined rate =
+  the event. Cash Flows `rate_label` per reserve uses the same rule (replaces "PRSV ESN …" / "… S/N …"); Invoice
+  Controlling columns and candidates follow it; stored Rate_Label values in the earlier wording still resolve
+  (event + serial). `GET /db/reserves/{lease}`: items carry `label` (balance_now entries too); a balance / claim
+  of a unit covered by the all-units row goes to that row (entry `unit_id`); **`orphans`** = balances / claims
+  with no matching rate, listed apart. `POST /db/reserves/{lease}/orphans/move` {event_id, unit_id, as_of,
+  to_event_id, to_unit_id, dry_run?} re-keys the MR_Opening_Balances row in one change (404 no balance / no such
+  rate, 409 the target already has a balance that day); remove = the existing row delete.
+- **#7 Delete a rate** — `DELETE /db/rates/{lease}/event` (and `/setting`) `?event_id&unit_id&drop_tables&dry_run`:
+  ids compared trimmed (blank / "nan" unit = all units); Lease_Events (every period) + Rate_History (+ with
+  drop_tables the Rate_Tables no other Lease_Events / Rate_History row of any lease uses) removed in ONE write
+  (store `delete_rate`) → {ok, removed: {lease_events, rate_history, rate_tables: [ids]}}; dry_run writes
+  nothing. `/event` and `/setting` POST routes also compare ids trimmed.
+- **#4 Start dates** — no MR before the rate's Rate_Start_Date, else the first Rate_History Effective_From of the
+  reserve; a start inside a month charges the days from it. Rent: nothing before Period 1's Period_Start ("Rent
+  charged from"); lease months before it still belong to Period 1 for the rates (MR is not tied to the rent start).
+- **#2 No status, no projection** — technical engine: an event with no status (no Unit_Status counter / TSN / CSN /
+  Last_SV_Date, no Event_History) is not projected (no shop visit, no reset, no redelivery check; airframe
+  24MT / 36MT / 48MT included) and is listed in `Projection.missing_status` [{unit_id, tail, kind, unit_type,
+  event_id, event_name, text}] → `GET /forecast/missing-status`. Status rows show `Status: missing`, series
+  `no_status`; EOL on such an event is not computed (warning). Config `Project_Without_Status = Yes` keeps the
+  earlier rule. The §10 visits = projection test still holds.
+- **#10 Unit type** — `technical.engine.infer_unit_types(ds)`: an installed engine / APU without a Components
+  Unit_Type takes it from Thrust_Map (aircraft type → Engine_Type matched to the Events type: same text, prefix,
+  or the one type sharing the longest leading text, e.g. V2527-A5 → V2500), else from the units of that kind on
+  aircraft of the same family. Used by the projection and the finance unit info. Missing text without a type:
+  "Engine V13103 has no engine type — set Unit_Type in My Database → Fleet → Engines & APUs (V2500 expected for
+  A320ceo); shop visits not projected." (reason `no_unit_type`); an inferred type is named in the not-in-Events text.
+- **#5 Samples** — LLP registry sample = every LLP_Registry column (Unit_Kind, Counter, SLSV, Expected_Date …) and
+  the reader takes Unit_Kind / Counter; `GET /db/movements/template` = every Unit_Movements column; the
+  installations reader (`_read_movements`) reads Installed_TSN / Installed_CSN (and Removed_TSN / Removed_CSN; TSN
+  as h:mm or hours). Test: each table sample's columns ⊇ the sheet's column registry (LLP_Catalog Price_History
+  is kept by the app). The full sample / template workbooks (assets/, built by scripts/) are not rebuilt here.

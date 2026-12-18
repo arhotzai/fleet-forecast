@@ -11,9 +11,13 @@ Spec: docs/finance/adjustment_ANNUAL_TRUE_UP.md
   asset's previous 12 HISTORICAL months, else Params initial_ratio / initial_derate,
   else the first month's ratio/derate. A year with ΣFC = 0 → no true-up; provisional
   carried forward.
-- ADJ = Σ_m (R_act × factor_m − billed_m) × units_m, rounded 2 dp (billed_m = the accrued rate,
-  i.e. R_prov × factor_m unless a Rate_History provisional row applied — rate_history.md step 6); > 0 ADJ_DEBIT,
-  < 0 ADJ_CREDIT, 0 → no line; dated Rₙ's month.
+- ADJ = Σ_m (R_act × factor_m − billed_m) × units_m, rounded 2 dp (billed_m = the accrued rate = the RATE
+  CHARGED: a Rate_History rate row (held flat until the next adjustment date), else R_prov × factor_m —
+  rate_history.md step 6); one line type ANNUAL_ADJUSTMENT ("Annual adjustment": > 0 debit to the lessee,
+  < 0 credit), 0 → no line; dated Rₙ's month; it moves the reserve balance.
+- Next year's rate charged = this year's adjusted rate escalated (R_prov of the next year = R_act of this
+  year, × the next year's escalation factor), unless a newer Rate_History row exists.
+- No Adjustment_Date: Rₙ = 1 January (year end).
 """
 
 from __future__ import annotations
@@ -123,13 +127,19 @@ class AnnualTrueUp(Method):
             lines.append({
                 **ctx["line"],
                 "month": post,
-                "type": "ADJ_DEBIT" if amount > 0 else "ADJ_CREDIT",
+                # one line type for both signs (alignment #8): > 0 debit to the lessee, < 0 credit
+                "type": "ANNUAL_ADJUSTMENT",
                 "amount": amount,
                 "units": sum(r["units"] for r in rows),
-                "rate": r_act - r_prov,
+                # per unit: adjusted rate − rate charged (of the year's last month)
+                "rate": r_act * rows[-1]["factor"] - rows[-1].get("billed_rate", r_prov * rows[-1]["factor"]),
                 "ratio": yr, "derate": yd,
                 "source": rows[-1].get("source", "PROJECTED"),
-                "note": (f"Annual true-up {rows[0]['month']:%Y-%m}..{rows[-1]['month']:%Y-%m}: "
-                         f"actual {r_act:.4f} vs provisional {r_prov:.4f} per unit"),
+                "note": (f"Annual adjustment {rows[0]['month']:%Y-%m}..{rows[-1]['month']:%Y-%m}: FH/FC "
+                         f"{yr:.2f} → adjusted rate {r_act * rows[-1]['factor']:.2f} vs rate charged "
+                         f"{rows[-1].get('billed_rate', r_prov * rows[-1]['factor']):.2f} × "
+                         f"{sum(r['units'] for r in rows):,.2f} — " + ("debit to the lessee" if amount > 0 else "credit to the lessee")),
+                "adjusted_rate": r_act * rows[-1]["factor"],
+                "charged_rate": rows[-1].get("billed_rate", r_prov * rows[-1]["factor"]),
             })
         return lines

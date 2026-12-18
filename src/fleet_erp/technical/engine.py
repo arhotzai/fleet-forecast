@@ -36,6 +36,9 @@ class Projection:
     # per unit × event monthly SLSV series (read-only output, used by the financial
     # layer for redelivery condition). Additive only — does not affect the projection.
     unit_series: list = None
+    # unit × event with no status (no Unit_Status counter / Last_SV_Date, no Event_History):
+    # not projected (alignment 2026-12-18 #2). [{unit_id, tail, kind, unit_type, event_id, event_name, text}]
+    missing_status: list = None
 
 
 def _sv_label(position: str, event: str, is_llp: bool, unit_id: str | None = None) -> str:
@@ -64,6 +67,17 @@ def _config(ds: Dataset) -> dict:
 
 
 PRORATE_SETTING = "LLP_Prorate_By_Aircraft"
+# Config Project_Without_Status = Yes → an event with no status is projected from zero (the old rule);
+# default: an event with no status is not projected and is listed in Projection.missing_status.
+NO_STATUS_SETTING = "Project_Without_Status"
+
+
+def project_without_status(ds) -> bool:
+    try:
+        v = _config(ds).get(NO_STATUS_SETTING)
+    except Exception:
+        return False
+    return str(v).strip().upper() in ("YES", "Y", "TRUE", "1", "ON")
 
 
 def prorate_on(ds) -> bool:
@@ -311,7 +325,12 @@ def _initial_status(ds: Dataset) -> dict[tuple[str, str], dict]:
         fc_counter = (max(0.0, csn - csn_lsv)
                       if not np.isnan(csn) and not np.isnan(csn_lsv) else np.nan)
         drv = str(r.get("Driver") or "").strip().upper() or None
+        lsv = pd.to_datetime(r.get("Last_SV_Date"), errors="coerce") if "Last_SV_Date" in us.columns else None
         out[key] = {
+            # a status = Last_SV_Date or any counter (same rule as the finance side's has_status)
+            "last_sv": (lsv is not None and not pd.isna(lsv))
+                       or any(not np.isnan(_num(r.get(c))) for c in ("TSN", "CSN", "CSN_At_LSV", "TSN_At_LSV")
+                              if c in us.columns),
             # per-component driver (authoritative; the database is the master).
             "driver": drv,
             # raw SLSV per unit — NaN preserved so the engine can tell blank from zero.
@@ -463,6 +482,96 @@ def _unit_types(ds) -> dict:
     return out
 
 
+def _txt(v) -> str:
+    return v.strip() if isinstance(v, str) else ("" if v is None or pd.isna(v) else str(v).strip())
+
+
+def infer_unit_types(ds) -> dict:
+    """Installed engine / APU with no Unit_Type in Components → {serial: {type, kind, source, family}}
+    (alignment 2026-12-18 #10). The type is taken, in this order, from
+      1. Thrust_Map: the aircraft type's Engine_Type (engines only), matched to an Events Unit_Type of
+         kind ENGINE (same text, or one starts with the other: V2500-A5 ↔ V2500);
+      2. the aircraft family: the type the other units of that kind carry on aircraft of the same family.
+    A unit with a Components Unit_Type is never changed. Never raises."""
+    out: dict = {}
+    try:
+        fleet = ds.get("Fleet") if hasattr(ds, "get") else None
+        if fleet is None or fleet.empty or "Tail" not in fleet.columns:
+            return out
+        known = {k: v for k, v in _unit_types(ds).items() if v and v.lower() not in ("nan", "none")}
+        ev = ds.get("Events")
+        ev_types: dict = {}
+        if ev is not None and not ev.empty and {"Unit_Type", "Unit_Kind"} <= set(ev.columns):
+            for _, r in ev.iterrows():
+                t, k = _txt(r.get("Unit_Type")), _txt(r.get("Unit_Kind")).upper()
+                if t:
+                    ev_types.setdefault(k, [])
+                    if t not in ev_types[k]:
+                        ev_types[k].append(t)
+
+        def match(et: str, kind: str) -> str:
+            e = et.upper()
+            cands = ev_types.get(kind, [])
+            for t in cands:
+                if t.upper() == e:
+                    return t
+            hits = [t for t in cands if e.startswith(t.upper()) or t.upper().startswith(e)]
+            if hits:
+                return max(hits, key=len)
+            # same engine family by name (V2527-A5 ↔ V2500, PW1127G-JM ↔ PW1100G): the one Events type
+            # sharing the longest leading text (at least 3 characters)
+            def common(a, b):
+                n = 0
+                while n < min(len(a), len(b)) and a[n] == b[n]:
+                    n += 1
+                return n
+            best = sorted(((common(e, t.upper()), t) for t in cands), reverse=True)
+            if best and best[0][0] >= 3 and (len(best) == 1 or best[1][0] < best[0][0]):
+                return best[0][1]
+            return ""
+
+        tm_eng: dict = {}
+        tm = ds.get("Thrust_Map")
+        if tm is not None and not tm.empty and {"Aircraft_Type", "Engine_Type"} <= set(tm.columns):
+            for _, r in tm.iterrows():
+                a, e = _txt(r.get("Aircraft_Type")).upper(), _txt(r.get("Engine_Type"))
+                if a and e:
+                    tm_eng.setdefault(a, [])
+                    if e not in tm_eng[a]:
+                        tm_eng[a].append(e)
+        by_family: dict = {}
+        cols = (("LHENG_ESN", "ENGINE"), ("RHENG_ESN", "ENGINE"), ("APU_SN", "APU"))
+        rows = list(fleet.iterrows())
+        for _, r in rows:
+            fam = _txt(r.get("Aircraft_Family")).upper()
+            for col, kind in cols:
+                u = _txt(r.get(col)) if col in fleet.columns else ""
+                if u and known.get(u):
+                    c = by_family.setdefault((fam, kind), {})
+                    c[known[u]] = c.get(known[u], 0) + 1
+        for _, r in rows:
+            fam0 = _txt(r.get("Aircraft_Family"))
+            fam = fam0.upper()
+            for col, kind in cols:
+                u = _txt(r.get(col)) if col in fleet.columns else ""
+                if not u or known.get(u) or u in out:
+                    continue
+                typ, src = "", ""
+                if kind == "ENGINE" and fam:
+                    engs = tm_eng.get(fam) or next((v for a, v in tm_eng.items() if a and (a in fam or fam in a)), [])
+                    got = {match(e, "ENGINE") or "" for e in engs} - {""}
+                    if len(got) == 1:
+                        typ, src = got.pop(), "thrust_map"
+                if not typ and fam:
+                    c = by_family.get((fam, kind)) or {}
+                    if len(c) == 1:
+                        typ, src = next(iter(c)), "aircraft_family"
+                out[u] = {"type": typ, "kind": kind, "source": src, "family": fam0}
+    except Exception:
+        return {}
+    return out
+
+
 def _code(t) -> str:
     t = str(t or "").strip().upper()
     return t.rsplit("-", 1)[-1] if "-" in t else t
@@ -569,9 +678,26 @@ def _within_soft(e, annual_fh_i: float, annual_fc_i: float, annual_apuh_i: float
     return (lim - slsv) <= yrs * annual
 
 
+def has_status(st: dict | None, hist_key: bool = False) -> bool:
+    """A unit × event has a status: a Unit_Status counter (SLSV / CSN counter) or Last_SV_Date, or
+    an Event_History row (``hist_key``)."""
+    if hist_key:
+        return True
+    if not st:
+        return False
+    if st.get("last_sv"):
+        return True
+    for k in ("fh", "fc", "months", "apuh", "fc_counter"):
+        v = st.get(k)
+        if v is not None and not np.isnan(v):
+            return True
+    return False
+
+
 def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
                   init_status, llp_rows, links, llp_rule, dates,
-                  out_events, out_status, series_out, redeliv_date=None):
+                  out_events, out_status, series_out, redeliv_date=None,
+                  hist_keys=None, missing_out=None):
     n = len(dates)
     # month 0 is the as-of baseline (snapshot already reflects it): no increment.
     fh = (util.fh.copy() if util else np.zeros(n))
@@ -630,6 +756,15 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
         if start is None or np.isnan(start):
             start = 0.0
         ev = {**e, "driver": driver, "slsv": start, "is_llp": False}
+        if missing_out is not None and not has_status(st, (str(unit_id), e["event_id"]) in (hist_keys or set())):
+            # no status: never projected (no shop visit, no reset, no redelivery check)
+            ev["no_status"] = True
+            ev["slsv"] = 0.0
+            missing_out.append({"unit_id": str(unit_id), "tail": tail or "SPARE", "kind": kind,
+                                "unit_type": unit_type, "event_id": e["event_id"],
+                                "event_name": e.get("event_name") or e["event_id"],
+                                "text": f"{unit_id}: no status for {e['event_id']} (no Unit_Status, Event_History "
+                                        "or last shop visit date) — not projected."})
         rm = st.get("redeliv_min")
         if rm is not None and not np.isnan(rm):     # per-unit override of the event default
             ev["redeliv_min"] = rm
@@ -651,7 +786,7 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
     hard_children: dict[str, list[str]] = {}
     soft_children: dict[str, list[str]] = {}
     for src, tgt, lt in links:
-        if src in live and tgt in live:
+        if src in live and tgt in live and not live[src].get("no_status") and not live[tgt].get("no_status"):
             (hard_children if lt == "HARD" else soft_children).setdefault(src, []).append(tgt)
 
     # LLP bundling rule: when an engine SV happens, opportunistically replace LLPs
@@ -682,6 +817,8 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
         date = dates[i]
         reset_now: set[str] = set()
         for eid, e in live.items():
+            if e.get("no_status"):
+                continue
             d = e["driver"]
             if d == "FH":
                 e["slsv"] += fh[i]
@@ -728,7 +865,7 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
         if redeliv_date is not None and i == last_i:
             redeliv_now: set[str] = set()
             for eid, e in live.items():
-                if e["is_llp"]:
+                if e["is_llp"] or e.get("no_status"):
                     continue
                 rm, lim = e.get("redeliv_min"), e["hard_limit"]
                 if rm is None or np.isnan(rm) or rm <= 0 or np.isnan(lim) or lim <= 0:
@@ -757,14 +894,16 @@ def _project_unit(unit_id, unit_type, kind, tail, position, events, util,
         out_status.append({
             "Unit_ID": unit_id, "Unit_Kind": kind, "Unit_Type": unit_type,
             "Tail": tail or "SPARE", "Position": position,
-            "Event": e["event_name"], "Final_SLSV": round(e["slsv"], 1),
+            "Event": e["event_name"], "Final_SLSV": None if e.get("no_status") else round(e["slsv"], 1),
             "Hard_Limit": e["hard_limit"],
+            **({"Status": "missing"} if e.get("no_status") else {}),
         })
         series_out.append({
             "unit_id": unit_id, "tail": tail or "SPARE", "position": position,
             "unit_type": unit_type, "kind": kind, "event_id": e["event_id"],
             "event_name": e["event_name"], "driver": e["driver"],
             "is_llp": e["is_llp"], "series": series[eid],
+            **({"no_status": True} if e.get("no_status") else {}),
         })
 
 
@@ -886,6 +1025,15 @@ def run(ds: Dataset) -> Projection:
     links_by_type = _links_by_type(ds)
     llp_rules = _llp_rules(ds)
     init_status = _initial_status(ds)
+    # status from Event_History (a unit × event with a recorded shop visit has a status even when
+    # its counters could not be derived); missing = events not projected for lack of status
+    hist_keys: set = set()
+    try:
+        from fleet_erp.consistency import event_history
+        hist_keys = {(str(e["unit_id"]), str(e["event_id"])) for e in event_history(ds)}
+    except Exception:
+        pass
+    missing: list | None = None if project_without_status(ds) else []
 
     # unit_type + kind lookups
     unit_type: dict[str, str] = {}
@@ -900,6 +1048,11 @@ def run(ds: Dataset) -> Projection:
         for _, r in units.iterrows():
             unit_type[_cid(r)] = str(r.get("Unit_Type") or "")
             unit_kind[_cid(r)] = str(r.get("Unit_Kind") or "")
+    # an installed engine / APU without a Unit_Type: from Thrust_Map / the aircraft family (#10)
+    for _u, _inf in infer_unit_types(ds).items():
+        _cur = unit_type.get(_u, "").strip()
+        if _inf["type"] and (not _cur or _cur.lower() in ("nan", "none")):
+            unit_type[_u] = _inf["type"]
 
     # LLPs grouped by Unit_ID; the manufacturer's catalogue (LLP_Catalog) gives the life limit
     # when the registry has none, and the catalogue price of each replacement
@@ -946,7 +1099,8 @@ def run(ds: Dataset) -> Projection:
                           events_by_type.get((fam, "AIRFRAME"), []), util_map.get(tail),
                           init_status, [], links_by_type.get(fam, []), None,
                           dates, out_events, out_status, out_series,
-                          redeliv_date=redeliv_by_unit.get(tail))
+                          redeliv_date=redeliv_by_unit.get(tail),
+                          hist_keys=hist_keys, missing_out=missing)
             # engines + APU
             for col, pos in (("LHENG_ESN", "LHENG"), ("RHENG_ESN", "RHENG"), ("APU_SN", "APU")):
                 uid = r.get(col)
@@ -962,7 +1116,8 @@ def run(ds: Dataset) -> Projection:
                               init_status, llp_by_unit.get(uid, []),
                               links_by_type.get(ut, []), llp_rules.get(ut),
                               dates, out_events, out_status, out_series,
-                              redeliv_date=redeliv_by_unit.get(uid, redeliv_by_unit.get(tail)))
+                              redeliv_date=redeliv_by_unit.get(uid, redeliv_by_unit.get(tail)),
+                          hist_keys=hist_keys, missing_out=missing)
 
     # 1b) installed propellers (fly with the aircraft; LH/RH)
     if not units.empty:
@@ -979,7 +1134,8 @@ def run(ds: Dataset) -> Projection:
                           events_by_type.get((ut, "PROPELLER"), []), unit_utilisation(util_map, uid, tail),
                           init_status, [], links_by_type.get(ut, []), None,
                           dates, out_events, out_status, out_series,
-                          redeliv_date=redeliv_by_unit.get(uid, redeliv_by_unit.get(tail)))
+                          redeliv_date=redeliv_by_unit.get(uid, redeliv_by_unit.get(tail)),
+                          hist_keys=hist_keys, missing_out=missing)
 
     # 1c) installed landing gear (belongs to the tail; nose + MLG LH/RH)
     if not units.empty:
@@ -996,7 +1152,8 @@ def run(ds: Dataset) -> Projection:
                           events_by_type.get((ut, "LANDING_GEAR"), []), util_map.get(tail),
                           init_status, [], links_by_type.get(ut, []), None,
                           dates, out_events, out_status, out_series,
-                          redeliv_date=redeliv_by_unit.get(uid, redeliv_by_unit.get(tail)))
+                          redeliv_date=redeliv_by_unit.get(uid, redeliv_by_unit.get(tail)),
+                          hist_keys=hist_keys, missing_out=missing)
 
     # 2) spares (units in the Units sheet not installed on any aircraft)
     if not units.empty:
@@ -1014,7 +1171,8 @@ def run(ds: Dataset) -> Projection:
                           init_status, llp_by_unit.get(uid, []),
                           links_by_type.get(ut, []), llp_rules.get(ut),
                           dates, out_events, out_status, out_series,
-                          redeliv_date=redeliv_by_unit.get(uid))
+                          redeliv_date=redeliv_by_unit.get(uid),
+                          hist_keys=hist_keys, missing_out=missing)
 
     events_df = pd.DataFrame(out_events)
     if not events_df.empty:
@@ -1026,7 +1184,7 @@ def run(ds: Dataset) -> Projection:
 
     return Projection(events=events_df, unit_status=status_df, dates=dates,
                       horizon_end=end, sv_plan_v1=v1, sv_plan_v2=v2,
-                      aircraft_frames=frames, unit_series=out_series)
+                      aircraft_frames=frames, unit_series=out_series, missing_status=missing or [])
 
 
 # ─────────────────────────────────────────────────────────────

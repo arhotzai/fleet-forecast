@@ -83,10 +83,10 @@ def _ln(no, desc, lt, amount, label, qty=None, unit=None, rate=None):
 
 # the model's answer for INV-0001 (I1): wording → its pick
 I1_LINES = [
-    _ln(1, "Eng #1 Perf. Restoration 300.0 EFH @ 100.00", "MR", 30000.00, "PRSV ESN 900111", 300.0, "EFH", 100.00),
-    _ln(2, "Eng #2 Perf. Restoration 300.0 EFH @ 100.00", "MR", 30000.00, "PRSV ESN 900222", 300.0, "EFH", 100.00),
-    _ln(3, "ENGINE LLP RESERVE – ESN 900111 158 CYC @ 60.00", "MR", 9480.00, "LLP ESN 900111", 158, "CYC", 60.00),
-    _ln(4, "APU MR 250.0 APU HRS @ 32.50", "MR", 8125.00, "APU S/N 7001", 250.0, "APU HRS", 32.50),
+    _ln(1, "Eng #1 Perf. Restoration 300.0 EFH @ 100.00", "MR", 30000.00, "PRSV · LH 900111", 300.0, "EFH", 100.00),
+    _ln(2, "Eng #2 Perf. Restoration 300.0 EFH @ 100.00", "MR", 30000.00, "PRSV · RH 900222", 300.0, "EFH", 100.00),
+    _ln(3, "ENGINE LLP RESERVE – ESN 900111 158 CYC @ 60.00", "MR", 9480.00, "LLP · LH 900111", 158, "CYC", 60.00),
+    _ln(4, "APU MR 250.0 APU HRS @ 32.50", "MR", 8125.00, "APU · APU 7001", 250.0, "APU HRS", 32.50),
     _ln(5, "Airframe 6 Year Check Reserve", "MR", 12500.00, "6Y"),
     _ln(6, "Basic Rent October 2026", "Rent", 302000.00, "Rent"),
     _ln(7, "Late payment interest", "Other", 412.50, None),
@@ -105,40 +105,40 @@ def matched_i1(c=None):
 
 def test_invoice_control_grid_and_explanations():
     c, lines = matched_i1()
-    assert [ln["Rate_Label"] for ln in lines] == ["PRSV ESN 900111", "PRSV ESN 900222", "LLP ESN 900111",
-                                                   "APU S/N 7001", "6Y", "Rent", None]
+    assert [ln["Rate_Label"] for ln in lines] == ["PRSV · LH 900111", "PRSV · RH 900222", "LLP · LH 900111",
+                                                   "APU · APU 7001", "6Y", "Rent", None]
     g = ic.grid(c, "maintenance", lines, {}, "2026-10", "2026-10")
-    assert [col["rate_label"] for col in g["columns"]] == ["6Y", "LLP ESN 900111", "PRSV ESN 900111",
-                                                           "PRSV ESN 900222", "APU S/N 7001"]
-    assert g["columns"][2]["label"] == "PRSV · ESN 900111" and g["columns"][2]["position"] == "LH"
+    assert [col["rate_label"] for col in g["columns"]] == ["6Y", "LLP · LH 900111", "PRSV · LH 900111",
+                                                           "PRSV · RH 900222", "APU · APU 7001"]
+    assert g["columns"][2]["label"] == "PRSV · LH 900111" and g["columns"][2]["position"] == "LH"
     (row,) = g["rows"]
     assert row["month"] == "2026-10-01"
     cells = row["cells"]
     want = {  # label: (estimate, invoiced, difference, flagged)
-        "PRSV ESN 900111": (31200.00, 30000.00, -1200.00, True),
-        "PRSV ESN 900222": (30160.00, 30000.00, -160.00, True),
-        "LLP ESN 900111": (9000.00, 9480.00, 480.00, True),
-        "APU S/N 7001": (7500.00, 8125.00, 625.00, True),
+        "PRSV · LH 900111": (31200.00, 30000.00, -1200.00, True),
+        "PRSV · RH 900222": (30160.00, 30000.00, -160.00, True),
+        "LLP · LH 900111": (9000.00, 9480.00, 480.00, True),
+        "APU · APU 7001": (7500.00, 8125.00, 625.00, True),
         "6Y": (12480.00, 12500.00, 20.00, False)}
     for lab, (est, invd, diff, fl) in want.items():
         x = cells[lab]
         assert (x["estimate"], x["invoiced"], x["difference"], x["flagged"]) == (est, invd, diff, fl), lab
         assert x["status"] == "to_review" and x["doc_ids"] == ["D-I1"] and x["estimate_source"] == "estimate"
-    assert cells["PRSV ESN 900222"]["difference_pct"] == -0.53
-    e1 = cells["PRSV ESN 900111"]["explanation"]
+    assert cells["PRSV · RH 900222"]["difference_pct"] == -0.53
+    e1 = cells["PRSV · LH 900111"]["explanation"]
     assert e1 == {"category": "escalation_not_applied", "text": f"Escalation not applied (rate {M}1,200.00)",
                   "utilisation_part": 0.0, "rate_part": -1200.00, "residual": 0.0}
-    e2 = cells["PRSV ESN 900222"]["explanation"]
+    e2 = cells["PRSV · RH 900222"]["explanation"]
     assert (e2["category"], e2["rate_part"], e2["utilisation_part"], e2["residual"]) == \
         ("escalation_not_applied", -1200.00, 1040.00, 0.0)
     assert e2["text"] == f"Escalation not applied (rate {M}1,200.00); utilisation differs (+1,040.00); residual 0.00"
-    e3 = cells["LLP ESN 900111"]["explanation"]
+    e3 = cells["LLP · LH 900111"]["explanation"]
     assert (e3["category"], e3["utilisation_part"], e3["text"]) == \
         ("utilisation_differs", 480.00, "Utilisation differs (+480.00)")
-    e4 = cells["APU S/N 7001"]["explanation"]
+    e4 = cells["APU · APU 7001"]["explanation"]
     assert (e4["category"], e4["rate_part"], e4["text"]) == ("wrong_rate", 625.00, "Wrong rate (+625.00)")
     assert cells["6Y"]["explanation"] is None
-    assert cells["PRSV ESN 900111"]["lines"] == [{"doc_id": "D-I1", "invoice_no": "INV-0001", "line_no": "1",
+    assert cells["PRSV · LH 900111"]["lines"] == [{"doc_id": "D-I1", "invoice_no": "INV-0001", "line_no": "1",
                                                   "status": "pending", "amount": 30000.00, "doc_type": "invoice",
                                                   "role": "original", "counted": True, "why": None}]
     (tot,) = row["totals"]
@@ -211,7 +211,7 @@ def test_estimate_never_uses_invoiced_or_ledger_amounts():
     il = [{**I1_LINES[0], "Doc_ID": "D-I1", "Lease_ID": "L-INV", "Event_ID": "PRSV", "Unit_ID": "900111",
            "Approved": True}]
     c = control(i1_sheets(MR_Ledger=led, Invoice_Lines=il))
-    assert c.estimate("2026-10", "PRSV ESN 900111")["estimate"] == 31200.00
+    assert c.estimate("2026-10", "PRSV · LH 900111")["estimate"] == 31200.00
 
 
 # ─────────────────────────── §9.2 matching ───────────────────────────
@@ -223,10 +223,10 @@ def _match(desc, label, lt="MR", qty=None, unit=None, sheets=None):
 
 
 @pytest.mark.parametrize("desc,model,want", [
-    ("Eng #2 Perf. Restoration", "PRSV ESN 900222", "PRSV ESN 900222"),
-    ("No. 1 Engine Restoration Reserve – 300.0 EFH", "PRSV ESN 900111", "PRSV ESN 900111"),
-    ("ENGINE LLP RESERVE – ESN 900111 (158 CYC)", "LLP ESN 900111", "LLP ESN 900111"),
-    ("APU Hourly Reserve 250.0 APU HRS", "APU S/N 7001", "APU S/N 7001"),
+    ("Eng #2 Perf. Restoration", "PRSV · RH 900222", "PRSV · RH 900222"),
+    ("No. 1 Engine Restoration Reserve – 300.0 EFH", "PRSV · LH 900111", "PRSV · LH 900111"),
+    ("ENGINE LLP RESERVE – ESN 900111 (158 CYC)", "LLP · LH 900111", "LLP · LH 900111"),
+    ("APU Hourly Reserve 250.0 APU HRS", "APU · APU 7001", "APU · APU 7001"),
     ("Airframe 6 Year Check Reserve", "6Y", "6Y"),
     ("Landing Gear Overhaul Reserve (NLG/MLG)", "LG", "LG"),
 ])
@@ -242,14 +242,14 @@ def test_matching_the_six_wordings(desc, model, want):
 def test_candidates_given_to_the_model():
     c = control(i1_sheets(Lease_Events=i1_sheets()["Lease_Events"] + [LG]))
     cands = {x["rate_label"]: x for x in c.candidates("2026-10")}
-    assert list(cands) == ["Rent", "6Y", "LLP ESN 900111", "PRSV ESN 900111", "PRSV ESN 900222", "APU S/N 7001", "LG"]
-    p2 = cands["PRSV ESN 900222"]
+    assert list(cands) == ["Rent", "6Y", "LLP · LH 900111", "PRSV · LH 900111", "PRSV · RH 900222", "APU · APU 7001", "LG"]
+    p2 = cands["PRSV · RH 900222"]
     assert {k: p2[k] for k in ("candidate_id", "event_id", "event_name", "unit_id", "serial", "position", "basis",
                                "rate_in_force", "estimate_quantity", "estimate_amount", "currency")} == \
-        {"candidate_id": "PRSV ESN 900222", "event_id": "PRSV", "event_name": "Performance restoration",
+        {"candidate_id": "PRSV · RH 900222", "event_id": "PRSV", "event_name": "Performance restoration",
          "unit_id": "900222", "serial": "900222", "position": "RH", "basis": "FH", "rate_in_force": 104.0,
          "estimate_quantity": 290.0, "estimate_amount": 30160.00, "currency": "USD"}
-    assert cands["LG"]["covers"] == ["NOSE_LG", "MLG_LH", "MLG_RH"] and cands["APU S/N 7001"]["basis"] == "APUH"
+    assert cands["LG"]["covers"] == ["NOSE_LG", "MLG_LH", "MLG_RH"] and cands["APU · APU 7001"]["basis"] == "APUH"
 
 
 def test_position_from_unit_movements_in_that_month():
@@ -260,13 +260,13 @@ def test_position_from_unit_movements_in_that_month():
 
 
 @pytest.mark.parametrize("desc,model,lt", [
-    ("Engine Reserves – Oct 2026", "PRSV ESN 900111", "MR"),                 # two engine candidates, no serial / position
-    ("Eng #2 Perf. Restoration", "PRSV ESN 900111", "MR"),                   # position #2 is not 900111's (LH)
-    ("ENGINE LLP RESERVE – ESN 900222 (158 CYC)", "LLP ESN 900111", "MR"),   # serial is not the candidate's
-    ("APU reserve 250 CYC", "APU S/N 7001", "MR"),                           # unit word FC ≠ APUH basis
-    ("Engine reserve ESN 900111 / ESN 900222", "PRSV ESN 900111", "MR"),     # two serials
+    ("Engine Reserves – Oct 2026", "PRSV · LH 900111", "MR"),                 # two engine candidates, no serial / position
+    ("Eng #2 Perf. Restoration", "PRSV · LH 900111", "MR"),                   # position #2 is not 900111's (LH)
+    ("ENGINE LLP RESERVE – ESN 900222 (158 CYC)", "LLP · LH 900111", "MR"),   # serial is not the candidate's
+    ("APU reserve 250 CYC", "APU · APU 7001", "MR"),                           # unit word FC ≠ APUH basis
+    ("Engine reserve ESN 900111 / ESN 900222", "PRSV · LH 900111", "MR"),     # two serials
     ("Something unclear", None, "MR"),                                       # the model left it
-    ("Late payment interest", "PRSV ESN 900111", "Other"),                   # type Other, never matched
+    ("Late payment interest", "PRSV · LH 900111", "Other"),                   # type Other, never matched
 ])
 def test_ambiguous_or_failed_check_is_not_assigned(desc, model, lt):
     ln = _match(desc, model, lt)
@@ -342,9 +342,9 @@ def test_extraction_gets_the_candidates_and_returns_rate_labels(monkeypatch):
     props = sent["output_config"]["format"]["schema"]["properties"]["lines"]["items"]["properties"]
     assert {"Description", "Rate_Label"} <= set(props)
     prompt = sent["messages"][0]["content"][1]["text"]
-    assert "PRSV ESN 900222" in prompt and '"position":"RH"' in prompt
+    assert "PRSV · RH 900222" in prompt and '"position":"RH"' in prompt
     (ln,) = out["lines"]
-    assert (ln["Rate_Label"], ln["Description"]) == ("PRSV ESN 900222", "Eng #2 Perf. Restoration 300.0 EFH @ 100.00")
+    assert (ln["Rate_Label"], ln["Description"]) == ("PRSV · RH 900222", "Eng #2 Perf. Restoration 300.0 EFH @ 100.00")
 
 
 # ─────────────────────────── maintenance claims (plan §5.5) ───────────────────────────
@@ -367,25 +367,25 @@ def test_claim_invoice_against_the_computed_claim_of_the_visit():
     (v,) = [x for x in cf["visits"] if x["visit_id"] == "900111|2026-06-10"]
     claim = abs(v["claim"])
     assert claim > 0 and v["claim_month"] == "2026-08-01"                   # 10 Jun + 60 days TAT → August
-    assert c.claims[("2026-08-01", "PRSV ESN 900111")]["estimate"] == claim
+    assert c.claims[("2026-08-01", "PRSV · LH 900111")]["estimate"] == claim
     g0 = ic.grid(c, "claims", [], {})
     (row,) = g0["rows"]
-    cell = row["cells"]["PRSV ESN 900111"]
+    cell = row["cells"]["PRSV · LH 900111"]
     assert (row["month"], cell["estimate"], cell["status"], cell["visit"]["visit_id"]) == \
         ("2026-08-01", claim, "awaiting_invoice", "900111|2026-06-10")
     # a reimbursement invoice dated September, printed positive (claim + 400.00) → stored as a claim (cash in)
     raw = [dict(_ln(1, "PRSV reimbursement ESN 900111 shop visit June 2026", "MR", claim + 400.00,
-                    "PRSV ESN 900111"), Month=9, Doc_ID="D-C")]
+                    "PRSV · LH 900111"), Month=9, Doc_ID="D-C")]
     lines = ic.match_lines(ic.as_claims(raw), c)
     assert lines[0]["Amount"] == -(claim + 400.00) and ic.line_category(lines[0]) == "claims"
     for ln in lines:
         ln["Doc_ID"] = "D-C"
-    assert ic.cell_key(lines[0], c) == ("claims", "2026-08-01", "PRSV ESN 900111")
-    cell = ic.grid(c, "claims", lines, {})["rows"][0]["cells"]["PRSV ESN 900111"]
+    assert ic.cell_key(lines[0], c) == ("claims", "2026-08-01", "PRSV · LH 900111")
+    cell = ic.grid(c, "claims", lines, {})["rows"][0]["cells"]["PRSV · LH 900111"]
     assert (cell["invoiced"], cell["difference"], cell["status"]) == (fe_r2(claim + 400.00), 400.00, "to_review")
     assert cell["flagged"] is (400.00 > max(0.005 * claim, 1.00))
     # not in the maintenance tab
-    assert ic.grid(c, "maintenance", lines, {}, "2026-08", "2026-09")["rows"][0]["cells"]["PRSV ESN 900111"]["lines"] == []
+    assert ic.grid(c, "maintenance", lines, {}, "2026-08", "2026-09")["rows"][0]["cells"]["PRSV · LH 900111"]["lines"] == []
     # a claim before any visit of that reserve has nowhere to land → other lines, reason no_visit
     early = [dict(lines[0], Month=3, Line_No=2)]
     g = ic.grid(c, "claims", early, {})
@@ -435,8 +435,8 @@ def test_resolve_lease_from_asset_and_month():
 def test_global_candidates_cover_every_lease():
     cands = ic.global_candidates(_ds(_two_leases()), "2026-10")
     got = {(x["lease_id"], x["rate_label"]) for x in cands}
-    assert got == {("L-INV", "Rent"), ("L-INV", "PRSV ESN 900111"), ("L-INV", "PRSV ESN 900222"),
-                   ("L-INV", "LLP ESN 900111"), ("L-INV", "APU S/N 7001"), ("L-INV", "6Y"), ("L-ENG", "Rent")}
+    assert got == {("L-INV", "Rent"), ("L-INV", "PRSV · LH 900111"), ("L-INV", "PRSV · RH 900222"),
+                   ("L-INV", "LLP · LH 900111"), ("L-INV", "APU · APU 7001"), ("L-INV", "6Y"), ("L-ENG", "Rent")}
     # the labels equal the lease's own columns (the post-check runs on those)
     c = control(_two_leases())
     assert {x["rate_label"] for x in cands if x["lease_id"] == "L-INV"} == \
@@ -456,7 +456,7 @@ def _list_fixture():
                    "notes": "Invoice Controlling (claims)", "file_name": "claim.pdf"},
             "D3": {"doc_id": "D3", "kind": "Contract", "file_name": "lease.pdf"}}
     lines = [dict(x, Doc_ID="D1", Lease_ID="L-INV") for x in I1_LINES[:5]] + \
-        [dict(_ln(1, "PRSV reimbursement ESN 900111", "MR", -250000.00, "PRSV ESN 900111"), Doc_ID="D2",
+        [dict(_ln(1, "PRSV reimbursement ESN 900111", "MR", -250000.00, "PRSV · LH 900111"), Doc_ID="D2",
               Lease_ID="L-INV", Event_ID="PRSV", Unit_ID="900111", Month=9, Approved=True)]
     return docs, lines
 
@@ -519,7 +519,7 @@ def _prsv1(doc, no, amount, doc_type="invoice", refers_to=None, **kw):
 
 def _cell1(lines):
     c, _ = matched_i1()
-    return ic.grid(c, "maintenance", lines, {}, "2026-10", "2026-10")["rows"][0]["cells"]["PRSV ESN 900111"]
+    return ic.grid(c, "maintenance", lines, {}, "2026-10", "2026-10")["rows"][0]["cells"]["PRSV · LH 900111"]
 
 
 def test_credit_and_debit_notes_net_against_the_invoice():

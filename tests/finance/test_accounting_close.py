@@ -90,16 +90,16 @@ def test_estimates_for_close():
     assert (res["month"], res["close_date"]) == ("2026-10-01", "2026-11-06")
     got = {r["rate_label"]: r for r in res["lines"]}
     # 6Y approved; PRSV 900111 approved with a difference = already booked: apart, out of the totals (P1-4)
-    assert set(got) == {"Rent", "LLP ESN 900111", "PRSV ESN 900222", "APU S/N 7001"}
+    assert set(got) == {"Rent", "LLP · LH 900111", "PRSV · RH 900222", "APU · APU 7001"}
     assert set(res["lines"][0]) == set(ac.CLOSE_KEYS)
     (p1,) = res["approved_with_difference"]
     assert (p1["rate_label"], p1["status"], p1["estimate"], p1["invoiced"], p1["difference"], p1["amount_to_book"]) == \
-        ("PRSV ESN 900111", "approved_with_difference", 31200.00, 30000.00, -1200.00, 0.0)
+        ("PRSV · LH 900111", "approved_with_difference", 31200.00, 30000.00, -1200.00, 0.0)
     assert res["difference_totals"] == [{"currency": "USD", "direction": "to_pay", "label": "To pay",
                                          "difference": -1200.00}]
     assert res["totals"] == [{"currency": "USD", "direction": "to_pay", "label": "To pay",
                               "estimate": round(sum(r["estimate"] for r in res["lines"]), 2)}]
-    p2 = got["PRSV ESN 900222"]
+    p2 = got["PRSV · RH 900222"]
     assert (p2["status"], p2["quantity"], p2["quantity_unit"], p2["rate"], p2["serial"], p2["note"]) == \
         ("to_review", 290.0, "FH", 104.0, "900222", "290.0 FH × 104.00")
     assert (got["Rent"]["category"], got["Rent"]["note"], got["Rent"]["difference"]) == ("rent", "rent schedule", 2000.00)
@@ -128,7 +128,7 @@ def test_estimates_for_close_include_claims():
     cf = ca.cashflow_by_asset(ds, fx._proj(), "TS-INV", mode="combined")
     (v,) = [x for x in cf["visits"] if x["visit_id"] == "900111|2026-06-10"]
     claim = [r for r in res["lines"] if r["category"] == "claims"]
-    assert [(r["rate_label"], r["estimate"], r["status"]) for r in claim] == [("PRSV ESN 900111", abs(v["claim"]),
+    assert [(r["rate_label"], r["estimate"], r["status"]) for r in claim] == [("PRSV · LH 900111", abs(v["claim"]),
                                                                                "not_received")]
     assert claim[0]["note"] == "PRSV visit 900111, 10 Jun – 9 Aug 2026"            # no raw ids (P3-5)
     assert claim[0]["direction"] == "to_receive"

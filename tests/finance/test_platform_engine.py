@@ -247,8 +247,8 @@ def test_rh_example3_billed_provisional_and_true_up():
     acc = df[df["type"] == "MR_ACCRUAL"]
     y25 = acc[acc["month"].dt.year == 2025]
     assert (y25["amount"] == 82500.00).all() and round(y25["amount"].sum(), 2) == 990000.00
-    adj = df[df["type"].isin(["ADJ_DEBIT", "ADJ_CREDIT"])]
-    assert adj["type"].tolist() == ["ADJ_CREDIT"] and adj["amount"].tolist() == [-46800.00]
+    adj = df[df["type"] == "ANNUAL_ADJUSTMENT"]
+    assert adj["type"].tolist() == ["ANNUAL_ADJUSTMENT"] and adj["amount"].tolist() == [-46800.00]
     assert adj["month"].tolist() == [pd.Timestamp("2026-01-01")]
     # the 275.00 row expired at 2025-12-31 → 2026 provisional = computed 262.00
     assert _at(df, "MR_ACCRUAL", "2026-02-01")["rate"].iloc[0] == pytest.approx(262.0)

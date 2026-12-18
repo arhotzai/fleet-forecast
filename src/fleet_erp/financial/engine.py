@@ -127,13 +127,14 @@ LINE_COLUMNS = ["month", "lease_id", "asset_id", "unit_id", "event_id", "type", 
 DETAIL_COLUMNS = ["flags", "in_shop_days", "visit_id", "estimate_amount", "cf_source", "quantity_unit",
                   # MR_CLAIM: what the claim was limited by (balance at return / induction, cost, cap)
                   "claim_basis"]
-_TYPE_ORDER = {"RENT": 0, "RENT_REDUCTION": 0.5, "MR_ACCRUAL": 1, "GAP": 1.5, "ADJ_DEBIT": 2, "ADJ_CREDIT": 2,
+_TYPE_ORDER = {"RENT": 0, "RENT_REDUCTION": 0.5, "MR_ACCRUAL": 1, "GAP": 1.5, "ADJ_DEBIT": 2, "ADJ_CREDIT": 2, "ANNUAL_ADJUSTMENT": 2,
                "EVENT_COST": 2.5,
                "LESSOR_CONTRIBUTION": 2.9, "MR_CLAIM": 3, "MR_REIMBURSEMENT": 3.5, "MR_PAYMENT": 3.5, "MR_BALANCE": 4, "EOL_COMP": 5}
 # engine type → SCHEMA §5.5 / §7 Line_Type (what an invoice line is matched on)
 LINE_TYPE = {"RENT": "Rent", "RENT_REDUCTION": "Rent", "MR_ACCRUAL": "MR", "MR_PAYMENT": "Payment", "MR_CLAIM": "Claim",
              "MR_REIMBURSEMENT": "Reimbursement", "LESSOR_CONTRIBUTION": "Contribution",
              "MR_BALANCE": "Balance", "ADJ_DEBIT": "Adjustment", "ADJ_CREDIT": "Adjustment",
+             "ANNUAL_ADJUSTMENT": "Adjustment",
              "EOL_COMP": "EOL", "GAP": "MR", "EVENT_COST": "Event cost"}
 _QTY_UNIT = {"FH": "FH", "FC": "FC", "APU_HR": "APUH", "MONTH": "MONTH"}
 
@@ -453,8 +454,10 @@ class _Ctx:
                     if u is None or (not isinstance(u, str) and pd.isna(u)):
                         continue
                     k, t = r.get("Unit_Kind"), r.get("Unit_Type")
-                    info[str(u).strip()] = ("" if k is None or (not isinstance(k, str) and pd.isna(k)) else str(k).strip().upper(),
-                                            "" if t is None or (not isinstance(t, str) and pd.isna(t)) else str(t).strip())
+                    k = "" if k is None or (not isinstance(k, str) and pd.isna(k)) else str(k).strip().upper()
+                    t = "" if t is None or (not isinstance(t, str) and pd.isna(t)) else str(t).strip()
+                    prev = info.get(str(u).strip(), ("", ""))
+                    info[str(u).strip()] = (k or prev[0], t or prev[1])     # a blank type keeps the projection's
             f = self.ds.get("Fleet")
             if f is not None and not f.empty and "Tail" in f.columns:
                 for r in f.to_dict("records"):
@@ -467,6 +470,13 @@ class _Ctx:
                         v = r.get(col)
                         if v is not None and not (not isinstance(v, str) and pd.isna(v)) and str(v).strip():
                             info.setdefault(str(v).strip(), (k, ""))
+            # engine / APU without a Unit_Type: inferred from Thrust_Map / the aircraft family (#10)
+            from fleet_erp.technical.engine import infer_unit_types
+            self.inferred_types = infer_unit_types(self.ds)
+            for u, inf in self.inferred_types.items():
+                k0, t0 = info.get(u, (inf["kind"], ""))
+                if not t0 and inf["type"]:
+                    info[u] = (k0 or inf["kind"], inf["type"])
             self._uinfo = info
         return self._uinfo.get(uid, ("", ""))
 
@@ -596,7 +606,9 @@ class _Ctx:
             cols = ("SLSV_FH", "SLSV_FC", "SLSV_Months", "SLSV_APUH", "TSN", "CSN", "CSN_At_LSV", "TSN_At_LSV")
             if us is not None and not us.empty and "Unit_ID" in us.columns:
                 for r in us.to_dict("records"):
-                    if any(_f(r.get(c)) is not None for c in cols):
+                    lsv = r.get("Last_SV_Date")
+                    dated = lsv is not None and not pd.isna(pd.to_datetime(lsv, errors="coerce"))
+                    if dated or any(_f(r.get(c)) is not None for c in cols):
                         have.add((str(r.get("Unit_ID")).strip(), str(r.get("Event_ID")).strip().upper()))
             try:
                 from fleet_erp.consistency import event_history
@@ -1002,6 +1014,9 @@ def _period_at(periods, d) -> int | None:
     for p in periods:
         if p["start"] <= d <= p["end"]:
             return p["period_no"]
+    # before Period 1's start (rent charged from a later date than delivery): the rates run in Period 1
+    if periods and d < min(p["start"] for p in periods):
+        return min(periods, key=lambda p: p["start"])["period_no"]
     return None
 
 
@@ -1048,12 +1063,15 @@ def _slices(lease, periods, levs, start_date=None) -> list[dict]:
     clipped to [start_date, …] (opening balance) and to the delivery/redelivery window."""
     out = []
     dlv, rdl = lease["delivery"], lease["redelivery"]
+    # Period 1's Period_Start is the date rent is charged from (alignment #4); the rates (MR) are not
+    # tied to it: lease months before it belong to the first period for the rates
+    first = min(periods, key=lambda p: p["start"]) if periods else None
     m = _ms(dlv)
     while m <= _ms(rdl):
         dim = calendar.monthrange(m.year, m.month)[1]
         me = m + pd.Timedelta(days=dim - 1)
         for p in periods:
-            a = max(m, p["start"], dlv)
+            a = max(m, dlv if p is first else p["start"], dlv)
             if start_date is not None:
                 a = max(a, start_date)
             b = min(me, p["end"], rdl)
@@ -1063,7 +1081,7 @@ def _slices(lease, periods, levs, start_date=None) -> list[dict]:
             if v is None:
                 continue
             out.append({"month": m, "period_no": p["period_no"], "frac": ((b - a).days + 1) / dim,
-                        "d": max(m, p["start"], dlv), "lev": v})
+                        "d": max(m, dlv if p is first else p["start"], dlv), "lev": v})
         m = m + pd.DateOffset(months=1)
     return out
 
@@ -1105,8 +1123,7 @@ def _rh_usable(r, lev, lease, ctx) -> str | None:
                 ctx.issues.append(("WARNING", f"{where}: both Rate and Rate_Table_ID — {lev['method']} uses "
                                               "the table."))
             res = ""
-        elif r["rate"] is not None and lev["adjustment_method"] == "ANNUAL_TRUE_UP" \
-                and lev["adjustment_date"] is not None:
+        elif r["rate"] is not None and lev["adjustment_method"] == "ANNUAL_TRUE_UP":
             res = "provisional"
         else:
             ctx.issues.append(("WARNING", f"{where}: table-based event needs Rate_Table_ID; record billed "
@@ -1181,7 +1198,16 @@ def _rows_for(rows, lev_unit, uid, n_units):
             or (not r["unit_id"] and not lev_unit and n_units == 1)]
 
 
-def _month_rows(lev, lease, uid, ctx, low, issues, start=None, only=None, slices=None):
+def _charge_from(lev, rh_rows):
+    """First day the rate is charged (alignment #4): Rate_Start_Date, else the first Rate_History
+    Effective_From of the reserve, else None (from delivery)."""
+    if lev.get("rate_start") is not None:
+        return lev["rate_start"]
+    eff = [r["effective_from"] for r in (rh_rows or []) if r.get("effective_from") is not None]
+    return min(eff) if eff else None
+
+
+def _month_rows(lev, lease, uid, ctx, low, issues, start=None, only=None, slices=None, charge_from=None):
     """Per lease month (or per given slice): utilisation, ratio, derate, units, escalation factor."""
     rows, prev_ratio, missing = [], None, 0
     apu_k = _f((lev["params"] or {}).get("apu_hr_per_fh"))
@@ -1189,7 +1215,7 @@ def _month_rows(lev, lease, uid, ctx, low, issues, start=None, only=None, slices
     ratio_free = lev["basis"] == "APU_HR" or str(lev.get("method") or "").upper() == "FLAT"
     undefined = 0
     # no accrual before the rate applies (Rate_Start_Date); none either in months without utilisation
-    rs = lev.get("rate_start")
+    rs = charge_from if charge_from is not None else lev.get("rate_start")
     first = _ms(rs) if rs is not None else None
     if slices is None:
         slices = [{"month": m, "frac": frac, "d": max(m, lease["delivery"]), "period_no": None}
@@ -1200,6 +1226,14 @@ def _month_rows(lev, lease, uid, ctx, low, issues, start=None, only=None, slices
             continue
         if first is not None and m < first:
             continue
+        if first is not None and m == first and rs > sl["d"]:
+            # the rate starts inside the month: only the days from its start are charged
+            dim = calendar.monthrange(m.year, m.month)[1]
+            end_day = sl["d"].day - 1 + int(round(frac * dim))
+            frac = max(0.0, (end_day - rs.day + 1) / dim)
+            if frac <= 0:
+                continue
+            sl = {**sl, "frac": frac, "d": rs}
         u = ctx.util(uid, m)
         if u is None and not (lev["basis"] == "MONTH" and ctx.month_without_util):
             if ctx.strict and m <= ctx.as_of_month:
@@ -1361,12 +1395,12 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
         if not mine:
             continue
         rate_fn, low = _rate_fn(v, fm)
-        rv_all = _month_rows(v, lease, uid, ctx, low, issues, slices=mine)
+        rh_rows = _rh_rows(fm, lease, eid, v["unit_id"], uid)
+        rv_all = _month_rows(v, lease, uid, ctx, low, issues, slices=mine, charge_from=_charge_from(v, rh_rows))
         if not rv_all:
             continue
         rv = [r for r in rv_all if not r.get("no_util")]
         nu = [r for r in rv_all if r.get("no_util")]
-        rh_rows = _rh_rows(fm, lease, eid, v["unit_id"], uid)
         adj = base.get(v["adjustment_method"]) if v["adjustment_method"] else None
         actx = None
         if adj is not None and rv:
@@ -1385,6 +1419,8 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
         for r, p in list(zip(rv, prov)) + [(x, None) for x in nu]:
             rh = _rh_at(rh_rows, r["d"], r["period_no"], v, lease, ctx) if rh_rows else None
             rate = _rh_rate(rh, v, fm, lease, r["ratio"], r["derate"], r["d"], low) if rh else None
+            if rh is not None and rate is not None and _rh_usable(rh, v, lease, ctx) == "provisional":
+                rate = rh["rate"]         # the RATE CHARGED: as entered, flat until the next adjustment date
             if rate is not None:
                 r["accrued_rate"], r["rh"] = rate, rh
             else:
@@ -1515,7 +1551,7 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1) -> list[dict]:
                            balance_after=r2(b), cf_source=src_m, flags=fl, in_shop_days=shop, quantity_unit=qunit,
                            note="; ".join(x for x in (
                                f"{v['method']} per {v['basis']}"
-                               + (" (provisional)" if r["adj"] is not None else ""),
+                               + (" (rate charged, adjusted annually)" if r["adj"] is not None else ""),
                                (f"Rate_History {rh['effective_from']:%Y-%m-%d}"
                                 + (f" {rh['reason']}" if rh["reason"] else "")) if rh else "",
                                "part month" if r["frac"] < 1 else "",
@@ -1804,6 +1840,10 @@ def _eol_lines(lev, lease, uid, ctx, issues) -> list[dict]:
     if series is None or not getattr(proj, "dates", None):
         issues.append(("WARNING", f"Lease {lease['lease_id']} EOL {eid} {uid}: no projected "
                                   "condition for this unit/event — EOL not computed."))
+        return []
+    if series.get("no_status"):
+        issues.append(("WARNING", f"Lease {lease['lease_id']} EOL {eid} {uid}: no status for this event "
+                                  "(no Unit_Status, Event_History or last shop visit date) — EOL not computed."))
         return []
     drv = str(series.get("driver") or "").upper()
     from fleet_erp.technical.engine import is_apuh

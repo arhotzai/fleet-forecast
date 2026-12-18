@@ -726,6 +726,92 @@ class Store(ABC):
                 "rows": sum(len(r) for _, r in clean), "report": out["report"],
                 **({"dry_run": True} if dry_run else {})}
 
+    def delete_rate(self, ctx, lease_id: str, event_id: str, unit_id: str | None = None,
+                    drop_tables: bool = False, dry_run: bool = False) -> dict:
+        """Delete one rate (alignment #7) in ONE change: its Lease_Events rows (every period) and its
+        Rate_History rows; with ``drop_tables`` also the Rate_Tables rows of tables no other
+        Lease_Events / Rate_History row (any lease) uses. Ids are compared trimmed.
+        → {ok, removed: {lease_events, rate_history, rate_tables: [ids]}} (dry_run: nothing written)."""
+        txt = lambda v: "" if v is None else str(plain_cell(v)).strip()      # noqa: E731
+        lid, eid, uid = txt(lease_id), txt(event_id), txt(unit_id)
+        unit = lambda d: "" if txt(d.get("Unit_ID")).lower() in ("nan", "none") else txt(d.get("Unit_ID"))   # noqa: E731
+        same = lambda d: (txt(d.get("Lease_ID")) == lid and txt(d.get("Event_ID")) == eid       # noqa: E731
+                          and unit(d) == uid)
+        t = self._db_tenant(ctx)
+        meta = self._sheet_meta(ctx, t["id"])
+        rows = self._all_rows(ctx, t["id"], meta, ["Lease_Events", "Rate_History", "Rate_Tables"])
+        data = lambda sheet: [r.get("data", r) for r in rows.get(sheet, [])]                   # noqa: E731
+        ev = [d for d in data("Lease_Events") if same(d)]
+        if not ev:
+            raise NotFound(f"No rate {eid}{' ' + uid if uid else ''} on lease {lid}.")
+        rh = [d for d in data("Rate_History") if same(d)]
+        drop: list[str] = []
+        if drop_tables:
+            mine = {txt(d.get("Rate_Table_ID")) for d in ev + rh} - {""}
+            others = {txt(d.get("Rate_Table_ID")) for sh in ("Lease_Events", "Rate_History") for d in data(sh)
+                      if not same(d)} - {""}
+            have = {txt(d.get("Rate_Table_ID")) for d in data("Rate_Tables")}
+            drop = sorted(x for x in mine - others if x in have)
+
+        def deleter(pred):
+            def mutate(sp, existing, cols):
+                keys = [k for k, r in existing.items() if pred(r.get("data", r))]
+                for k in keys:
+                    existing.pop(k)
+                return [], keys, cols
+            return mutate
+        mutators = {"Lease_Events": deleter(lambda d: same(d))}
+        if rh:
+            mutators["Rate_History"] = deleter(lambda d: same(d))
+        if drop:
+            mutators["Rate_Tables"] = deleter(lambda d: txt(d.get("Rate_Table_ID")) in drop)
+        removed = {"lease_events": len(ev), "rate_history": len(rh), "rate_tables": drop}
+        if dry_run:
+            return {"ok": True, "dry_run": True, "removed": removed}
+        out = self._write(ctx, mutators, action="delete_rate")
+        return {**out, "ok": True, "removed": removed}
+
+    def move_opening_balance(self, ctx, lease_id: str, event_id: str, unit_id: str | None, as_of: str,
+                             to_event_id: str, to_unit_id: str | None, dry_run: bool = False) -> dict:
+        """Move an MR_Opening_Balances row with no matching rate (an orphan) to a rate of the lease, in
+        ONE change (the row is re-keyed: Event_ID / Unit_ID). Ids compared trimmed, the date by day."""
+        txt = lambda v: "" if v is None or str(plain_cell(v)).strip().lower() in ("nan", "none") \
+            else str(plain_cell(v)).strip()                                                      # noqa: E731
+        day = lambda v: txt(v)[:10]                                                               # noqa: E731
+        lid, eid, uid, d = txt(lease_id), txt(event_id), txt(unit_id), day(as_of)
+        teid, tuid = txt(to_event_id), txt(to_unit_id)
+        if not teid:
+            raise BadRequest("to_event_id is required.")
+        if (teid, tuid) == (eid, uid):
+            raise BadRequest("The balance is already on that rate.")
+        t = self._db_tenant(ctx)
+        meta = self._sheet_meta(ctx, t["id"])
+        rows = self._all_rows(ctx, t["id"], meta, ["Lease_Events", "MR_Opening_Balances"])
+        if not any(txt(r["data"].get("Lease_ID")) == lid and txt(r["data"].get("Event_ID")) == teid
+                   and txt(r["data"].get("Unit_ID")) == tuid for r in rows.get("Lease_Events", [])):
+            raise NotFound(f"No rate {teid}{' ' + tuid if tuid else ''} on lease {lid}.")
+        src = [r for r in rows.get("MR_Opening_Balances", [])
+               if txt(r["data"].get("Lease_ID")) == lid and txt(r["data"].get("Event_ID")) == eid
+               and txt(r["data"].get("Unit_ID")) == uid and day(r["data"].get("As_Of_Date")) == d]
+        if not src:
+            raise NotFound(f"No balance {eid}{' ' + uid if uid else ''} on {d} for lease {lid}.")
+        if any(txt(r["data"].get("Lease_ID")) == lid and txt(r["data"].get("Event_ID")) == teid
+               and txt(r["data"].get("Unit_ID")) == tuid and day(r["data"].get("As_Of_Date")) == d
+               for r in rows.get("MR_Opening_Balances", [])):
+            raise Conflict(f"The rate {teid}{' ' + tuid if tuid else ''} already has a balance on {d} — remove one first.")
+        old = src[0]
+
+        def mutate(sp, existing, cols):
+            data = {**{c: decode_cell(v) for c, v in old["data"].items()}, "Event_ID": teid, "Unit_ID": tuid or None}
+            note = txt(data.get("Notes"))
+            data["Notes"] = "; ".join(x for x in (note, f"moved from {eid}{' ' + uid if uid else ''}") if x)
+            r, cols2 = self._build_row(sp, existing, cols, data, None, old.get("row_no", 0))
+            existing.pop(old["key"], None)
+            return [r], [old["key"]], cols2
+        out = self._write(ctx, {"MR_Opening_Balances": mutate}, action="move_balance", dry_run=dry_run)
+        return {**out, "ok": True, "moved": {"from": {"event_id": eid, "unit_id": uid or None, "as_of": d},
+                                             "to": {"event_id": teid, "unit_id": tuid or None, "as_of": d}}}
+
     def _build_row(self, sp, rows, cols, values: dict, base: dict | None, row_no: int,
                    position_key: str | None = None):
         if not isinstance(values, dict):

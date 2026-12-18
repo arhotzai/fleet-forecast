@@ -343,12 +343,15 @@ def db_table(sheet: str, limit: int | None = None, offset: int = 0):
 
 @router.get("/db/rates/{lease_id}")
 def db_rates(lease_id: str):
-    """Rates by asset: every rate of one lease, per event / unit, by year (escalated as the engine does)."""
-    from fleet_erp.financial.rates_view import rates_view
+    """Rates by asset: every rate of one lease, per event / unit, by year (escalated as the engine does),
+    with the label (financial/labels.py) and the rate charged as the forecast charges it."""
+    from fleet_erp.financial.rates_view import charged_from_lines, rates_view
     ctx = _ctx()
     st = get_store()
-    rows = {s: _run(st.table_get, ctx, s)["rows"] for s in ("Leases", "Lease_Events", "Rate_Tables", "Rate_History")}
-    out = rates_view(lease_id, rows["Leases"], rows["Lease_Events"], rows["Rate_Tables"], rows["Rate_History"])
+    rows = {s: _run(st.table_get, ctx, s)["rows"] for s in ("Leases", "Lease_Events", "Rate_Tables", "Rate_History",
+                                                            "Fleet", "Components", "Events")}
+    out = rates_view(lease_id, rows["Leases"], rows["Lease_Events"], rows["Rate_Tables"], rows["Rate_History"],
+                     fleet=rows["Fleet"], components=rows["Components"], events=rows["Events"])
     # the rate RUNNING now (this month, per unit) as the forecast computes it — only when the
     # database is what the session shows (an Excel file viewed instead holds other numbers)
     for c in out["cards"]:
@@ -358,32 +361,9 @@ def db_rates(lease_id: str):
         b = _bucket(ctx)
         res = _H["finance"]() if _H.get("finance") and _active(b) == "database" else None
         lines = getattr(res, "lines", None)
-        if lines is not None and not lines.empty:
-            today = pd.Timestamp.today().normalize().replace(day=1)
-            acc = lines[(lines["lease_id"].astype(str) == str(lease_id)) & (lines["type"] == "MR_ACCRUAL")]
-            for c in out["cards"]:
-                sub = acc[acc["event_id"].astype(str) == c["event_id"]]
-                if c.get("unit_id"):
-                    sub = sub[sub["unit_id"].astype(str) == c["unit_id"]]
-                sub = sub[pd.to_datetime(sub["month"]) <= today]
-                running = []
-                for uid, g in sub.groupby(sub["unit_id"].astype(str)):
-                    r = g.sort_values("month").iloc[-1]
-                    f = lambda v: None if v is None or pd.isna(v) else float(v)
-                    running.append({"unit_id": uid, "month": pd.Timestamp(r["month"]).strftime("%Y-%m"),
-                                    "rate": f(r["rate"]), "ratio": f(r["ratio"]), "derate": f(r["derate"]),
-                                    "source": None if pd.isna(r["source"]) else str(r["source"]),
-                                    "note": None if pd.isna(r["note"]) else str(r["note"])})
-                c["running"] = running
-                # the rate applied in each past year (per unit): one value, or the range when it moved
-                hist = []
-                for (uid, y), g in sub.groupby([sub["unit_id"].astype(str), pd.to_datetime(sub["month"]).dt.year]):
-                    rs = g["rate"].dropna().astype(float)
-                    if rs.empty:
-                        continue
-                    hist.append({"unit_id": uid, "year": int(y), "rate": round(float(rs.iloc[-1]), 2),
-                                 "min": round(float(rs.min()), 2), "max": round(float(rs.max()), 2)})
-                c["history"] = hist
+        for c in out["cards"]:
+            own = [x["unit_id"] for x in out["cards"] if x["event_id"] == c["event_id"] and x["unit_id"]]
+            charged_from_lines(c, lines, own_units=None if c.get("unit_id") else own)
     except Exception:
         pass
     return out
@@ -397,6 +377,17 @@ _PARAM_EDITABLE = {"reimbursement", "event_cost", "event_cost_escalation_pct", "
                    "running_rate", "running_rate_date", "llp_source", "llp_reserve", "stub_pct", "llp_escalation"}
 
 
+def _txt_id(v) -> str:
+    t = "" if v is None else str(v).strip()
+    return "" if t.lower() in ("nan", "none") else t
+
+
+def _same_rate(r: dict, lease_id: str, body: dict) -> bool:
+    """A Lease_Events / Rate_History row of the rate (lease, event, unit) — ids compared trimmed."""
+    return (_txt_id(r.get("Lease_ID")) == _txt_id(lease_id) and _txt_id(r.get("Event_ID")) == _txt_id(body.get("event_id"))
+            and _txt_id(r.get("Unit_ID")) == _txt_id(body.get("unit_id")))
+
+
 @router.post("/db/rates/{lease_id}/event")
 def db_rates_event(lease_id: str, body: dict = Body(...), reload: bool = True):
     """Correct a rate's settings in place: {event_id, unit_id?, changes: {column: value},
@@ -408,9 +399,7 @@ def db_rates_event(lease_id: str, body: dict = Body(...), reload: bool = True):
     if bad:
         raise HTTPException(400, f"Cannot change {', '.join(bad)} here.")
     st = get_store()
-    evs = [r for r in _run(st.table_get, ctx, "Lease_Events")["rows"]
-           if str(r.get("Lease_ID") or "") == lease_id and str(r.get("Event_ID") or "") == str(body.get("event_id") or "")
-           and str(r.get("Unit_ID") or "") == str(body.get("unit_id") or "")]
+    evs = [r for r in _run(st.table_get, ctx, "Lease_Events")["rows"] if _same_rate(r, lease_id, body)]
     if not evs:
         raise HTTPException(404, "No such rate.")
     links = []
@@ -439,9 +428,7 @@ def db_rates_setting(lease_id: str, body: dict = Body(...), reload: bool = True)
     if mode not in ("monthly", "annual_reconciliation"):
         raise HTTPException(400, "mode must be monthly or annual_reconciliation.")
     st = get_store()
-    evs = [r for r in _run(st.table_get, ctx, "Lease_Events")["rows"]
-           if str(r.get("Lease_ID") or "") == lease_id and str(r.get("Event_ID") or "") == str(body.get("event_id") or "")
-           and str(r.get("Unit_ID") or "") == str(body.get("unit_id") or "")]
+    evs = [r for r in _run(st.table_get, ctx, "Lease_Events")["rows"] if _same_rate(r, lease_id, body)]
     if not evs:
         raise HTTPException(404, "No such rate.")
     links = []
@@ -2049,28 +2036,55 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
         at = pd.Timestamp(as_of).normalize().replace(day=1) if as_of else None
     except ValueError:
         raise HTTPException(400, "as_of must be a date (YYYY-MM-DD).")
+    from fleet_erp.financial import labels as L
     ctx = _ctx()
     st = get_store()
-    t = {s: _run(st.table_get, ctx, s)["rows"] for s in ("Lease_Events", "MR_Opening_Balances", "MR_Ledger")}
-    same = lambda r: str(r.get("Lease_ID") or "") == lease_id
-    keyof = lambda r: (str(r.get("Event_ID") or ""), str(r.get("Unit_ID") or ""))
+    t = {s: _run(st.table_get, ctx, s)["rows"] for s in ("Lease_Events", "MR_Opening_Balances", "MR_Ledger", "Leases",
+                                                         "Fleet", "Components", "Events")}
+    same = lambda r: _txt_id(r.get("Lease_ID")) == _txt_id(lease_id)
+    keyof = lambda r: (_txt_id(r.get("Event_ID")), _txt_id(r.get("Unit_ID")))
+    lease = next((r for r in t["Leases"] if same(r)), None)
+    pos = L.positions(t["Fleet"], t["Components"])
     items: dict = {}
     for r in t["Lease_Events"]:
         if same(r) and str(r.get("Payment_Type") or "MR").upper() != "EOL":
             items.setdefault(keyof(r), {"event_id": keyof(r)[0], "unit_id": keyof(r)[1] or None,
+                                        # the one label rule (financial/labels.py): same text as Rates / Cash Flows
+                                        "label": L.label_for_row(r, lease, t["Lease_Events"], t["Fleet"], t["Components"],
+                                                                 t["Events"], pos),
                                         "opening": [], "claims": [], "balance_now": [], "projected_claims": []})
+    # a balance / claim of a unit belongs to that unit's rate, else to the all-units rate when that rate
+    # covers the unit now; anything else has no rate (an orphan — listed apart, never mixed in)
+    covered = {}
+    for (e, u) in items:
+        if not u and lease is not None:
+            covered[e] = set(L.covered_now(lease, e, t["Lease_Events"], t["Fleet"], t["Components"], t["Events"])[0])
+
+    def target(k):
+        if k in items:
+            return items[k]
+        e, u = k
+        if u and (e, "") in items and u in covered.get(e, set()):
+            return items[(e, "")]
+        return None
+    orphans: dict = {}
+
+    def orphan(k):
+        return orphans.setdefault(k, {"event_id": k[0], "unit_id": k[1] or None,
+                                      "label": L.rate_label(k[0], k[1] or None, pos), "opening": [], "claims": []})
     for r in t["MR_Opening_Balances"]:
-        if same(r) and keyof(r) in items:
-            items[keyof(r)]["opening"].append({"as_of": str(r.get("As_Of_Date") or "")[:10], "balance": r.get("Balance"),
-                                               "currency": r.get("Currency"), "notes": r.get("Notes")})
+        if not same(r):
+            continue
+        k = keyof(r)
+        row = {"as_of": str(r.get("As_Of_Date") or "")[:10], "balance": r.get("Balance"), "currency": r.get("Currency"),
+               "notes": r.get("Notes"), **({"unit_id": k[1]} if k[1] else {})}
+        (target(k) or orphan(k))["opening"].append(row)
     for r in t["MR_Ledger"]:
         if same(r) and str(r.get("Type") or "").lower() == "claim":
             k = keyof(r)
-            items.setdefault(k, {"event_id": k[0], "unit_id": k[1] or None, "opening": [], "claims": [],
-                                 "balance_now": [], "projected_claims": []})
-            items[k]["claims"].append({"date": str(r.get("Date") or "")[:10], "amount": r.get("Amount"),
-                                       "reference": r.get("Reference") or "", "currency": r.get("Currency"),
-                                       "notes": r.get("Notes")})
+            (target(k) or orphan(k))["claims"].append({"date": str(r.get("Date") or "")[:10], "amount": r.get("Amount"),
+                                                       "reference": r.get("Reference") or "", "currency": r.get("Currency"),
+                                                       "notes": r.get("Notes"), **({"unit_id": k[1]} if k[1] else {})})
     try:
         res = _H["finance"]() if _H.get("finance") and _active(_bucket(ctx)) == "database" else None
         lines = getattr(res, "lines", None)
@@ -2091,18 +2105,35 @@ def db_reserves(lease_id: str, as_of: str | None = None, last_invoice: bool = Fa
                     b = b.sort_values("month")
                     if not b.empty:
                         r = b.iloc[-1]
+                        own_any = any(x["unit_id"] for x in items.values() if x["event_id"] == it["event_id"])
+                        lab = it["label"] if it["unit_id"] or uid in ("", lease_id, (lease or {}).get("Asset_ID")) \
+                            else L.rate_label(it["event_id"], None, pos, covered=[uid], others=own_any)
                         it["balance_now"].append({"unit_id": uid, "month": pd.Timestamp(r["month"]).strftime("%Y-%m"),
-                                                  "balance": float(r["amount"]), "tag": str(r["tag"])})
+                                                  "balance": float(r["amount"]), "tag": str(r["tag"]), "label": lab})
                     c = g[(g["type"] == "MR_CLAIM") & (g["tag"].astype(str) != "actual") & (pd.to_datetime(g["month"]) > today)]
                     for _, r in c.sort_values("month").iterrows():
                         it["projected_claims"].append({"unit_id": uid, "month": pd.Timestamp(r["month"]).strftime("%Y-%m"),
                                                        "amount": float(r["amount"])})
     except Exception:
         pass
-    for it in items.values():
+    for it in list(items.values()) + list(orphans.values()):
         it["opening"].sort(key=lambda x: x["as_of"])
         it["claims"].sort(key=lambda x: x["date"])
-    return {"lease_id": lease_id, "items": sorted(items.values(), key=lambda x: (x["event_id"], x["unit_id"] or ""))}
+    order = lambda x: (x["event_id"], x["unit_id"] or "")      # noqa: E731
+    return {"lease_id": lease_id, "items": sorted(items.values(), key=order),
+            "orphans": sorted(orphans.values(), key=order)}
+
+
+@router.post("/db/reserves/{lease_id}/orphans/move")
+def db_reserves_orphan_move(lease_id: str, body: dict = Body(...), reload: bool = True):
+    """{event_id, unit_id, as_of, to_event_id, to_unit_id} → an entered balance with no matching rate
+    (MR_Opening_Balances) moves to a rate of the lease, in one change. Remove = the usual row delete."""
+    ctx = _ctx()
+    if not body.get("as_of"):
+        raise HTTPException(400, "as_of is required (the balance date).")
+    out = _run(get_store().move_opening_balance, ctx, lease_id, body.get("event_id"), body.get("unit_id"),
+               body.get("as_of"), body.get("to_event_id"), body.get("to_unit_id"), bool(body.get("dry_run")))
+    return out if body.get("dry_run") else _after_edit(ctx, out, reload)
 
 
 class RentStep(BaseModel):
@@ -2404,6 +2435,10 @@ def _read_movements(data: bytes, name: str) -> tuple[list[dict], list[str]]:
         m: dict = {}
         for c in df.columns:
             lc = str(c).strip().lower()
+            ctr = _move_col(lc)
+            if ctr is not None:
+                m.setdefault(ctr, c)
+                continue
             for k, keys in _MOVE_COLS.items():
                 if k not in m and any(x in lc for x in keys):
                     m[k] = c
@@ -2428,8 +2463,36 @@ def _read_movements(data: bytes, name: str) -> tuple[list[dict], list[str]]:
                      "Position": "" if "Position" not in cols or pd.isna(g("Position")) else str(g("Position")).strip(),
                      "Installed_Date": on.strftime("%Y-%m-%d"),
                      "Removed_Date": None if pd.isna(off) else off.strftime("%Y-%m-%d"),
-                     "Notes": "" if "Notes" not in cols or pd.isna(g("Notes")) else str(g("Notes")).strip()})
+                     "Notes": "" if "Notes" not in cols or pd.isna(g("Notes")) else str(g("Notes")).strip(),
+                     # TSN / CSN at installation (and at removal) — TSN as hours (h:mm text or a number)
+                     "Installed_TSN": _hours(g("Installed_TSN")), "Installed_CSN": _num_or_none(g("Installed_CSN")),
+                     "Removed_TSN": _hours(g("Removed_TSN")), "Removed_CSN": _num_or_none(g("Removed_CSN"))})
     return rows, issues
+
+
+def _move_col(lc: str) -> str | None:
+    """Counter columns of an installations file: TSN / CSN at installation or at removal."""
+    for ctr in ("tsn", "csn"):
+        if ctr in lc.replace("_", " ").split() or lc.startswith(ctr) or f"_{ctr}" in lc or f" {ctr}" in lc \
+                or lc.endswith(ctr):
+            return ("Removed_" if "remov" in lc or "off" in lc.split() else "Installed_") + ctr.upper()
+    return None
+
+
+@router.get("/db/movements/template")
+def db_movements_template():
+    """Sample installations file: every Unit_Movements column (fictional serials)."""
+    cols = schema.columns("Unit_Movements")
+    rows = [{"Unit_ID": "V10001", "Tail": "TS-ABC", "Position": "LH", "Installed_Date": "2024-03-15", "Removed_Date": None,
+             "Notes": "Example — replace", "Part_No": "V2527-A5", "Installed_TSN": "35120:00", "Installed_CSN": 16020,
+             "Removed_TSN": None, "Removed_CSN": None},
+            {"Unit_ID": "V10002", "Tail": "TS-ABC", "Position": "RH", "Installed_Date": "2021-06-02", "Removed_Date": "2024-03-14",
+             "Notes": "", "Part_No": "V2527-A5", "Installed_TSN": "28010:30", "Installed_CSN": 13100,
+             "Removed_TSN": "33250:15", "Removed_CSN": 15400}]
+    buf = io.BytesIO()
+    pd.DataFrame(rows, columns=cols).to_excel(buf, index=False, sheet_name="Unit_Movements")
+    return StreamingResponse(io.BytesIO(buf.getvalue()), media_type=_XLSX,
+                             headers={"Content-Disposition": 'attachment; filename="installations_sample.xlsx"'})
 
 
 @router.post("/db/movements/read")
@@ -3211,16 +3274,21 @@ def db_thrust_map_save(body: dict = Body(...), reload: bool = True):
 
 
 @router.delete("/db/rates/{lease_id}/event")
-def db_rates_delete(lease_id: str, event_id: str, unit_id: str = "", reload: bool = True):
-    """Delete one rate: its Lease_Events rows (every period) and its Rate_History rows."""
+def db_rates_delete(lease_id: str, event_id: str, unit_id: str = "", drop_tables: bool = False,
+                    dry_run: bool = False, reload: bool = True):
+    """Delete one rate in ONE change: its Lease_Events rows (every period) and its Rate_History rows;
+    drop_tables=true also removes the rate tables no other rate (any lease) uses. Ids compared trimmed.
+    dry_run=true → what would go, nothing written. → {ok, removed: {lease_events, rate_history, rate_tables}}."""
     ctx = _ctx()
-    st = get_store()
-    same = lambda r: (str(r.get("Lease_ID") or "") == lease_id and str(r.get("Event_ID") or "") == event_id
-                      and str(r.get("Unit_ID") or "") == (unit_id or ""))
-    if not any(same(r) for r in _run(st.table_get, ctx, "Lease_Events")["rows"]):
-        raise HTTPException(404, "No such rate.")
-    _run(st.table_delete_where, ctx, "Rate_History", same)
-    return _after_edit(ctx, _run(st.table_delete_where, ctx, "Lease_Events", same), reload)
+    out = _run(get_store().delete_rate, ctx, lease_id, event_id, unit_id, drop_tables, dry_run)
+    return out if dry_run else _after_edit(ctx, out, reload)
+
+
+@router.delete("/db/rates/{lease_id}/setting")
+def db_rates_delete_setting(lease_id: str, event_id: str, unit_id: str = "", drop_tables: bool = False,
+                            dry_run: bool = False, reload: bool = True):
+    """Same as DELETE /db/rates/{lease_id}/event (the rate card's other route)."""
+    return db_rates_delete(lease_id, event_id, unit_id, drop_tables, dry_run, reload)
 
 
 _REG_COLS = {"Unit_ID": ("unit_id", "esn", "engine serial", "engine s/n", "engine sn", "engine", "apu serial", "apu s/n", "unit"),
@@ -3229,18 +3297,23 @@ _REG_COLS = {"Unit_ID": ("unit_id", "esn", "engine serial", "engine s/n", "engin
              "Description": ("description", "part name", "name", "nomenclature"),
              "CSN": ("csn", "cycles since new", "cycles used", "slsv", "cycles"),
              "Limit_Cycles": ("limit_cycles", "life limit", "limit", "cycle limit", "certified life"),
-             "ToGo": ("togo", "to go", "cycles remaining", "remaining", "cycles to go")}
+             "ToGo": ("togo", "to go", "cycles remaining", "remaining", "cycles to go"),
+             "Unit_Kind": ("unit_kind", "unit kind", "kind"),
+             "Counter": ("counter",)}
 
 
 @router.get("/db/llp-registry/template")
 def db_llp_registry_template():
+    """Sample LLP list: every LLP_Registry column the table shows (fictional parts)."""
     buf = io.BytesIO()
     pd.DataFrame([
-        {"Engine_SN": "V10001", "LLP_PN": "PN-0001", "LLP_SN": "SN-0001", "Description": "Fan disk", "CSN": 14200, "Life_Limit": 20000, "Cycles_Remaining": 5800},
-        {"Engine_SN": "V10001", "LLP_PN": "PN-0002", "LLP_SN": "SN-0002", "Description": "HPT stage 1 disk", "CSN": 19350, "Life_Limit": 20000, "Cycles_Remaining": 650},
-        {"Engine_SN": "V10002", "LLP_PN": "PN-0001", "LLP_SN": "SN-0003", "Description": "Fan disk", "CSN": 8100, "Life_Limit": None, "Cycles_Remaining": None},
-    ], columns=["Engine_SN", "LLP_PN", "LLP_SN", "Description", "CSN", "Life_Limit", "Cycles_Remaining"]).to_excel(
-        buf, index=False, sheet_name="LLP_Registry")
+        {"Unit_ID": "V10001", "Unit_Kind": "ENGINE", "LLP_PN": "PN-0001", "LLP_SN": "SN-0001", "Description": "Fan disk",
+         "Counter": "FC", "Limit_Cycles": 20000, "ToGo": 5800, "SLSV": 14200, "Expected_Date": None},
+        {"Unit_ID": "V10001", "Unit_Kind": "ENGINE", "LLP_PN": "PN-0002", "LLP_SN": "SN-0002", "Description": "HPT stage 1 disk",
+         "Counter": "FC", "Limit_Cycles": 20000, "ToGo": 650, "SLSV": 19350, "Expected_Date": None},
+        {"Unit_ID": "A20001", "Unit_Kind": "APU", "LLP_PN": "PN-0501", "LLP_SN": "SN-0501", "Description": "Turbine wheel",
+         "Counter": "FC", "Limit_Cycles": None, "ToGo": None, "SLSV": 8100, "Expected_Date": None},
+    ], columns=schema.columns("LLP_Registry")).to_excel(buf, index=False, sheet_name="LLP_Registry")
     return StreamingResponse(io.BytesIO(buf.getvalue()), media_type=_XLSX,
                              headers={"Content-Disposition": 'attachment; filename="LLP_registry_sample.xlsx"'})
 
@@ -3287,9 +3360,11 @@ def read_llp_registry(data: bytes, name: str, unit_id: str = "") -> dict:
             issues.append(f"{pn}: no part serial number.")
         if csn is None:
             issues.append(f"{pn} {sn}: no cycles used (CSN) — counted as 0.")
-        rows.append({"Unit_ID": uid, "Unit_Kind": "ENGINE", "LLP_PN": str(pn).strip(), "LLP_SN": sn,
+        kind = "ENGINE" if blank(g("Unit_Kind")) else str(g("Unit_Kind")).strip().upper()
+        rows.append({"Unit_ID": uid, "Unit_Kind": kind, "LLP_PN": str(pn).strip(), "LLP_SN": sn,
                      "Description": None if blank(g("Description")) else str(g("Description")).strip(),
-                     "Counter": "FC", "Limit_Cycles": lim, "ToGo": togo, "SLSV": csn if csn is not None else 0})
+                     "Counter": "FC" if blank(g("Counter")) else str(g("Counter")).strip().upper(),
+                     "Limit_Cycles": lim, "ToGo": togo, "SLSV": csn if csn is not None else 0})
     return {"rows": rows, "sheet": tab, "issues": issues}
 
 

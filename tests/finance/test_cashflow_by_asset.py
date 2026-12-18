@@ -94,7 +94,7 @@ def _tot(out, month):
 
 def test_prsv_60_day_tat_from_15_march():
     out = _cf(_t1_sheets())
-    lab = "PRSV ESN 900111"
+    lab = "PRSV · LH 900111"
     want = {"2027-03-01": (140.0, 16800.00, 1516800.00, 17), "2027-04-01": (0.0, 0.00, 1516800.00, 30),
             "2027-05-01": (180.0, 21600.00, 1538400.00, 13), "2027-06-01": (310.0, 37200.00, 37200.00, 0)}
     for m, (q, amt, bal, days) in want.items():
@@ -158,7 +158,7 @@ def test_airframe_visit_grounds_the_engines():
     af = {**PRSV_VISIT, "Unit_ID": "TS-EXA", "Unit_Kind": "AIRFRAME", "Unit_Type": "A320X", "Event_ID": "12Y",
           "Event": "12Y"}
     out = _cf(sh, events=[af])
-    prsv = [_one(out, m, "MR_ACCRUAL", "PRSV ESN 900111")["amount"] for m in ("2027-03-01", "2027-04-01", "2027-05-01")]
+    prsv = [_one(out, m, "MR_ACCRUAL", "PRSV · LH 900111")["amount"] for m in ("2027-03-01", "2027-04-01", "2027-05-01")]
     assert prsv == [16800.00, 0.00, 21600.00]
     assert not [x for x in out["lines"] if x["line_type"] == "MR_CLAIM"]
     assert [_one(out, m, "MR_ACCRUAL", "6Y")["amount"] for m in ("2027-03-01", "2027-04-01", "2027-05-01")] == [10000.00] * 3
@@ -182,7 +182,7 @@ def _g_sheets(tsn=45820.0, csn=22915):
 
 def test_positive_gap_one_line_in_status_month():
     out = _cf(_g_sheets(), events=())
-    p, l = "PRSV ESN 900111", "LLP ESN 900111"
+    p, l = "PRSV · LH 900111", "LLP · LH 900111"
     a = _one(out, "2026-11-01", "MR_ACCRUAL", p)
     assert (a["quantity"], a["rate"], a["amount"], a["balance_after"], a["source"]) == (300.0, 120.0, 36000.00, 836000.00, "estimate")
     g = _one(out, "2026-11-01", "GAP", p)
@@ -207,11 +207,11 @@ def test_positive_gap_one_line_in_status_month():
 def test_negative_gap_flag_only():
     out = _cf(_g_sheets(tsn=45600.0, csn=22835), events=())
     assert not [x for x in out["lines"] if x["line_type"] == "GAP"]
-    a = _one(out, "2026-11-01", "MR_ACCRUAL", "PRSV ESN 900111")
+    a = _one(out, "2026-11-01", "MR_ACCRUAL", "PRSV · LH 900111")
     assert "gap_negative" in a["flags"]
     assert "status TSN 45,600.0 is 60.0 FH below 45,660.0 — not credited" in a["note"]
     assert a["balance_after"] == 836000.00
-    b = _one(out, "2026-11-01", "MR_ACCRUAL", "LLP ESN 900111")
+    b = _one(out, "2026-11-01", "MR_ACCRUAL", "LLP · LH 900111")
     assert b["balance_after"] == 412825.00 and "gap_negative" not in b["flags"]
 
 
@@ -222,19 +222,19 @@ def _b_sheets(obs, **over):
     return _t1_sheets(Historic_Utilization=hu, MR_Opening_Balances=obs, **over)
 
 
-def _bal(out, month, label="PRSV ESN 900111"):
+def _bal(out, month, label="PRSV · LH 900111"):
     return _one(out, month, "MR_BALANCE", label)["amount"]
 
 
 def test_entered_balance_resets_also_after_as_of():
     out = _cf(_b_sheets([_ob("PRSV", "2026-08-31", 1000000.00), _ob("PRSV", "2027-01-31", 1200000.00)]), events=())
     assert _bal(out, "2026-07-01") == 260400.00                                  # 7 × 37,200
-    aug = _one(out, "2026-08-01", "MR_BALANCE", "PRSV ESN 900111")
+    aug = _one(out, "2026-08-01", "MR_BALANCE", "PRSV · LH 900111")
     assert aug["amount"] == 1000000.00 and "balance_entered" in aug["flags"]
     assert aug["note"] == "entered 1,000,000.00 on 31 Aug 2026; our figure 297,600.00; difference 702,400.00"
     assert [_bal(out, m) for m in ("2026-09-01", "2026-10-01", "2026-11-01", "2026-12-01")] == \
         [1037200.00, 1074400.00, 1111600.00, 1148800.00]
-    jan = _one(out, "2027-01-01", "MR_BALANCE", "PRSV ESN 900111")
+    jan = _one(out, "2027-01-01", "MR_BALANCE", "PRSV · LH 900111")
     assert jan["amount"] == 1200000.00 and "our figure 1,186,000.00" in jan["note"] and "difference 14,000.00" in jan["note"]
     assert _bal(out, "2027-02-01") == 1237200.00
     assert "gap_unknown" in _one(out, "2026-11-01", "MR_ACCRUAL")["flags"]       # no TSN in the history rows
@@ -300,9 +300,9 @@ def test_difference_flag_threshold():
 
 def test_window_and_hidden_rates_never_change_amounts():
     full = _cf(_t1_sheets())
-    part = _cf(_t1_sheets(), frm="2027-04", to="2027-05", rates="PRSV ESN 900111")
+    part = _cf(_t1_sheets(), frm="2027-04", to="2027-05", rates="PRSV · LH 900111")
     assert {x["month"] for x in part["lines"]} == {"2027-04-01", "2027-05-01"}
-    assert {x["rate_label"] for x in part["lines"]} == {"PRSV ESN 900111"}
+    assert {x["rate_label"] for x in part["lines"]} == {"PRSV · LH 900111"}
     key = lambda x: (x["month"], x["line_type"], x["rate_label"])
     fm = {key(x): (x["amount"], x["balance_after"]) for x in full["lines"]}
     assert all(fm[key(x)] == (x["amount"], x["balance_after"]) for x in part["lines"])
@@ -319,9 +319,9 @@ def test_engine_shows_its_own_rates_and_missing_status_is_named():
                     Components=[{"Component_ID": "900111", "Unit_Kind": "ENGINE", "Unit_Type": "CFM56-5B4"},
                                 {"Component_ID": "900222", "Unit_Kind": "ENGINE", "Unit_Type": "CFM56-5B4"}])
     eng = _cf(sh, asset="900111", kind="ENGINE")
-    assert eng["kind"] == "ENGINE" and {x["rate_label"] for x in eng["lines"]} == {"PRSV ESN 900111"}
+    assert eng["kind"] == "ENGINE" and {x["rate_label"] for x in eng["lines"]} == {"PRSV · LH 900111"}
     air = _cf(sh)
-    assert {"Rent", "PRSV ESN 900111", "PRSV ESN 900222"} <= {x["rate_label"] for x in air["lines"]}
+    assert {"Rent", "PRSV · LH 900111", "PRSV · RH 900222"} <= {x["rate_label"] for x in air["lines"]}
     assert air["missing_status"] == [{"unit_id": "900222", "serial": "900222", "unit_kind": "ENGINE",
                                       "event_ids": ["PRSV"],
                                       "text": "ESN 900222: no current status for PRSV — shop visits not projected.",
@@ -330,7 +330,7 @@ def test_engine_shows_its_own_rates_and_missing_status_is_named():
                                                            "not projected."}]}]
     assert _cf(sh, mode="performed")["missing_status"] == []
     # accrual still computed for the engine without status
-    assert _one(air, "2027-03-01", "MR_ACCRUAL", "PRSV ESN 900222")["amount"] == 37200.00
+    assert _one(air, "2027-03-01", "MR_ACCRUAL", "PRSV · RH 900222")["amount"] == 37200.00
     assert ca.cashflow_by_asset(_ds(sh), _proj(), "NOPE")["lines"] == []
 
 
@@ -377,7 +377,7 @@ def test_export_xlsx_and_csv():
     book = pd.read_excel(io.BytesIO(raw), sheet_name=None, header=None)
     assert list(book) == ["Cash flow", "Visits", "End of lease", "Lines"]
     grid = book["Cash flow"]
-    assert "PRSV ESN 900111" in set(grid.iloc[1].dropna()) and "Rent" in set(grid.iloc[1].dropna())
+    assert "PRSV · LH 900111" in set(grid.iloc[1].dropna()) and "Rent" in set(grid.iloc[1].dropna())
     lines = pd.read_excel(io.BytesIO(raw), sheet_name="Lines")
     assert len(lines) == len(out["lines"]) and list(lines.columns) == [ca.LINE_HEADERS[k] for k in ca.LINE_KEYS]
     csv_txt = ca.export_csv(out)
@@ -615,7 +615,7 @@ def test_api_asset_routes(client):
     assert all("2027-01-01" <= x["month"] <= "2027-12-01" for x in body["lines"])
     assert {"month", "currency", "rent", "mr", "eol", "event_costs", "claims", "own_share", "total"} == set(body["totals"][0])
     eng = c.get("/finance/cashflows/asset?asset=E-L&kind=ENGINE").json()
-    assert {x["rate_label"] for x in eng["lines"]} <= {"PRSV ESN E-L", "LLP ESN E-L"}
+    assert {x["rate_label"] for x in eng["lines"]} <= {"PRSV · LH E-L", "LLP · LH E-L"}
     assert c.get("/finance/cashflows/asset?asset=TS-CON&mode=bad").status_code == 400
     assert c.get("/finance/cashflows/asset?asset=TS-CON&kind=SHIP").status_code == 400
     assert c.get("/finance/cashflows/asset?asset=TS-CON&from=bad").status_code == 400
@@ -655,7 +655,7 @@ def test_p1_1_units_inherit_the_aircraft_utilisation_and_visits_equal_the_projec
     cf = ca.cashflow_by_asset(ds, proj, "TS-CON")
     assert not missing_status_for(cf, "E-R", "PRSV") and not missing_status_for(cf, "A-1", "APU_SV")
     # MR on the same flying: E-R bills the aircraft's 300 FH in a month without shop days
-    er = [x for x in cf["lines"] if x["rate_label"] == "PRSV ESN E-R" and x["line_type"] == "MR_ACCRUAL"
+    er = [x for x in cf["lines"] if x["rate_label"] == "PRSV · RH E-R" and x["line_type"] == "MR_ACCRUAL"
           and x["month"] > "2026-11-01" and not x["in_shop_days"]]
     assert er and all(x["quantity"] == 300.0 for x in er)
     assert [v for v in cf["visits"] if v["unit_id"] == "E-R" and v["claim"] < 0]
@@ -679,7 +679,7 @@ def _apu_sheets(**over):
 
 def test_p1_2_apu_mr_counts_apu_hours():
     out = _cf(_apu_sheets(), events=())
-    lab = "APU_SV S/N 7001"
+    lab = "APU_SV · APU 7001"
     # projected: Annual_APU_Hours 2,400 → 200 APU h a month (not the 310 FH of the row)
     dec = _one(out, "2026-12-01", "MR_ACCRUAL", lab)
     assert (dec["quantity"], dec["quantity_unit"], dec["amount"]) == (200.0, "APUH", 5000.00)
@@ -730,7 +730,7 @@ def test_p1_4_every_rate_without_a_trigger_is_named():
                          "Events sheet for CFM56-5B4 — shop visits not projected.")
     # the reserves still build and are reported as left with the lessor at redelivery
     eol = {a["rate_label"]: a for a in out["end_of_lease"]}
-    assert eol["LLP ESN 900111"]["retained_by_lessor"] > 0 and eol["LLP ESN 900111"]["claims_paid"] == 0.00
+    assert eol["LLP · LH 900111"]["retained_by_lessor"] > 0 and eol["LLP · LH 900111"]["claims_paid"] == 0.00
     assert _cf(_t1_sheets(Lease_Events=[PRSV, LLP]), mode="performed")["missing_status"] == []
 
 
@@ -763,7 +763,7 @@ def test_p1_6_p1_7_excel_cash_flow_equals_the_screen():
     assert wb.sheetnames == ["Cash flow", "Visits", "End of lease", "Lines"]
     ws = wb["Cash flow"]
     assert ws.cell(1, 1).value == "TS-EXA — Actual & projected"
-    p = _cols(ws, "PRSV ESN 900111")
+    p = _cols(ws, "PRSV · LH 900111")
     assert list(p) == ["Quantity (FH)", "Rate", "MR paid", "Event cost", "Claim", "Balance", "Source"]
     mar, may = _grid_row(ws, "2027-03-01"), _grid_row(ws, "2027-05-01")
     # MR paid only in the MR column (screen 16,800.00), the visit cost and the claim in their own columns
@@ -788,9 +788,9 @@ def test_p1_6_p1_7_excel_cash_flow_equals_the_screen():
                                           "Claim month", "Claim date"]
     assert v.cell(2, 9).value == 5408000.00 and v.cell(2, 10).value == -1538400.00
     e = wb["End of lease"]
-    assert [c.value for c in e[2]][1] == "PRSV ESN 900111" and e.cell(2, 8).value == 1153200.00
+    assert [c.value for c in e[2]][1] == "PRSV · LH 900111" and e.cell(2, 8).value == 1153200.00
     # hidden rate: the month totals stay those of the screen, the file says so
-    part = _cf(_t1_sheets(), rates="PRSV ESN 900111")
+    part = _cf(_t1_sheets(), rates="PRSV · LH 900111")
     ws2 = _book(part)["Cash flow"]
     assert "Hidden rates: Rent" in ws2.cell(1, 4).value
     t2 = _cols(ws2, "Month total USD")
@@ -816,7 +816,7 @@ def test_p1_8_utilisation_is_the_aircraft_flying():
     assert u["2026-01-01"]["fh"] is None                                        # no history reported
     months = [x["month"] for x in out["utilisation"]]
     assert months[0] == "2026-01-01" and months[-1] == "2029-12-01" and len(months) == 48
-    win = _cf(_t1_sheets(), frm="2027-03", to="2027-04", rates="PRSV ESN 900111")
+    win = _cf(_t1_sheets(), frm="2027-03", to="2027-04", rates="PRSV · LH 900111")
     assert [x["month"] for x in win["utilisation"]] == ["2027-03-01", "2027-04-01"]
 
 
@@ -824,7 +824,7 @@ def test_p2_end_of_lease_position_per_rate():
     out = _cf(_t1_sheets())
     (a,) = out["end_of_lease"]
     # Dec 2026 – Feb 2027 3 × 37,200 + Mar 16,800 + May 21,600 + Jun 2027 – Dec 2029 31 × 37,200
-    assert a == {"lease_id": "L-EXA", "rate_label": "PRSV ESN 900111", "unit_id": "900111", "serial": "900111",
+    assert a == {"lease_id": "L-EXA", "rate_label": "PRSV · LH 900111", "unit_id": "900111", "serial": "900111",
                  "event_id": "PRSV", "currency": "USD", "redelivery": "2029-12-31", "mr_paid": 1303200.00,
                  "claims_paid": 1538400.00, "balance_at_redelivery": 1153200.00, "retained_by_lessor": 1153200.00,
                  "eol": None}
@@ -896,8 +896,8 @@ def test_fix_queue_llp_part_without_catalogue_escalates_like_the_claim():
          "Return_Date": pd.Timestamp("2028-05-14"), "Est_Cost": 100000.00}
     out = _cf(_t1_sheets(Lease_Events=[PRSV, llp], LLP_Registry=reg, MR_Opening_Balances=[_ob("LLP", "2026-06-30", 500000)]),
               events=(v,))
-    cost = _one(out, "2028-03-01", "EVENT_COST", "LLP ESN 900111")
+    cost = _one(out, "2028-03-01", "EVENT_COST", "LLP · LH 900111")
     # 100,000.00 × 1.03² (anniversaries 1 Jan 2027 and 1 Jan 2028 after the rate start)
     assert cost["amount"] == 106090.00
-    claim = _one(out, "2028-05-01", "MR_CLAIM", "LLP ESN 900111")
+    claim = _one(out, "2028-05-01", "MR_CLAIM", "LLP · LH 900111")
     assert claim["amount"] == -106090.00 and "cost 106,090.00" in claim["note"]
