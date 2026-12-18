@@ -25,7 +25,9 @@ class ExtractionFailed(Exception):
 
 
 _NUM = {"type": ["number", "null"]}
-_STR = {"type": ["string", "null"]}
+# Text fields are plain strings ("" = not stated): the API allows at most 16 union-typed
+# (nullable) parameters per schema, so only numbers stay nullable. "" is turned back into None.
+_STR = {"type": "string"}
 _LINE = {
     "type": "object", "additionalProperties": False,
     "properties": {
@@ -59,7 +61,7 @@ _SYSTEM = (
     "Rate = the unit rate; Amount = the line amount as printed (credits negative). Map lines to "
     "the provided Lease_ID / Event_ID / Unit_ID only when the invoice clearly identifies them "
     "(serial numbers, MSN, event names); otherwise leave them null. Never invent numbers: use "
-    "null when a value is not printed. Put anything uncertain in 'warnings'. Description = the "
+    "null when a number is not printed and an empty string when a text is not printed. Put anything uncertain in 'warnings'. Description = the "
     "line's wording exactly as printed. Rate_Label = the rate_label of the ONE candidate rate "
     "(when candidates are given) the line charges — names may differ (e.g. 'Eng #2 Perf. "
     "Restoration' = the PRSV rate of the engine in position 2 / RH); 'Rent' for rent; null when "
@@ -70,6 +72,15 @@ _SYSTEM = (
     "from the reserves), null when unclear. doc_type = 'invoice', 'credit_note' or 'debit_note'; "
     "refers_to_invoice_no = the earlier invoice number the document refers to or replaces, when printed. "
     "Credit notes: amounts negative.")
+
+
+def _blank_to_none(v):
+    """Structured output uses "" for an unknown text field; the rest of the code expects None."""
+    if isinstance(v, dict):
+        return {k: _blank_to_none(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_blank_to_none(x) for x in v]
+    return None if isinstance(v, str) and not v.strip() else v
 
 
 def extract_invoice_lines(data: bytes, content_type: str, file_name: str = "",
@@ -146,7 +157,7 @@ def _ask(client, key, system: str, content: list, schema: dict, max_tokens: int,
         raise ExtractionFailed(too_long)
     text = next((b.text for b in msg.content if getattr(b, "type", "") == "text"), "")
     try:
-        return msg, json.loads(text)
+        return msg, _blank_to_none(json.loads(text))
     except ValueError:
         raise ExtractionFailed("The AI returned an unreadable answer — try again.")
 
