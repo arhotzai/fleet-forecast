@@ -1165,13 +1165,16 @@ def _rh_usable(r, lev, lease, ctx) -> str | None:
                                       "excluded (C07)."))
         res = None
     elif meth is not None and meth.uses_table:
-        if r["rate_table_id"]:
+        if r["rate"] is not None and lev["adjustment_method"] == "ANNUAL_TRUE_UP":
+            # annual adjustment: the Rate entered is the RATE CHARGED all year (flat until the next
+            # adjustment date), even when the row also names a table — the table is used for the
+            # yearly adjustment only
+            res = "provisional"
+        elif r["rate_table_id"]:
             if r["rate"] is not None:
                 ctx.issues.append(("WARNING", f"{where}: both Rate and Rate_Table_ID — {lev['method']} uses "
                                               "the table."))
             res = ""
-        elif r["rate"] is not None and lev["adjustment_method"] == "ANNUAL_TRUE_UP":
-            res = "provisional"
         else:
             ctx.issues.append(("WARNING", f"{where}: table-based event needs Rate_Table_ID; record billed "
                                           "amounts in MR_Ledger — row ignored."))

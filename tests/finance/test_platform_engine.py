@@ -463,3 +463,19 @@ def test_escalation_edited_for_one_year_reaches_the_forecast():
     assert rate(edited, "2026-06-01") == pytest.approx(10350)                    # before: unchanged
     assert rate(edited, "2027-06-01") == pytest.approx(10350 * 1.05)             # that year: 5 %
     assert rate(edited, "2028-06-01") == pytest.approx(10350 * 1.05 * 1.035)     # after: default again
+    assert rate(edited, "2026-06-01") == pytest.approx(10350)                    # before: unchanged
+    assert rate(edited, "2027-06-01") == pytest.approx(10350 * 1.05)             # that year: 5 %
+    assert rate(edited, "2028-06-01") == pytest.approx(10350 * 1.05 * 1.035)     # after: default again
+
+
+def test_rh_rate_charged_stays_flat_even_when_the_row_also_names_a_table():
+    """Annual adjustment: the rate entered (e.g. 251.00 'Applied rate') is charged every month of the
+    year, also when the Rate_History row carries a Rate_Table_ID; the table only drives the adjustment."""
+    hist = _hist("E-1", "2024-01-01", "2024-12-01", 320, 200) + _hist("E-1", "2025-01-01", "2026-06-01", 300, 2000 / 12)
+    rh = [{"Lease_ID": "L1", "Event_ID": "PRSV", "Effective_From": "2025-01-01", "Rate": 275.00,
+           "Rate_Table_ID": TRUEUP_EV["Rate_Table_ID"], "Reason": "Contract", "Source": "Invoice"}]
+    ds = _ds(Config=_cfg("2026-06-30"), Historic_Utilization=hist, Rate_Tables=TRUEUP_TABLE, Leases=[E1],
+             Lease_Events=[TRUEUP_EV], Rate_History=rh)
+    df = fe.run(ds, None)
+    y25 = df[(df["type"] == "MR_ACCRUAL") & (df["month"].dt.year == 2025)]
+    assert (y25["amount"] == 82500.00).all()
