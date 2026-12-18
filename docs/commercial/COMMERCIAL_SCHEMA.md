@@ -22,6 +22,15 @@ them before deciding or quoting a customer.
 | Delivery | SaaS (hosted by us). Later, optional dedicated installation for large customers (§6) |
 | Data separation | Already built: each workspace's rows carry a tenant id and database rules (row-level security) stop one workspace from seeing another's |
 
+### Key differentiators
+1. **Contract → lease in minutes**: upload a new lease or amendment; Claude, which knows how the
+   app is filled, prepares the whole lease (asset, engines, rent, MR / EOL rates and matrices,
+   escalation, adjustments, periods, terms); the user checks a full preview and saves (plan §15).
+   Replaces days of manual set-up per lease — the headline of every demo.
+2. **Invoice controlling with Claude**: lessor invoices read, matched to the lease, differences
+   explained, month-close reminders.
+3. **Technical + financial in one model**: utilisation → shop visits → reserves → cash flows.
+
 ### Roles (to build)
 | Role | Can |
 |---|---|
@@ -250,3 +259,4 @@ In the pilot, onboarding is included (and is the accuracy proof).
 |---|---|---|
 | 0.1 | 2026-12-18 | First draft: product, plans, AI billing, own AI, connector, hosting, certification, Azure / AWS, inbox intake |
 | 0.2 | 2026-12-18 | §7a data levels and paid onboarding service |
+| 0.3 | 2026-12-18 | Key differentiators: contract → lease with Claude |
