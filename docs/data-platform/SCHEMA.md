@@ -1,6 +1,6 @@
 # FLEET FORECAST — MASTER SCHEMA (rebuild-grade specification)
 
-Version: v1.15 (2026-12-18). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
+Version: v1.16 (2026-12-18). v1.0 was the first full write; v1.1 added turnaround time (TAT) and
 downtime, the once-a-year LLP catalogue escalation and the ⓘ hover help; v1.2 added the TAT
 round-2 rules (claims at redelivery, one downtime per visit, LLP TAT, calendar from release,
 overlaps counted once), the hover help on the My Database upload tabs, Special provisions and
@@ -74,9 +74,16 @@ reopen, split, position words, due-date rules and `Control_From`, same-file refu
 inbox, one notice per invoice, `claim_balance_at`; §B3, §B5.4, §B5.16, §B5.17, §B6.3), the
 Engines & APU on-wing cards, Status column and TSN / CSN at installation, "Rent charged from",
 the rate delete with its confirm list and the day format "7 Dec 2026" everywhere (frontend
-1077b95, §B7.5, §B7.6, §B9), and the alignment round of 18 Dec 2026 in progress (§B12).
+1077b95, §B7.5, §B7.6, §B9), and the alignment round of 18 Dec 2026 in progress (§B12); v1.16
+adds the Invoice Controlling screens of the fd2fa77 review fixes (frontend 44d3b98, §B7.2, §B7.8):
+check chips and "Needs …" chips, the claim-check box, "Currency differs (EUR vs USD)", the decide
+flows (confirm, approve over limit with a reason, blocked), skipped lines after Approve all,
+Reopen, Split, the "Enter invoice by hand" form, the "already uploaded" notice, "Waiting for a
+lease" in Find invoices, "Controlled from" on the board, To pay / To receive / Approved with
+difference in Estimates for close, backend notification titles with "Claim not sent" / "Waiting
+for a lease", `ApiError.body` and months sent as YYYY-MM (`toYm`).
 It covers both repositories up to backend `fd2fa77` (`~/fleet-erp`, 2026-10-20 → 2026-12-18) and
-frontend `1077b95` (`~/fleet-forecast-ui`, 2026-12-18). Uncommitted working-tree edits are not described.
+frontend `44d3b98` (`~/fleet-forecast-ui`, 2026-12-18). Uncommitted working-tree edits are not described.
 
 How this document is built:
 - **Part A** is the approved data-platform schema v0.2 of 2026-12-07, kept word for word. It holds
@@ -528,10 +535,16 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   `ReviewDrawer.tsx` (`ReviewDrawer`, `ReviewPanel`), `FindInvoices.tsx`, `CloseEstimates.tsx`,
   `UploadInvoice.tsx` (`GlobalUploadInvoice` in the header, `UploadInvoiceDialog`,
   `reviewSearch`), `InvoiceDocuments.tsx` (Documents → Invoices), `parts.tsx` (`StatusChip`,
-  `DocTypeChip`, `DuplicateBadge`, `Field`, `LeasePicker`, `Segmented`, `selCls`, `inputCls`);
-  types and pure helpers in `src/lib/invoice-control.ts`; hover texts `IC_HINTS` and
-  `SETTING_HINTS` in `src/lib/hints.ts`; notification words and links in `src/lib/db.ts`
-  (`notificationText`, `notificationTarget`).
+  `DocTypeChip`, `DuplicateBadge`, `Field`, `LeasePicker`, `Segmented`, `selCls`, `inputCls`;
+  since frontend 44d3b98 also `CheckChips`, `ClaimCheckBox`, `DuplicateFileNotice`); since
+  44d3b98 `ManualEntry.tsx` (`ManualEntryDialog`, `manualBody`), `ReviewDrawer.tsx` also holds
+  `ActionPanel` and `SplitDialog`, `FindInvoices.tsx` the inbox (`Inbox`, `InboxRow`),
+  `CloseEstimates.tsx` `CloseSection`;
+  types and pure helpers in `src/lib/invoice-control.ts` (since 44d3b98 also `toYm`,
+  `currencyDiffText`, `NEEDS_LABEL`, `limitLabel`, `decideConflict`, `needsOf`, `duplicateFile`,
+  `duplicateFileText`, `readingUnavailable`, `splitProblem`, `DIRECTION_LABEL`, `directionOf`);
+  hover texts `IC_HINTS` and `SETTING_HINTS` in `src/lib/hints.ts`; notification words and links
+  in `src/lib/db.ts` (`notificationText`, `notificationTarget`, since 44d3b98 `notificationKind`).
 
 **Run locally.**
 - Backend:
@@ -643,9 +656,13 @@ Tailwind, shadcn/ui; first generated with Lovable, now edited directly):
   review drawer, decisions, assign, duplicates, lease pick, header upload, Find invoices,
   describe-to-Claude chips, Estimates for close, Documents → Invoices, tip rules; §B7.8),
   `src/test/invoice-control-api.test.ts` (30c95bc, 6 tests: exact paths, form fields and bodies
-  of every Invoice Controlling call, §B7.8),
+  of every Invoice Controlling call, §B7.8; 9 since 44d3b98: months sent as YYYY-MM, decide with
+  reason / confirm, split, manual, inbox, 409 detail kept on the error),
   `src/test/invoice-reminders-config.test.tsx` (30c95bc, 5 tests: notification texts and links,
-  the Config setting tips, Accounting calendar as a Config sub-tab; §B7.2, §B7.4),
+  the Config setting tips, Accounting calendar as a Config sub-tab; §B7.2, §B7.4; 6 since 44d3b98:
+  backend titles, "Claim not sent", "Waiting for a lease"),
+  `src/components/invoices/InvoiceReviewFixes.test.tsx` (new in 44d3b98, 21 tests: the screens of
+  the fd2fa77 review fixes, §B7.8),
   `src/test/db.test.ts` (the `invoice_pending_approval` target is now the review in Lease
   Manager; 24 tests). The six suites of 30c95bc run 84 tests, all pass,
   `src/components/db/SheetParts.test.tsx` (Events sub-tabs: opens on "Events", "Event costs"
@@ -2675,6 +2692,7 @@ spec `cashflow_by_asset_IMPLEMENTED.md` § "Invoice Controlling review fixes"; t
 `tests/store/test_invoice_review_fixes.py`). No DB migration: the new Invoice_Lines fields are JSON
 row data (§B3.5), the file hash and "entered by hand" live in the document Notes, lease settings
 in the optional Leases `Params` or the rate's Lease_Events `Params`, no new notification kind.
+Screens of these fixes: frontend 44d3b98 (§B7.8).
 
 *Test workbook* (`sheets()`, all fictional): lease L-QIC on TS-QIC (MSN 9911, LH QE201, RH QE202,
 APU QA801; family A320X), lessor "Fictional Aero Lessor DAC", 1 Jul 2025 – 31 Dec 2029, USD, rent
@@ -3174,17 +3192,25 @@ has an in-memory session bucket.
     the grey second line. Tests: "Invoice not received: L-T1 Maintenance reserves Oct 2026",
     "Invoice not received: L-T1 Rent Oct 2026", "Month close Nov 2026 on 7 Dec 2026: 4 not
     received, 2 to review" (since frontend 1077b95 the day has no leading zero; before it "07 Dec
-    2026"). At frontend 1077b95 a backend "Claim not sent" item (`invoice_not_received` with reason
-    claim_not_sent, §B5.17) is still shown as "Invoice not received: …", and the inbox item
-    `invoice_waiting_for_lease` (no doc_id) opens `/documents`.
+    2026"). Since frontend 44d3b98 the backend `title` comes first: when it is not blank and not
+    just the kind with "_" → " ", the Text column shows it as it is (tests: "Invoice not received:
+    Maintenance reserves Oct 2026 · L-T1", "Claim not sent: Maintenance claims Oct 2026 · L-T1",
+    "Invoices waiting for a lease (2)"); the texts above are the fallback for an item without a
+    title.
+  - Kind column (and the export's Kind) = `notificationKind(n)` since 44d3b98: reason
+    `claim_not_sent` → "Claim not sent"; id `invoice_waiting_for_lease` or reason
+    `waiting_for_lease` → "Waiting for a lease"; else the kind word above.
   - "Open" (`notificationTarget`): `invoice_pending_approval` with a doc_id →
     `/data-editor?tab=invoices&review=<doc_id>[&asset=<asset_id>][&lease=<lease_id>]` (the review
     drawer of §B7.8), without one → `/documents`; `invoice_not_received` →
     `/data-editor?tab=invoices&view=board[&asset][&lease][&cat=<category>][&from=<YYYY-MM>&to=<YYYY-MM>]`
-    (that month only); `month_close_due` → `/data-editor?tab=invoices&view=close[&month=<YYYY-MM>]`.
-    Other kinds unchanged.
+    (that month only); `month_close_due` → `/data-editor?tab=invoices&view=close[&month=<YYYY-MM>]`;
+    since 44d3b98 the inbox item (id `invoice_waiting_for_lease` or reason `waiting_for_lease`)
+    → `/data-editor?tab=invoices&view=find` (Find invoices with its "Waiting for a lease" box,
+    §B7.8), checked before the kind. Other kinds unchanged.
   - `AppNotification` gains the optional keys category, month, close_date, not_received,
-    to_review.
+    to_review; since 44d3b98 also `reason` (claim_not_sent | invoice_not_received |
+    waiting_for_lease) and `count`.
 - **Every table** has ExportMenu (CSV / Excel / PNG).
 
 ### B7.3 Data pages
@@ -4532,7 +4558,7 @@ TS-EXA / ESN 900111 / 900222; the API and the file export are mocked; charts get
   avoid engine words" (the `gap_unknown` text has no "comput…"). Figures are in the sections
   above.
 
-### B7.8 Invoice Controlling (Lease Manager `?tab=invoices`, frontend 30c95bc)
+### B7.8 Invoice Controlling (Lease Manager `?tab=invoices`, frontend 30c95bc; review fixes frontend 44d3b98)
 The screens of the backend of §B5.16 / §B5.17 (routes §B6.3). The page never recalculates money:
 estimates, invoiced amounts, differences, flags, statuses and explanations come from the API.
 Words on screen: Estimate, Invoiced, Difference, Why, To review, Not received, Approved,
@@ -4557,10 +4583,40 @@ query key starts with "invoice-control" except the Documents list):
 - `icDocument(doc)` → `GET /db/invoice-control/documents/{doc}`; `icDocumentFile(file_url)` = the
   file fetched with the user's token as a Blob (an iframe cannot carry the bearer token), shown
   through `URL.createObjectURL` (revoked on change / unmount).
-- `icAssign(lease, {doc_id, line_no, rate_label, month?})` → `POST /db/invoice-control/{lease}/assign`.
-- `icDecide(lease, {doc_id, line_nos: string[] | "all", decision, reason?})` → `POST
+- `icAssign(lease, {doc_id, line_no, rate_label?, month?, confirm?})` → `POST
+  /db/invoice-control/{lease}/assign` (since 44d3b98: rate left out = a month-only change;
+  `confirm: true` confirms the line's checks; answer `{doc_id, status, line, checks,
+  needs_confirmation, cells}`).
+- `icDecide(lease, {doc_id, line_nos: string[] | "all", decision, reason?, confirm?})` → `POST
   /db/invoice-control/{lease}/decide`; decision approve | reject | approve_additional |
-  reject_duplicate.
+  reject_duplicate, since 44d3b98 also approve_over_limit | reopen; answer `{doc_id, decision,
+  status, line_nos, lines?, skipped?: [{line_no, message, checks, needs}], balances?}`.
+- Since 44d3b98: `icSplit(lease, {doc_id, line_no, parts: [{rate_label, amount, quantity?,
+  month?}]})` → `POST /db/invoice-control/{lease}/split`; `icManual(header, lines)` → `POST
+  /db/invoice-control/documents/manual {header, lines}` (header keys invoice_no, invoice_date,
+  lessor, currency, lease_id, month, category, doc_type, refers_to, asset_ref, total_amount; line
+  keys description, amount, line_type, rate_label, month, quantity, quantity_unit, rate,
+  currency); `icInbox()` → `GET /db/invoice-control/inbox` (query `q.icInbox`, key
+  ["invoice-control", "inbox"]). Tests: split body `{doc_id: "d2", line_no: "4", parts:
+  [{rate_label: "LLP ESN 900111", amount: 600, month: "2026-09"}, {rate_label: "PRSV ESN 900111",
+  amount: 400}]}`; manual body `{header: {invoice_no: "INV-M1", month: "2026-10"}, lines:
+  [{description: "Rent Oct", amount: 500, rate_label: "Rent", month: "2026-10"}]}`.
+- **Months to the API** (since 44d3b98, `toYm`): "2026-10-01" → "2026-10", "2026-10" stays;
+  anything else is sent as typed (e.g. "26-10", "Oct-26") so the backend answers 400 with its
+  message ("from: '26-10' is not a month — use YYYY-MM.", shown as the board's red alert). Applied
+  to the grid's from / to, the upload `month` hints, set-lease, assign, split parts, manual header
+  and lines, the Find filters from / to, and the close-estimates month and export path (tests:
+  `?category=maintenance&from=2026-03&to=2026-05`, `close-estimates?month=2026-11`,
+  `invoices?from=2026-01`).
+- **`ApiError.body`** (since 44d3b98, `src/lib/api.ts`): when the API answers a `detail` object
+  with a string `message`, the error keeps the whole object in `body` (null otherwise). Read by
+  `decideConflict` (409 of decide: `{message, line_no, checks}` for one line or `{message,
+  skipped}` for "all"; null unless 409 with checks or skipped; `needs` worked out by `needsOf`)
+  and `duplicateFile` (409 of an upload with `duplicate_file` and `doc_id` → `{doc_id,
+  invoice_no, uploaded_at, message}`); `readingUnavailable` = status 503.
+- `needsOf(checks)` (same rule as the backend): unconfirmed checks only; any blocking →
+  "blocked"; any with needs approve_over_limit → "approve_over_limit"; any other → "confirm";
+  none → null.
 - `icInvoices(filters)` → `GET /db/invoice-control/invoices?<filterQuery>`: keys in the order
   category, lease_id, asset, lessor, from, to, status, doc_type, min_amount, max_amount,
   invoice_no, text; null / "" left out (test: `?category=claims&asset=SX-T1&from=2026-01&to=2026-06&doc_type=credit_note&min_amount=100`).
@@ -4571,7 +4627,9 @@ query key starts with "invoice-control" except the Documents list):
 - `documentsFiltered(f)` → `GET /documents?kind&invoice_no&doc_type&category&from&to&status`
   (empty left out; test `?kind=Invoice&invoice_no=0826&status=approved`); query `q.invoiceDocs`.
 - After an upload, set lease, assign or decision the queries "invoice-control", "documents",
-  "finance", "notifications" and "db" are refreshed (upload: "invoice-control" and "documents").
+  "finance", "notifications" and "db" are refreshed (upload: "invoice-control" and "documents";
+  since 44d3b98 also after a split (all five), a manual entry ("invoice-control", "documents") and
+  an inbox "Use" ("invoice-control", "notifications")).
 
 **Tab layout** (`InvoiceControl`, props asset, leaseId, state = the URL params of §B7.5, onState
 = merge into the URL):
@@ -4590,7 +4648,9 @@ query key starts with "invoice-control" except the Documents list):
   reserves** | **Maintenance claims** (`cat` = rent | maintenance | claims; default maintenance);
   "From" / "To" month inputs (ⓘ `from` / `to`; aria-labels "Board from" / "Board to"; blank = the
   API's full range); "All months" (ghost button, only when From or To is set) clears both. Right
-  side: "Flag over <threshold>" (the grid's `threshold` text; only when the grid is not idle), the
+  side: since 44d3b98 "Controlled from <Mon YYYY>" (grey, `data-testid="control-from"`; only
+  when the grid is not idle and has `control_from`; test "Controlled from Mar 2026"), then
+  "Flag over <threshold>" (the grid's `threshold` text; only when the grid is not idle), the
   export menu (file `invoice_board_<lease>_<category>`, PNG of the table; disabled without rows),
   "Upload invoice" (file-up icon) + ⓘ (`upload`) → the upload dialog with the category, no month.
 - States: loading → table skeleton (6 rows); error → the message in red (`role="alert"`); no grid,
@@ -4602,19 +4662,36 @@ query key starts with "invoice-control" except the Documents list):
   Maintenance reserves / claims when there is more than one column. Rows newest month first.
 - Month cell: a button "Mon YYYY" (aria-label "Open <Mon YYYY>"): opens the review of every
   document of that month's cells; none → the upload dialog with that month and category.
+- Rows before the control start (since 44d3b98, the grid row's `before_control` true): the row
+  is greyed (50 % opacity) with the hover title "Before control start", and an
+  "awaiting_invoice" cell there shows no status chip (blank status in the export); other
+  statuses show as usual.
 - Board cell (`BoardCell`, a button, aria-label "<Mon YYYY> <column label>"; "—" when the month
   has no cell): line 1 Estimate (title "Estimate"; "—"), line 2 Invoiced (title "Invoiced"; "·"
-  when none), line 3 Difference (title "Difference"; signed, + " (+x.x%)" when |difference| ≥
-  0.005 and a % exists), line 4 only when credit or debit notes exist: "Inv <invoices>[ · CN
+  when none; since 44d3b98 blank when only amounts in another currency exist), then one amber
+  line "<amount> <currency>" per `invoiced_other_currency` entry and, when the cell has
+  `currency_differs`, the amber text of `currencyDiffText` (below), line 3 Difference (title
+  "Difference"; signed, + " (+x.x%)" when |difference| ≥ 0.005 and a % exists; not shown when the
+  currency differs), line 4 only when credit or debit notes exist: "Inv <invoices>[ · CN
   <signed>][ · DN <signed>]", then the status chip and "Possible duplicate" when flagged. Colour
   (`diffTone`): flagged and not approved_with_difference → red text and red-tinted cell; flagged
-  and approved_with_difference → amber; else grey. Hover title "Why: <explanation text>" (also
-  read by screen readers). Click: the cell's documents → review; none → upload dialog with the
+  and approved_with_difference → amber; else grey. Hover title "Why: <why>" (also read by screen
+  readers); since 44d3b98 why = the currency text, else the cell's `claim_check.why`, else the
+  explanation text. Click: the cell's documents → review; none → upload dialog with the
   month and category.
+- **`currencyDiffText(cell, leaseCcy)`** (44d3b98): null unless `currency_differs`; reads
+  "invoice in <A[, B]>, lease in <XXX>" from the explanation text, else the currencies of
+  `invoiced_other_currency` and the grid's / lease currency → "Currency differs (<invoice
+  currencies> vs <lease currency>)", or just "Currency differs" when either is unknown (tests:
+  "Currency differs (EUR vs USD)" from the explanation "Currency differs: invoice in EUR, lease in
+  USD"; "Currency differs (GBP vs USD)" from `invoiced_other_currency` GBP and lease USD; board
+  cell "Mar 2026 LLP · ESN 900111" shows "210.00 EUR" and no difference).
 - Total cell: per currency the estimate + currency, the invoiced (when not null) and the
   difference (when |difference| ≥ 0.005).
 - Export columns: Month, then per column "<label> estimate", "<label> invoiced", "<label>
-  difference", "<label> status" (status word without ✓ / ⚠; blank for none).
+  difference", "<label> status" (status word without ✓ / ⚠; blank for none; since 44d3b98 the
+  difference column holds the currency text when the currency differs, and the status is blank
+  for "Awaiting invoice" before the control start).
 - Under the table (when present): "Lines without a rate" — one link per `other_lines` row
   "<invoice no or —> · line <n> · <description or line type> · <amount>" (opens its review) — and
   "Invoices on this lease" — one chip per document (invoice no, else file name, else id, + status
@@ -4640,32 +4717,102 @@ min(1500px, 96vw)). With several documents, tabs "Document 1", "Document 2", …
   `pickLease`, aria-label "Pick lease", first option "Choose…" or "No lease found" when there is
   no candidate, options = the candidate label, else "<lease> · <asset>", the reason below in
   grey) and "Use this lease" → set lease, toast "Lease set".
-- Bar: "<n> lines · <m> to review"; export menu (file `invoice_<no. or doc id>`, columns Line,
-  Description, Month, Amount, Rate, Estimate, Invoiced, Difference, Why, Status); **Approve all**
+- Bar: "<n> lines · <m> to review"; since 44d3b98 a checkbox **Confirm checks on assign**
+  (aria-label the same; off by default; when on, every assign from this panel sends `confirm:
+  true`); export menu (file `invoice_<no. or doc id>`, columns Line, Description, Month, Amount,
+  Rate, Estimate, Invoiced, Difference, Why, Status; since 44d3b98 Line, Description, Category,
+  Month, Amount, Rate, Estimate, Invoiced, Difference, Why, Checks, Status, Note — Difference
+  blank when the currency differs, Why = the currency text, else the claim-check why, else the
+  explanation / role note / match note, Checks = the check texts joined " · " with "Confirmed: "
+  before a confirmed one, Note = the line's `decision_note`); **Approve all**
   + ⓘ (`approveAll`; enabled with a lease when some open line is assigned) → decide all /
   approve; **Reject all** + ⓘ (`rejectAll`; enabled with a lease and an open line) → the reject
   box.
 - Reject box (red): "Reject all open lines" or "Reject line <n>", a "Reason" input (required),
-  "Confirm reject" → decide reject with the trimmed reason, "Cancel".
+  "Confirm reject" → decide reject with the trimmed reason, "Cancel". Since 44d3b98 the same box
+  (`ActionPanel`, amber) serves **Reopen**: "Reopen line <n>", input "Reason" (aria-label "Reopen
+  reason", required), button "Reopen" → decide `reopen` with the trimmed reason, "Cancel"; the
+  reject input's aria-label is "Reject reason". Several lines read "line 1, 2".
+- **Errors** (44d3b98): a decide error that is not a 409 with checks / skipped shows as a red box
+  above the lines (`role="alert"`, no toast); an assign error shows in red under that line's Why
+  (`role="alert"`, e.g. the backend 422 "Line 3 is an other charge ('Late payment interest'):
+  interest, fees and taxes never count as rent or maintenance reserves — leave it as other or
+  reject it."); set-lease errors stay toasts.
+- **Checks panel** (44d3b98, `ActionPanel`, `role="dialog"`, aria-label "Checks of line <n>"):
+  opened by Approve / Approve as additional on a line whose `needs` (else `needsOf(checks)`) is
+  set, by a 409 of decide naming a line (`decideConflict`; the decision approve_additional is
+  kept when it was the one sent), or by "Decide" in the skipped list. Title "Line <n> can't be
+  approved" (blocked, red box), "Line <n> needs a reason" (approve_over_limit, amber) or "Line
+  <n> needs a confirmation" (confirm, amber); then the message in grey (only when no check has
+  the same text) and the check chips. Controls: approve_over_limit → input "Reason" (aria-label
+  "Over limit reason") and **Approve over limit** (disabled until a reason is typed) → decide
+  `approve_over_limit` with the trimmed reason; confirm → checkbox **I checked this** and
+  **Confirm & approve** (disabled until ticked) → decide approve (or approve_additional) with
+  `confirm: true`; every kind → **Reject** (switches to the reject box for those lines) and
+  **Cancel**. Blocked offers only Reject / Cancel. Tests: "Approve line 2" → panel "Checks of line
+  2", "Confirm & approve" disabled, after "I checked this" → `{doc_id: "d2", line_nos: ["2"],
+  decision: "approve", confirm: true}`; a 409 `{message, line_no: "1", checks}` → "Approve over
+  limit" with "Lessor agreed in writing" → `{…, decision: "approve_over_limit", reason: "Lessor
+  agreed in writing"}`.
+- **Skipped lines** (44d3b98; amber box, `data-testid="skipped"`): after Approve all, the
+  answer's `skipped` (or a 409 with `skipped` only, when nothing was approved) lists "Skipped
+  (<n>)" with **Close**, and per line "Line <n>", its message in grey and **Decide** (opens the
+  checks panel of that line; approve_additional for a possible duplicate). Test: "Skipped (1)",
+  "Currency differs: invoice in EUR".
 - Lines table: **Line as written** (description, else line type; under it "#<n> · <Mon YYYY>[ ·
-  <quantity> <unit>][ × <rate>] · <amount>", and the type chip for a credit / debit note line),
+  <quantity> <unit>][ × <rate>] · <amount>"; since 44d3b98 a grey line "<category word>" ("Other
+  charge" for category other) and / or "Part of line <split_from>" joined " · "; the type chip
+  for a credit / debit note line; since 44d3b98 the `decision_note` in grey italics, e.g.
+  "Confirmed: Quantity unit FC does not fit"),
   **Rate** + ⓘ (`rate`) — a select (aria-label "Rate for line <n>") with "Assign…" and the rate
   labels (the grid columns of the document's first month, "Rent" for a maintenance / claims
   document, and the lines' own labels); choosing one posts assign with the line's month; disabled
-  for an approved line; without a lease the cell reads "Pick the lease" —, **Estimate**,
-  **Invoiced**, **Difference** (red / amber as on the board) of the line's grid cell, **Why** (the
-  cell's explanation, else the line's role note, else the match note when not assigned), **Status**
+  for an approved line; since 44d3b98 under it a month input (aria-label "Month for line <n>",
+  the line's month, disabled for an approved line) — a new month posts assign with the month
+  only, no rate (test `{doc_id: "d2", line_no: "1", month: "2026-10"}`); without a lease the
+  cell reads "Pick the lease" —, **Estimate**,
+  **Invoiced** (since 44d3b98 blank when only other-currency amounts exist, each "<amount>
+  <currency>" in amber below; "—" when none), **Difference** (red / amber as on the board; "—"
+  when the currency differs) of the line's grid cell, **Why** (the cell's explanation, else the
+  line's role note, else the match note when not assigned; since 44d3b98: the currency text in
+  amber when the currency differs; nothing when the cell has a claim-check why, as the box shows
+  it; then, on a Maintenance claims document, the **claim-check box**; then, for a pending line,
+  the **check chips**; then the line's assign error), **Status**
   (pending → "To review", approved, rejected; + "Possible duplicate" when the line's role is
   possible_duplicate), and the actions for a pending line with a lease: a possible duplicate gets
   "Approve as additional" / "Reject as duplicate" (reason "duplicate") + ⓘ (`duplicate`); any
-  other line "Approve" (title `approve`; needs an assigned line) / "Reject" (title `reject`; opens
-  the reject box).
-- After a decision a toast "Approved" / "Rejected" / "Saved" (by the returned status); errors as
-  toasts. Footer line: "Approving never changes utilisation."
-- [code ≠ backend at frontend 1077b95: the committed review drawer does not yet offer the
-  decisions of backend fd2fa77 — approve_over_limit with a reason, `confirm`, reopen, split,
-  manual entry, the inbox — nor show a line's `checks` / `needs`; a held line's 409 shows as an
-  error toast. This work is in the frontend working tree, not committed, so not described here.]
+  other line "Approve" (title `approve`, "Blocked" when blocked; needs an assigned line; since
+  44d3b98 disabled when needs = blocked, and opening the checks panel when the line needs a
+  confirmation or a reason) / "Reject" (title `reject`; opens the reject box) / since 44d3b98
+  **Split** (scissors icon, aria-label "Split line <n>", disabled when the line has no amount).
+  "Approve as additional" follows the same needs rule. Since 44d3b98 an approved line (with a
+  lease) gets **Reopen** (aria-label "Reopen line <n>") → the reopen box.
+- **Check chips** (`CheckChips`, 44d3b98, `data-testid="checks"`): first the needs chip
+  (`NEEDS_LABEL`: blocked "Blocked" red, approve_over_limit "Needs a reason" amber, confirm
+  "Needs confirmation" amber; from the line's `needs`), then one row per check: a small tag "✓
+  Confirmed" (green; text grey) for a confirmed check, "Blocking" (red) for severity blocking,
+  else "Check" (amber), then the check text.
+- **Claim-check box** (`ClaimCheckBox`, 44d3b98, `data-testid="claim-check"`; from the cell's
+  `claim_check`): "Max claimable" <money2>, "Limit" <`limitLabel(binding)`: "reserve balance" →
+  "Reserve balance", "cap left for this shop visit" → "Cap left", "invoice less lessor
+  contribution" → "Cost less lessor share", "invoice" → "Shop cost", another name as it is, none
+  "—">, "Balance" "<before> → <after>", and "Why" <why> in red when present. Test: "1,036,256.00",
+  "Reserve balance", "1,036,256.00 → -4,163,744.00", "Over balance (+4,163,744.00)" and the chip
+  "Needs a reason".
+- **Split dialog** (`SplitDialog`, 44d3b98): title "Split line <n> · <amount>"; starts with two
+  parts — part 1 the line's rate, each part half the absolute amount (2 dp); per part a rate
+  select (aria-label "Part <i> rate", first option "Rate…", options = the panel's rate list), an
+  amount (aria-label "Part <i> amount", step 0.01), a month (aria-label "Part <i> month", blank =
+  left out) and × (aria-label "Remove part <i>", disabled at two parts); **Add part**; the problem
+  in amber (`splitProblem`, `data-testid="split-problem"`): "At least two parts." / "Each part
+  needs a rate and an amount." / "Parts add up to <sum>; the line is <line>." (sum of absolute
+  part amounts vs the absolute line amount, equal to the cent); API error in red; **Cancel** /
+  **Split** (disabled while a problem shows) → `icSplit`, toast "Split", refresh. Test: parts 700
+  "PRSV ESN 900111" + 300 "LLP ESN 900111" on a 1,000.00 line (1,200.00 shows "Parts add up to
+  1,200.00; the line is 1,000.00.").
+- After a decision a toast "Approved" / "Rejected" / "Saved" (by the returned status; since
+  44d3b98 "Reopened" for a reopen); the skipped list is replaced by the answer's `skipped`.
+  Footer line: "Approving never changes utilisation."
 
 **Upload** (two ways; accepted files: PDF, PNG, JPEG):
 - **Header "Upload invoice"** (`GlobalUploadInvoice`, §B7.1): picks a file → `icUpload` (button
@@ -4675,13 +4822,55 @@ min(1500px, 96vw)). With several documents, tabs "Document 1", "Document 2", …
   (`needs_lease`) → dialog "Which lease?" with "<invoice no. or file name>[ · <lessor>]", the lease
   picker (first candidate preselected, the reason below), **Later** (closes and opens the review
   without a lease) and **Open review** (set lease, then navigate). Closing the dialog = Later.
+  Since 44d3b98: the same file again (409 `duplicate_file`) → dialog **Already uploaded** with
+  the notice; reading unavailable (503) → the "Enter invoice by hand" form with the backend
+  message as its amber reason line, and its result goes the same way as a read upload (lease
+  dialog when `needs_lease`, else toast "Read <invoice no.>" and the review); other errors →
+  toast.
 - **Board upload** (`UploadInvoiceDialog`, title "Upload invoice · <lease>" + ⓘ `upload`):
   "Category" (select, prefilled), "Month" (month input, prefilled from the clicked month, ⓘ
   `uploadMonth`), "File (PDF)" (ⓘ `upload`); "Cancel" / "Upload & read" ("Reading…" while
   busy; disabled without a file) → `icUploadLease`; on success the review of the new document
-  opens.
+  opens. Since 44d3b98: a third footer button **Enter by hand** (between Cancel and Upload &
+  read) replaces the dialog with the manual form, prefilled with the lease, the category and the
+  month (no reason line); a 409 `duplicate_file` shows the notice inside the dialog (its Open
+  opens that document's review); a 503 opens the manual form with the backend message as reason;
+  other errors show in red in the dialog (`role="alert"`, no toast).
+- **Already-uploaded notice** (`DuplicateFileNotice`, 44d3b98; amber, `role="alert"`): "This file
+  was already uploaded on <D Mon YYYY of uploaded_at, else "an earlier date">[ (invoice <no.>)]"
+  and **Open** (header: navigation to `/data-editor?tab=invoices&review=<doc>`). Test: "This file
+  was already uploaded on 18 Dec 2026 (invoice INV-T-1)".
+- **Enter invoice by hand** (`ManualEntryDialog`, 44d3b98; title "Enter invoice by hand"; the
+  reason line in amber when given). Header fields (aria-label "Manual <label in lower case>"):
+  "Invoice no.", "Date" (date), "Lessor", "Currency", "Lease", "Asset", "Month" (month),
+  "Category" (select: "Detect" = blank, Rent, Maintenance reserves, Maintenance claims), "Type"
+  (select Invoice / Credit note / Debit note, default Invoice), "Refers to" (only when the type is
+  not Invoice). "Lines": per row Description (placeholder "Description"), Amount ("Amount", step
+  0.01), Rate ("Rate", typed label), a month, Qty ("Qty"), Unit ("Unit") and × (aria-label
+  "Remove line <i>", disabled with one row; field aria-labels "Line <i> description" … "Line <i>
+  unit"); **Add line**. **Save** is enabled when the invoice no. is not blank and at least one row
+  has a description or amount and every such row has a description and a number amount;
+  **Cancel**. `manualBody` sends only filled fields (invoice no. trimmed; rows with neither
+  description nor amount dropped; quantity as a number). Errors in red (e.g. "line 1 month:
+  '26-10' is not a month — use YYYY-MM."). On success the queries "invoice-control" and
+  "documents" refresh and the review opens. Tests: header `{invoice_no: "INV-M1", lease_id: "L-T1",
+  month: "2026-10", category: "rent", doc_type: "invoice"}`, line `{description: "Rent Oct 2026",
+  amount: 500, rate_label: "Rent"}` → review `review=d10, asset TEST-01, lease L-T1`; `manualBody`
+  of a credit note → `{invoice_no: "INV-1", lessor: "Fake Lessor", doc_type: "credit_note",
+  refers_to: "INV-0"}` and `[{description: "A", amount: -50, quantity: 10, quantity_unit: "FH"}]`.
 
 **Find invoices** (`FindInvoices`):
+- Since 44d3b98, first: **Waiting for a lease** (`Inbox`; amber box, aria-label "Waiting for a
+  lease"; hidden when `GET /db/invoice-control/inbox` returns none): heading "Waiting for a lease
+  (<total>)", export menu (file `invoices_waiting_for_lease`; columns Invoice, Date, Lessor,
+  Total, Currency, Lease found (the `lease_reason`), Candidates (lease ids joined ", ")); table
+  Invoice (no., else file name, else id), Date, Lessor ("—"), Total (+ currency), Lease (select,
+  aria-label "Lease for <invoice>", first option "Choose…" or "No lease found" without
+  candidates, options = candidate label, else "<lease> · <asset>", first candidate preselected;
+  error in red below) and the actions **Use** (disabled without a lease; set lease → toast "Filed
+  to <lease>", refreshes "invoice-control" and "notifications") and **Open** (the review). Test:
+  "Waiting for a lease (1)", options "Choose…", "L-T1 · TEST-01", "L-T2 · TEST-02"; Use →
+  `icSetLease("d9", {lease_id: "L-T2"})`.
 - "Describe what you need" + ⓘ (`describe`; placeholder "PRSV claims for SX-DVS in the first half
   of 2026") and **Find** (sparkle icon; Enter submits) → `icParse`; the parsed filters (null = not
   set) are merged into the current ones; when they name an asset, "All assets" is switched on.
@@ -4695,8 +4884,9 @@ min(1500px, 96vw)). With several documents, tabs "Document 1", "Document 2", …
 - Chips (`filterChips`), each with an × (aria-label "Remove <label>"): category word, "Asset
   <a>", "Lease <l>", "Lessor <x>", "From <Mon YYYY>", "To <Mon YYYY>", status word (without ✓ /
   ⚠), type word, "≥ <min>", "≤ <max>", "No. <no.>", "“<text>”"; "Clear" removes all.
-- "<n> invoices" and the export menu (file `invoices`; columns Invoice, Date, Type, Lessor,
-  Assets, Leases, Category, Months, Total, Currency, Status).
+- "<n> invoices", since 44d3b98 **Enter by hand** (opens the manual form empty; on save the
+  review of the new document opens), and the export menu (file `invoices`; columns Invoice, Date,
+  Type, Lessor, Assets, Leases, Category, Months, Total, Currency, Status).
 - Table: Invoice (no., else file name), Date, Type (chip + refers to), Lessor, Asset, Lease,
   Category (words joined ", "), Months ("Mon YYYY" or "Mon YYYY – Mon YYYY"), Total (+ currency),
   Status (board status, else stored). Row click → review. Empty: "No invoices match.".
@@ -4706,18 +4896,30 @@ min(1500px, 96vw)). With several documents, tabs "Document 1", "Document 2", …
   input then shows the API's month), "Closes on <D Mon YYYY>" (`data-testid="close-date"`, e.g.
   "7 Dec 2026").
 - Right: the screen export menu (file `estimates_for_close_<m>`, PNG; columns Lease, Asset,
-  Serial, Category, Line, Quantity, Unit, Rate, Estimate, Currency, Status, Difference, Basis),
+  Serial, Category, Line, Quantity, Unit, Rate, Estimate, Currency, Status, Difference, Basis;
+  since 44d3b98 the rows of every section, the approved-with-difference rows last),
   **Export Excel** and **CSV** (the backend files, §B5.17; spinner while busy; error toast) + ⓘ
   (`export`).
-- Table: Lease, Asset, Serial, Category, Line (rate label), Quantity ("<q> <unit>"), Rate,
-  Estimate (+ currency), Status (chip "Not received" / "To review" / "Approved with difference",
-  + the signed difference in amber), Basis (the note). A row with documents opens their review.
-  Under it "Total <currency> <amount>" per totals entry. Empty: "Nothing to estimate for <Mon
-  YYYY>.". [code ≠ backend at frontend 1077b95: since backend fd2fa77 `totals` has one entry per
-  currency and direction (To pay / To receive) and approved-with-difference rows come apart in
-  `approved_with_difference`; the committed screen still labels each entry "Total <currency>"
-  (two "Total USD" when there are claims, keyed by currency) and does not show
-  `approved_with_difference`, `difference_totals` or `direction`.]
+- Sections (`CloseSection`, since 44d3b98; each only when it has rows): **To pay (<n>)**
+  (`data-testid="close-to_pay"`), **To receive (<n>)** (`close-to_receive`) and **Approved with
+  difference (<n>)** (`close-difference`, the API's `approved_with_difference`). A line's
+  direction is the API's `direction`, else claims → to_receive and every other category →
+  to_pay (`directionOf`; `DIRECTION_LABEL` to_pay "To pay", to_receive "To receive"). Each
+  section has its own export menu (file `estimates_for_close_<m>_to_pay` / `_to_receive` /
+  `_difference`, the same columns) and its table (max height 50 % of the window): Lease, Asset,
+  Serial, Category, Line (rate label), Quantity ("<q> <unit>"), Rate, Estimate (+ currency), in
+  the difference section a **Difference** column (signed, amber), Status (chip "Not received" /
+  "To review" / "Approved with difference"; outside the difference section + the signed
+  difference in amber when present), Basis (the note). A row with documents opens their review.
+  Totals under each table: To pay / To receive "<To pay | To receive> <currency> <estimate>" (the
+  API `totals` entries of that direction, an entry without direction counting as to_pay);
+  Approved with difference "Difference <label in lower case, else the direction word> <currency>
+  <signed difference>" per `difference_totals` entry. Empty (no lines and no
+  approved-with-difference rows): "Nothing to estimate for <Mon YYYY>.". Test: "To pay (1)" with
+  "To pay USD" 1,100.00; "To receive USD" 250,000.00 with the basis "PRSV visit QE202, 10 Mar – 9
+  May 2026"; "Approved with difference (1)" with "Difference to pay USD" and "+20.00" twice (row
+  and total); clicking "Monthly rent" opens ["d8"]; "Export Excel" → `icCloseExport("2026-11",
+  "xlsx")`; none of the banned words of §B9 on the page.
 
 **Documents → Invoices** (`InvoiceDocuments`, §B7.5): filters (ⓘ each) Invoice no. (placeholder
 "Search…"), Type, Category, From, To, Status (as in Find) → `GET /documents?kind=Invoice&…`; the
@@ -4730,7 +4932,15 @@ via `GET /documents/{id}/file` shown below in a 600 px iframe with its name and 
 **Tests** (frontend 30c95bc; fictional data, API mocked): `InvoiceControl.test.tsx` 20,
 `invoice-control-api.test.ts` 6, `invoice-reminders-config.test.tsx` 5,
 `lease-manager-tabs.test.tsx` (2 new), `db.test.ts` (target of `invoice_pending_approval`) —
-listed in §B2.
+listed in §B2. Since frontend 44d3b98: `InvoiceReviewFixes.test.tsx` (new, 21: helpers; checks,
+needs, category, split_from, decision note; currency differs; confirm; 409 → approve over limit;
+skipped after Approve all (also a 409 with skipped only); reopen; claim-check box; month-only
+assign, confirm on assign, 422 on the line; split; duplicate file in both uploads; 503 → manual
+entry → review; Enter by hand from the board; `manualBody`; inbox shown / hidden; control start
+and currency differs on the board; a 400 month message; To pay / To receive / Approved with
+difference), `invoice-control-api.test.ts` 9, `invoice-reminders-config.test.tsx` 6,
+`InvoiceControl.test.tsx` 20 (fixtures with `direction` and the inbox mock). The four suites run
+56 tests, all pass (run 18 Dec 2026).
 
 ## B8. Upload formats
 
@@ -4748,7 +4958,7 @@ aliases. Each tab offers a sample file with 2–3 example rows.
 | Thrust map | Aircraft_Type, Engine_Type, Thrust, Notes | Thrust normalised (27,000 → 27K) | A320neo PW1100G-JM 27K; A321neo 33K; A320ceo V2500-A5 27K |
 | Installations (Lease Manager → Engines & APU, "Upload file") | Unit_ID, Tail, Position, Installed_Date, Removed_Date, Notes (aliases) | Positions normalised to LH / RH / APU. Installed_TSN / Installed_CSN are not read from the file yet (they are typed in the Engines & APU form; alignment round item 3, §B12) | — |
 | Full workbook | All sheets of §B3 | Excel upload (session) → optional save to the database with preview and conflict resolutions | Guide & Templates: template and test database |
-| Invoice (Invoice Controlling; routes `POST /db/invoice-control/upload` and `/{lease_id}/upload`, backend 8480c71; screens since frontend 30c95bc: header "Upload invoice" and the board's "Upload invoice" dialog, §B7.8) | A PDF (or PNG / JPEG) lessor invoice, credit note or debit note, max 25 MB; read by Claude (no column names) | Database mode only. Lines saved to Invoice_Lines as pending; nothing reaches the calculations before a decision (§B5.16) | — (tests use fictional, stubbed readings) |
+| Invoice (Invoice Controlling; routes `POST /db/invoice-control/upload` and `/{lease_id}/upload`, backend 8480c71; screens since frontend 30c95bc: header "Upload invoice" and the board's "Upload invoice" dialog, §B7.8) | A PDF (or PNG / JPEG) lessor invoice, credit note or debit note, max 25 MB; read by Claude (no column names) | Database mode only. Lines saved to Invoice_Lines as pending; nothing reaches the calculations before a decision (§B5.16). Since backend fd2fa77 / frontend 44d3b98: the same file again → the notice "This file was already uploaded on <D Mon YYYY> (invoice <no.>)" with Open; reading unavailable → the "Enter invoice by hand" form (also offered by choice: board dialog and Find invoices "Enter by hand"; `POST /db/invoice-control/documents/manual`) | — (tests use fictional, stubbed readings) |
 | Accounting_Calendar (sheet of the full workbook; backend 8480c71; no upload tab; typed in My Database → Config → Accounting calendar since frontend 30c95bc) | Month (YYYY-MM), Close_Date, Notes | Merged by Month; saving needs migration 20261217000200 on Supabase | — |
 | Event_Costs (sheet of the full workbook; no own upload tab) | Unit_Kind, Unit_Type, Event_ID, Cost, Currency, Cost_Year, Escalation_Pct, Active_From_Year, Notes (exact names; the lookup trims column names) | Merged by key (Unit_Kind, Unit_Type, Event_ID, Active_From_Year); a new price = a new row with a later Active_From_Year. Also typed row by row in My Database → Events → Event costs. Saving needs migration 20261217000100 on Supabase | Test database rows and template tab: §B5.14 (in the scripts; the committed `.xlsx` files are not rebuilt yet) |
 
@@ -4810,6 +5020,56 @@ aliases. Each tab offers a sample file with 2–3 example rows.
 
 ## B10. Change log (newest first)
 
+### 2026-12-18 — v1.16 (Invoice Controlling screens of the review fixes)
+Frontend 44d3b98 (13:30). Backend unchanged since fd2fa77 (its uncommitted working-tree edits are
+not described).
+- **Frontend 44d3b98 — Invoice Controlling: checks and over-limit approval, confirm, reopen, split,
+  manual entry, duplicate file notice, lease inbox, control start, To pay / To receive, currency
+  differs, notification titles** (§B2, §B5.16, §B7.2, §B7.8, §B8, §B12). Why: the screens of the
+  backend review fixes fd2fa77 (product review of 18 Dec 2026, P1 / P2 items) and the
+  differences 3 and 4 of v1.15. What:
+  - Review drawer: check chips ("✓ Confirmed" / "Blocking" / "Check") and needs chips ("Blocked",
+    "Needs a reason", "Needs confirmation"); the claim-check box (Max claimable, Limit, Balance
+    "before → after", Why); "Currency differs (EUR vs USD)" with the other-currency amount and no
+    difference; the checks panel ("Line <n> can't be approved" / "needs a reason" / "needs a
+    confirmation"; "Approve over limit" with a reason; "I checked this" + "Confirm & approve";
+    Reject; Cancel); "Skipped (<n>)" after Approve all with "Decide"; "Reopen" with a reason;
+    "Split" dialog; per-line month input (month-only assign); "Confirm checks on assign"; line
+    category / "Other charge" / "Part of line <n>" / decision note; errors in place (red box,
+    under the line) instead of toasts; export columns + Category, Checks, Note.
+  - Uploads: "Already uploaded" notice "This file was already uploaded on <D Mon YYYY> (invoice
+    <no.>)" with Open (header and board); 503 → "Enter invoice by hand"; board dialog "Enter by
+    hand"; new `ManualEntry.tsx`.
+  - Find invoices: "Waiting for a lease (<n>)" inbox with lease picker, Use ("Filed to <lease>") /
+    Open; "Enter by hand".
+  - Monthly board: "Controlled from <Mon YYYY>", rows before it greyed ("Before control start")
+    without "Awaiting invoice"; currency-differs cells.
+  - Estimates for close: sections "To pay (<n>)", "To receive (<n>)", "Approved with difference
+    (<n>)" with their own exports and totals ("To pay USD", "To receive USD", "Difference to pay
+    USD").
+  - Notifications: backend titles shown; kind "Claim not sent" / "Waiting for a lease"
+    (`notificationKind`); the inbox item opens Find invoices; `AppNotification.reason` / `count`.
+  - API layer: `ApiError.body` (the 409 detail object), `toYm` months, `icSplit`, `icManual`,
+    `icInbox`, assign `confirm` / month only, decide `confirm` / approve_over_limit / reopen.
+  - Files: `src/components/invoices/{CloseEstimates,FindInvoices,InvoiceControl,ManualEntry (new),MonthlyBoard,ReviewDrawer,UploadInvoice,parts}.tsx`,
+    `src/lib/{api,db,invoice-control,queries}.ts`, `src/routes/_authenticated/notifications.tsx`,
+    `src/types.ts`; tests `src/components/invoices/InvoiceReviewFixes.test.tsx` (new, 21),
+    `InvoiceControl.test.tsx` (fixtures), `src/test/invoice-control-api.test.ts` (+3),
+    `src/test/invoice-reminders-config.test.tsx` (+1). The four suites: 56 tests, all pass.
+- **This document:** version v1.16; header; §B2 files and tests; §B5.16 pointer to the screens;
+  §B7.2 Notifications; §B7.8 (data calls, months, `ApiError.body`, board, review drawer, uploads,
+  manual entry, Find invoices inbox, Estimates for close, tests); §B8 Invoice row; §B12 (built,
+  fix queue); v1.15 differences 3 and 4 marked resolved.
+- **Differences noted (code ≠ code / doc):**
+  - v1.15 difference 5 stays: the committed `FIX_QUEUE.md` still lists the `awaiting_invoice`
+    filter item (done in fd2fa77), the dayLabel item (done in 1077b95) and now also the
+    Notifications backend-title item (done in 44d3b98).
+  - The manual form has no fields for the header `total_amount` or the line `line_type`, `rate`
+    and `currency` that `POST …/documents/manual` accepts.
+  - The inbox table does not show `lease_reason` on screen (only in its export, "Lease found").
+  - The v1.15 items still open: Unit_Movements TSN / CSN columns, rate-delete `drop_tables`, the
+    stored hash length, and no `SETTING_HINTS` for the four Config keys of fd2fa77.
+
 ### 2026-12-18 — v1.15 (invoice reading schema; Invoice Controlling review fixes; Engines & APU cards, Rent charged from, rate delete, day format)
 Backend 092c3ba (13:04), frontend 1077b95 (13:16), backend fd2fa77 (13:19).
 - **Backend 092c3ba — invoice reading** (§B2, §B5.16). Why: uploads failed with API 400 "too
@@ -4870,9 +5130,10 @@ Backend 092c3ba (13:04), frontend 1077b95 (13:16), backend fd2fa77 (13:19).
   - The committed Estimates for close screen still shows "Total <currency>" per totals entry and
     ignores `direction` / `approved_with_difference`; the committed review drawer does not offer
     approve_over_limit / confirm / reopen / split / manual entry / inbox (frontend working tree has
-    uncommitted Invoice Controlling edits).
+    uncommitted Invoice Controlling edits). [Resolved in v1.16 by frontend 44d3b98.]
   - Notifications show their own "Invoice not received: …" text also for a backend "Claim not sent"
-    item; the inbox item has no doc_id and opens `/documents`.
+    item; the inbox item has no doc_id and opens `/documents`. [Resolved in v1.16 by frontend
+    44d3b98.]
   - `FIX_QUEUE.md` still lists the `awaiting_invoice` filter item, done in fd2fa77, and the
     dayLabel item, done in 1077b95.
   - The spec text says "sha256 of the upload"; the code stores the first 32 hex characters.
@@ -5620,9 +5881,9 @@ Estimates for close with export, header "Upload invoice", Documents → Contract
 notification texts and links, My Database → Config → Accounting calendar (§B7.2, §B7.4, §B7.5,
 §B7.8). **Invoice Controlling is built.** Since backend fd2fa77 the review fixes are built in
 the backend (§B5.16 "Review fixes"); their screens (checks, approve over limit, confirm, reopen,
-split, manual entry, inbox, To pay / To receive) are not in a frontend commit yet. What remains:
+split, manual entry, inbox, To pay / To receive) are built since frontend 44d3b98 (§B7.8). What
+remains:
 - the forwarding e-mail address that drops invoices into the review list (plan §5, "later");
-- the frontend of the fd2fa77 review fixes (see above; uncommitted work in the frontend tree);
 - the FIX_QUEUE `status=awaiting_invoice` item is done in backend fd2fa77 (400 with a hint), though
   the file still lists it;
 - migration `20261217000200_accounting_calendar.sql` (and `20261217000100_event_costs.sql`) not
@@ -5796,9 +6057,10 @@ Unit_Type (aircraft A320ceo → V2500). Requests and state:
 **9. Fix queue after fd2fa77** (`docs/finance/specs/FIX_QUEUE.md`, eight items): "[backend] invoice
 list / documents `status=awaiting_invoice` filter never matches — drop it or map it." (done in
 fd2fa77, still listed); "[frontend] dayLabel "07 Dec 2026" → "7 Dec 2026" everywhere" (done in
-1077b95, still listed); open: Notifications show the backend title for invoice_not_received /
-month_close_due and label invoice_pending_approval "Invoice to review" (the kind word is still
-"Invoice to approve"); the ReservesClaims balance panel text without "builds up from the latest
+1077b95, still listed); Notifications show the backend title for invoice_not_received /
+month_close_due (done in frontend 44d3b98, still listed in the committed file) and label
+invoice_pending_approval "Invoice to review" (open: the kind word is still "Invoice to approve");
+open: the ReservesClaims balance panel text without "builds up from the latest
 one" and "accruals"; remove the unused helpers in `src/lib/db.ts` (filterLines, monthlyTagged,
 tagOf …) and their tests; `IC_HINTS.lessor` example with a fictional lessor name (it reads "Part of
 the lessor name. Example: Aercap."); show or delete the unused hints (CASHFLOW_HINTS mode / rates /
