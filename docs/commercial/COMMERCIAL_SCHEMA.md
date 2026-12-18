@@ -287,6 +287,34 @@ existing engine (shop visits, LLPs, MR matrix rates, reserves, EOL, cash) → de
 | C | Tail assignment, maintenance timing, optimisation | ~3–6 months; an operations-research specialist (part-time) advisable |
 Plus: background job runner (Phase 2 hosting), scenario storage, SSIM import, airport data.
 
+### Running live (continuous, with new input)
+The plan is not a one-off study: it re-runs by itself whenever new input arrives.
+
+| Input (feed) | Source | Frequency | What it updates |
+|---|---|---|---|
+| Actual flights (block-off / on, FH, FC per tail) | Airline ops system (e.g. AIMS, Sabre, Lufthansa Systems NetLine) export / API; flight tracking data (ADS-B, licensed) as fallback | Daily or per flight | Actual utilisation, TSN / CSN per engine and APU, MR estimates, invoice checks |
+| Engine / APU status, removals, installations, findings | Maintenance system (AMOS, TRAX, Ramco …) export / API | Daily | Components, Unit_Movements, status → shop-visit projection |
+| Schedule changes (new routes, frequencies, aircraft swaps) | Network planning SSIM updates | Weekly / per season | Utilisation forecast, aircraft needed, scenarios |
+| Engine health (EGT margin, trend) — later | OEM / engine monitoring | Weekly | Shop-visit timing (condition-based, not only life-based) |
+| Lessor invoices, contracts | Inbox intake (§7) | As received | Rates, invoices, cash |
+
+How it works:
+- **Connectors** per source (file drop, SFTP, API) run as background jobs; each import is checked
+  (unknown tail / serial, gaps, jumps) and lands in a review queue only when something is odd.
+- **Event-driven recalculation**: new input → only the affected aircraft / engines are recalculated
+  (projection, reserves, cash, aircraft needed), with a history of every run ("forecast as of").
+- **Plan vs actual**: utilisation planned vs flown, shop-visit date drift, MR paid vs forecast,
+  aircraft needed vs available — per day / month.
+- **Alerts** (bell + daily email, §10 of the build plan): "ESN V13103 shop visit moved 4 months
+  earlier", "Summer 2028: short 1 A321neo", "Utilisation 12 % above lease assumption — MR rate
+  band changes", "Lease 3714 extension decision due in 90 days".
+- **Live dashboard**: fleet now (where each aircraft and engine is, hours to next limit), next 24
+  months of events, cash and reserves.
+
+Needs: integration work per customer system (the main cost: ~1–4 weeks per source, standard
+connectors reused across customers), background job platform and queue (Phase 2+ hosting),
+data-quality rules, audit of every automatic update, customer IT approval for data access.
+
 ### Commercial
 - New tier **Fleet Planning** (~2–3× Professional), sold to network / fleet planning as well as finance.
 - Edge over specialist tools (e.g. Lufthansa Systems, Sabre): one model from network to engines to
@@ -308,3 +336,4 @@ Plus: background job runner (Phase 2 hosting), scenario storage, SSIM import, ai
 | 0.2 | 2026-12-18 | §7a data levels and paid onboarding service |
 | 0.3 | 2026-12-18 | Key differentiators: contract → lease with Claude |
 | 0.4 | 2026-12-18 | §7b Vision: Fleet Planning |
+| 0.5 | 2026-12-18 | §7b running live with feeds |
