@@ -219,8 +219,11 @@ def test_assign_and_approve_whole_invoice(api, monkeypatch):
                headers=as_())
     assert r.status_code == 200, r.text
     a = r.json()
-    assert set(a) == {"doc_id", "status", "line", "cells", "checks", "needs_confirmation"}
+    assert set(a) == {"doc_id", "status", "line", "cells", "checks", "needs_confirmation", "learned"}
     assert a["status"] == "pending_approval" and a["line"]["rate_label"] == "PRSV · RH 900222"
+    if a["learned"]:                                   # the wording is remembered as another name of PRSV
+        cfg = api.get("/db/table/Config", headers=as_()).json()["rows"]
+        assert any(str(r.get("Setting", "")).startswith("Invoice_Alias:") and r.get("Value") == "PRSV" for r in cfg)
     assert a["line"]["cell"] == {"category": "maintenance", "month": "2026-10-01", "rate_label": "PRSV · RH 900222"}
     assert (a["cells"][0]["invoiced"], a["cells"][0]["flagged"], a["cells"][0]["status"]) == (30160.00, False, "to_review")
     assert c.post("/db/invoice-control/L-INV/assign", json={"doc_id": did, "line_no": 2, "rate_label": "6Y"},

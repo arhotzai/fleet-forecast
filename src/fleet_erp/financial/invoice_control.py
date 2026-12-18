@@ -540,6 +540,128 @@ def match_line(ln: dict, cands: list[dict], serials: set[str]) -> dict:
     return {"rate_label": prop["rate_label"], "confidence": 0.9, "note": f"the lease's only {prop['event_id']} rate"}
 
 
+# ───────────────────────── other names for a rate (alignment 2026-12-18) ─────────────────────────
+# Lessors word the same reserve differently ("Engine Refurbishment" = PRSV). A line's wording is
+# matched to an event of the lease by (1) the names the user taught by assigning a line (Config rows
+# "Invoice_Alias: <wording>" = Event_ID), then (2) the usual industry names below, then (3) the event's
+# own id / name printed in the wording.
+ALIAS_PREFIX = "Invoice_Alias:"
+_ALIAS_MONTHS = r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+
+
+def alias_key(text) -> str:
+    """The wording without serials, numbers, positions, months and punctuation: 'Engine Refurbishment
+    #2 ESN V13105 Nov-26' → 'engine refurbishment'. Years in a structural name stay ('12 Year
+    Structural' → '12 year structural', '12Y' → '12 year')."""
+    t = " " + _s(text).lower() + " "
+    keep: list[str] = []
+
+    def hold(m):
+        keep.append(m.group(1))
+        return f" qqyear{chr(97 + len(keep) - 1)} "
+    t = re.sub(r"\b(\d+)\s*-?\s*(?:y|yr|yrs|year|years)\b", hold, t)
+    t = re.sub(r"\b(e?sn|s/n|msn|serial|no\.?|nr\.?|pos(?:ition)?|lh|rh|left|right)\b", " ", t)
+    t = re.sub(r"\b(" + _ALIAS_MONTHS + r")\b", " ", t)
+    t = re.sub(r"\b[a-z]*\d[\w/-]*", " ", t)                     # serials, dates, amounts
+    t = re.sub(r"[^a-z ]+", " ", t)
+    t = re.sub(r"qqyear([a-z])", lambda m: f"{keep[ord(m.group(1)) - 97]} year", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def learned_aliases(ds) -> dict[str, str]:
+    """{alias_key: Event_ID} from Config rows 'Invoice_Alias: …'."""
+    out: dict[str, str] = {}
+    cfg = ds.get("Config") if ds is not None and hasattr(ds, "get") else None
+    if cfg is None or getattr(cfg, "empty", True) or "Setting" not in cfg.columns:
+        return out
+    for _, r in cfg.iterrows():
+        k = _s(r.get("Setting"))
+        if k.lower().startswith(ALIAS_PREFIX.lower()) and _s(r.get("Value")):
+            out[alias_key(k[len(ALIAS_PREFIX):])] = _s(r.get("Value"))
+    return out
+
+
+_ENGINE_SV = re.compile(r"\b(refurb\w*|overhaul\w*|restoration|performance|perf|shop visit|sv|prsv|epr|esv)\b")
+
+
+def _industry_events(key: str, events: list[tuple[str, str]]) -> list[str]:
+    """Event ids of the lease (id, name) that the usual industry wording names."""
+    ids = [e for e, _n in events]
+    up = {e.upper(): e for e in ids}
+
+    def pick(pred):
+        return [e for e, n in events if pred(e.upper(), _s(n).upper())]
+    if re.search(r"\bllp\b|life\s*limited", key):
+        return pick(lambda e, n: e.startswith("LLP") or "LIFE LIMITED" in n)
+    if re.search(r"\bapu\b|auxiliary power", key):
+        return pick(lambda e, n: e.startswith("APU") or "APU" in n)
+    if re.search(r"landing gear|\bldg\b|\blg\b|undercarriage", key):
+        return pick(lambda e, n: "LANDING" in e or e in ("LG", "LDG") or "LANDING GEAR" in n)
+    y = re.search(r"\b(\d+) year\b", key)
+    if y:
+        n0 = y.group(1)
+        return pick(lambda e, n: re.fullmatch(r"C?" + n0 + r"\s*-?\s*Y(R|EAR)?S?", e) is not None
+                    or re.search(r"\b" + n0 + r"\s*-?\s*(Y|YR|YEAR)", n) is not None)
+    if re.search(r"\b(engine|eng)\b", key) or _ENGINE_SV.search(key):
+        if _ENGINE_SV.search(key) or re.search(r"\bmaintenance reserve|\breserve\b", key):
+            hit = pick(lambda e, n: e in ("PRSV", "EPR", "ESV", "ENG_SV", "ENGINE_SV") or "RESTORATION" in n
+                       or "PERFORMANCE" in n or ("ENGINE" in n and "SHOP" in n))
+            if hit:
+                return hit
+    if re.search(r"\bairframe\b|heavy (check|maintenance)", key):
+        return pick(lambda e, n: "AIRFRAME" in n or e in ("AF", "AIRFRAME"))
+    words = set(key.split())
+    return [up[w.upper()] for w in words if w.upper() in up]
+
+
+def alias_event(ln: dict, cands: list[dict], learned: dict | None = None) -> tuple[str | None, str]:
+    """(Event_ID, how) of the lease's rates that a line's wording names, or (None, "")."""
+    text = _s(ln.get("Description")) or _s(ln.get("Notes"))
+    key = alias_key(text)
+    if not key:
+        return None, ""
+    events: dict[str, str] = {}
+    for c in cands:
+        if c["rate_label"] != RENT and _s(c["event_id"]):
+            events.setdefault(_s(c["event_id"]), _s(c.get("event_name")))
+    if not events:
+        return None, ""
+    lk = (learned or {}).get(key)
+    if lk:
+        hit = [e for e in events if e.upper() == lk.upper()]
+        if hit:
+            return hit[0], f"'{text}' = {hit[0]} (taught)"
+    hits = _industry_events(key, list(events.items()))
+    if len(hits) == 1:
+        return hits[0], f"'{text}' = {hits[0]}"
+    return None, ""
+
+
+def _by_order(lines: list[dict], control) -> None:
+    """Several lines of one event with no serial or position each (e.g. 'Engine Refurbishment' twice,
+    one per engine): when the count equals the lease's rates of that event, line order gives LH then
+    RH (then the rest by serial). Marked as an assumption to check."""
+    groups: dict = {}
+    for i, ln in enumerate(lines):
+        res = ln.get("match") or {}
+        if ln.get("Rate_Label") or not _s(res.get("event_id")) or "pick one" not in _s(res.get("note")):
+            continue
+        groups.setdefault((_s(res.get("event_id")).upper(), _ymd(line_month(ln))), []).append(i)
+    for (eid, ym), idx in groups.items():
+        cands = [c for c in control.candidates(ym) if _s(c["event_id"]).upper() == eid]
+        if len(idx) < 2 or len(idx) != len(cands):
+            continue
+        order = {"LH": 0, "RH": 1}
+        cands = sorted(cands, key=lambda c: (order.get(c["position"] or "", 9), _s(c["serial"])))
+        for i, c in zip(idx, cands):
+            ln = lines[i]
+            ln.update({"Event_ID": c["event_id"], "Unit_ID": c["unit_id"], "Rate_Label": c["rate_label"],
+                       "Allocation": "allocated" if line_month(ln) is not None else "unallocated",
+                       "Allocation_Confidence": 0.6})
+            ln["match"] = {"rate_label": c["rate_label"], "confidence": 0.6,
+                           "note": f"by line order ({c['position'] or c['serial']}) — check"}
+
+
 def _set_month(ln: dict, default_month=None, invoice_date=None):
     m = line_month(ln) or _ms(default_month)
     idate = pd.to_datetime(invoice_date, errors="coerce") if invoice_date else None
@@ -641,6 +763,7 @@ def match_lines(lines: list[dict], control: Control, default_month=None, invoice
     ``match`` = {rate_label, confidence, note} (not stored)."""
     out = []
     serials = control.unit_serials() if control.ok else set()
+    learned = learned_aliases(control.ds) if control.ok else {}
     cache: dict = {}
     for ln in lines:
         ln = dict(ln)
@@ -648,7 +771,18 @@ def match_lines(lines: list[dict], control: Control, default_month=None, invoice
         key = _ymd(m)
         if key not in cache:
             cache[key] = control.candidates(m) if control.ok else []
+        how = ""
+        lt0 = _s(ln.get("Line_Type")) or "Other"
+        known = {_s(c["event_id"]).upper() for c in cache[key] if c["rate_label"] != RENT}
+        if lt0 not in ("Rent", "Other") and not _s(ln.get("Rate_Label")) and _s(ln.get("Event_ID")).upper() not in known:
+            eid, how = alias_event(ln, cache[key], learned)
+            if eid:
+                ln["Event_ID"] = eid
         res = match_line(ln, cache[key], serials)
+        if how:
+            res = {**res, "note": f"{how}; {res['note']}"}
+        if not res["rate_label"] and _s(ln.get("Event_ID")):
+            res = {**res, "event_id": _s(ln.get("Event_ID"))}     # for the line-order split below
         lt = _s(ln.get("Line_Type")) or "Other"
         ln["Line_Type"] = lt
         lab = res["rate_label"]
@@ -667,6 +801,8 @@ def match_lines(lines: list[dict], control: Control, default_month=None, invoice
         ln["Allocation_Confidence"] = res["confidence"]
         ln["match"] = res
         out.append(ln)
+    if control.ok:
+        _by_order(out, control)
     return out
 
 
@@ -757,6 +893,19 @@ def _common(vals):
 
 
 def explain(control: Control, month, label: str, est: dict | None, used: list[dict], invoiced: float) -> dict:
+    """``_explain`` + the two rates side by side when the rate differs, so the review always shows the
+    rate in force it compares with ("… · invoiced 5,689.00, rate in force 6,000.00")."""
+    out = _explain(control, month, label, est, used, invoiced)
+    r_i = _common([_num(x.get("Rate")) for x in used])
+    r_c = est.get("rate") if est else None
+    out["rate_invoiced"], out["rate_in_force"] = r_i, r_c
+    if r_i is not None and r_c is not None and abs(r_i - r_c) > 0.005 and \
+            ("rate" in out["text"].lower() or "escalation" in out["text"].lower()):
+        out["text"] += f" · invoiced {r_i:,.2f}, rate in force {r_c:,.2f}"
+    return out
+
+
+def _explain(control: Control, month, label: str, est: dict | None, used: list[dict], invoiced: float) -> dict:
     """§9.4: utilisation part (Q_i − Q_c) × R_c, rate part (R_i − R_c) × Q_i, residual = rest."""
     estimate = est["estimate"] if est else 0.0
     diff = fe.r2(invoiced - estimate)

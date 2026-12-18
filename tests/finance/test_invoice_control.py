@@ -126,17 +126,20 @@ def test_invoice_control_grid_and_explanations():
         assert x["status"] == "to_review" and x["doc_ids"] == ["D-I1"] and x["estimate_source"] == "estimate"
     assert cells["PRSV · RH 900222"]["difference_pct"] == -0.53
     e1 = cells["PRSV · LH 900111"]["explanation"]
-    assert e1 == {"category": "escalation_not_applied", "text": f"Escalation not applied (rate {M}1,200.00)",
-                  "utilisation_part": 0.0, "rate_part": -1200.00, "residual": 0.0}
+    assert e1 == {"category": "escalation_not_applied",
+                  "text": f"Escalation not applied (rate {M}1,200.00) · invoiced 100.00, rate in force 104.00",
+                  "utilisation_part": 0.0, "rate_part": -1200.00, "residual": 0.0,
+                  "rate_invoiced": 100.0, "rate_in_force": 104.0}
     e2 = cells["PRSV · RH 900222"]["explanation"]
     assert (e2["category"], e2["rate_part"], e2["utilisation_part"], e2["residual"]) == \
         ("escalation_not_applied", -1200.00, 1040.00, 0.0)
-    assert e2["text"] == f"Escalation not applied (rate {M}1,200.00); utilisation differs (+1,040.00); residual 0.00"
+    assert e2["text"] == (f"Escalation not applied (rate {M}1,200.00); utilisation differs (+1,040.00); residual 0.00"
+                          " · invoiced 100.00, rate in force 104.00")
     e3 = cells["LLP · LH 900111"]["explanation"]
     assert (e3["category"], e3["utilisation_part"], e3["text"]) == \
         ("utilisation_differs", 480.00, "Utilisation differs (+480.00)")
     e4 = cells["APU · APU 7001"]["explanation"]
-    assert (e4["category"], e4["rate_part"], e4["text"]) == ("wrong_rate", 625.00, "Wrong rate (+625.00)")
+    assert (e4["category"], e4["rate_part"], e4["text"]) == ("wrong_rate", 625.00, "Wrong rate (+625.00) · invoiced 32.50, rate in force 30.00")
     assert cells["6Y"]["explanation"] is None
     assert cells["PRSV · LH 900111"]["lines"] == [{"doc_id": "D-I1", "invoice_no": "INV-0001", "line_no": "1",
                                                   "status": "pending", "amount": 30000.00, "doc_type": "invoice",
@@ -201,7 +204,8 @@ def test_rent_escalation_not_applied():
     cell = ic.grid(c, "rent", lines, {}, "2026-10", "2026-10")["rows"][0]["cells"]["Rent"]
     assert cell["flagged"] and cell["explanation"] == {
         "category": "escalation_not_applied", "text": f"Escalation not applied (rate {M}9,000.00)",
-        "utilisation_part": None, "rate_part": -9000.00, "residual": 0.0}
+        "utilisation_part": None, "rate_part": -9000.00, "residual": 0.0,
+        "rate_invoiced": None, "rate_in_force": 309000.0}
 
 
 def test_estimate_never_uses_invoiced_or_ledger_amounts():

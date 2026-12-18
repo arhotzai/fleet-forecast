@@ -543,17 +543,109 @@ def db_rate_table(body: dict = Body(...), reload: bool = True):
                                  links=body.get("links"), lease=body.get("lease")), reload)
 
 
+# sheets whose change can bring a new engine / APU serial (or move one): Components follows them
+_COMPONENT_SOURCES = {"fleet", "unit_movements", "components", "thrust_map"}
+
+
+def _txt0(v) -> str:
+    if v is None or (isinstance(v, float) and v != v):
+        return ""
+    s = str(v).strip()
+    return "" if s.lower() in ("nan", "none", "nat") else s
+
+
+def sync_components(ctx) -> dict:
+    """Keep My Database → Components in step with the Fleet record and the installations
+    (alignment 2026-12-18): every engine / APU serial named on a Fleet row (LHENG_ESN, RHENG_ESN,
+    APU_SN) or on a Unit_Movements row gets a Components row; a row with no Unit_Type gets the type the
+    forecast infers (Thrust_Map, then the aircraft family); Installed_On_Tail / Position follow the
+    installation open today (else the Fleet record). Nothing is deleted and a Unit_Type already typed
+    is never changed. Returns {"added": [...], "updated": [...]}."""
+    import pandas as pd
+    from fleet_erp.technical.engine import infer_unit_types
+    st = get_store()
+    rows = {s: _run(st.table_get, ctx, s)["rows"] for s in ("Fleet", "Components", "Unit_Movements",
+                                                            "Thrust_Map", "Events")}
+    comp = {_txt0(r.get("Component_ID")): r for r in rows["Components"] if _txt0(r.get("Component_ID"))}
+    want: dict = {}     # serial -> {kind, tail, position}
+    for r in rows["Fleet"]:
+        tail = _txt0(r.get("Tail"))
+        for col, kind, pos in (("LHENG_ESN", "ENGINE", "LH"), ("RHENG_ESN", "ENGINE", "RH"), ("APU_SN", "APU", "APU")):
+            u = _txt0(r.get(col))
+            if u:
+                want[u] = {"kind": kind, "tail": tail, "position": pos}
+    today = pd.Timestamp.today().normalize()
+    for m in sorted(rows["Unit_Movements"], key=lambda r: _txt0(r.get("Installed_Date"))):
+        u = _txt0(m.get("Unit_ID"))
+        if not u:
+            continue
+        pos = _txt0(m.get("Position")).upper().replace("ENG", "")
+        kind = "APU" if pos == "APU" else ("ENGINE" if pos in ("LH", "RH") else "")
+        on = pd.to_datetime(m.get("Installed_Date"), errors="coerce")
+        off = pd.to_datetime(m.get("Removed_Date"), errors="coerce")
+        cur = pd.notna(on) and on <= today and (pd.isna(off) or off >= today)
+        w = want.setdefault(u, {"kind": kind, "tail": "", "position": ""})
+        w["kind"] = w["kind"] or kind
+        if cur:
+            w["tail"], w["position"] = _txt0(m.get("Tail")), pos
+    ds = {k: pd.DataFrame(v) for k, v in rows.items()}
+    try:
+        guess = infer_unit_types(ds)
+    except Exception:       # never block a save on the inference
+        guess = {}
+    added, updated = [], []
+    for u, w in want.items():
+        g = (guess.get(u) or {}).get("type") or ""
+        old = comp.get(u)
+        if old is None:
+            added.append({"Component_ID": u, "Unit_Kind": w["kind"] or (guess.get(u) or {}).get("kind") or "",
+                          "Unit_Type": g, "Installed_On_Tail": w["tail"], "Position": w["position"]})
+            continue
+        new = dict(old)
+        if not _txt0(old.get("Unit_Kind")) and w["kind"]:
+            new["Unit_Kind"] = w["kind"]
+        if not _txt0(old.get("Unit_Type")) and g:
+            new["Unit_Type"] = g
+        if w["tail"] and (_txt0(old.get("Installed_On_Tail")) != w["tail"] or _txt0(old.get("Position")) != w["position"]):
+            new["Installed_On_Tail"], new["Position"] = w["tail"], w["position"]
+        if new != old:
+            updated.append(new)
+    if added or updated:
+        _run(st.upsert_records, ctx, {"Components": added + updated}, "components follow fleet / installations")
+    return {"added": [r["Component_ID"] for r in added], "updated": [r["Component_ID"] for r in updated]}
+
+
+def _maybe_sync(ctx, sheet: str, out: dict) -> dict:
+    if str(sheet).strip().lower() in _COMPONENT_SOURCES:
+        try:
+            out["components"] = sync_components(ctx)
+        except HTTPException:
+            raise
+        except Exception as e:      # the row itself is saved; report, never fail the save
+            out["components_error"] = str(e)
+    return out
+
+
 @router.post("/db/table/{sheet}/row")
 def db_row_insert(sheet: str, body: dict = Body(...), reload: bool = True):
     ctx = _ctx()
-    return _after_edit(ctx, _run(get_store().table_insert, ctx, sheet, body.get("row")), reload)
+    out = _run(get_store().table_insert, ctx, sheet, body.get("row"))
+    return _after_edit(ctx, _maybe_sync(ctx, sheet, out), reload)
 
 
 @router.put("/db/table/{sheet}/row")
 def db_row_update(sheet: str, body: dict = Body(...), reload: bool = True):
     ctx = _ctx()
-    return _after_edit(ctx, _run(get_store().table_update, ctx, sheet, body.get("row"),
-                                 body.get("key")), reload)
+    out = _run(get_store().table_update, ctx, sheet, body.get("row"), body.get("key"))
+    return _after_edit(ctx, _maybe_sync(ctx, sheet, out), reload)
+
+
+@router.post("/db/components/sync")
+def db_components_sync(reload: bool = True):
+    """Fill / align Components from Fleet and Unit_Movements now (also runs after every Fleet,
+    installation, Components or thrust-map edit)."""
+    ctx = _ctx()
+    return _after_edit(ctx, {"ok": True, **sync_components(ctx)}, reload)
 
 
 @router.delete("/db/table/{sheet}/row")
@@ -1428,6 +1520,34 @@ def invoice_control_search_parse(body: dict = Body(...)):
     return {"filters": extract.validate_search(out.get("filters")), "model": out.get("model")}
 
 
+def _learn_alias(ctx, desc: str, event_id) -> dict | None:
+    """Remember the line's wording as another name of the event (Config 'Invoice_Alias: <wording>' =
+    Event_ID), so the next invoice that words it so is matched by itself. Never fails the assign."""
+    from fleet_erp.financial import invoice_control as ic
+    key = ic.alias_key(desc)
+    eid = str(event_id or "").strip()
+    if not key or not eid:
+        return None
+    try:
+        b = _bucket(ctx)
+        ds = b.get("ds")
+        if ic.learned_aliases(ds).get(key, "").upper() == eid.upper():
+            return None
+        row = {"Setting": f"{ic.ALIAS_PREFIX} {key}", "Value": eid,
+               "Notes": f"Invoice wording '{desc}' taught as {eid}"}
+        _run(get_store().upsert_records, ctx, {"Config": [row]}, "invoice wording taught")
+        if ds is not None and hasattr(ds, "get"):           # the open data sees it at once
+            import pandas as pd
+            cfg = ds.get("Config")
+            base = cfg if cfg is not None else pd.DataFrame(columns=["Setting", "Value", "Notes"])
+            if "Setting" in base.columns:
+                base = base[base["Setting"].astype(str).str.strip() != row["Setting"]]
+            ds["Config"] = pd.concat([base, pd.DataFrame([row])], ignore_index=True)
+        return {"wording": key, "event_id": eid}
+    except Exception:
+        return None
+
+
 @router.post("/db/invoice-control/{lease_id}/assign")
 def invoice_control_assign(lease_id: str, body: dict = Body(...)):
     """Assign one line to a rate (or "rent") and / or a month: {doc_id, line_no, rate_label?, month?,
@@ -1488,11 +1608,13 @@ def invoice_control_assign(lease_id: str, body: dict = Body(...)):
                  else x for x in after]
     flagged = {k[1] for k, f in ic.line_flags(c, after).items() if f and k[0] == d["doc_id"]}
     out = _run(get_store().update_invoice_lines, ctx, d["doc_id"], [change], flagged)
+    learned = None if rent else _learn_alias(ctx, desc, col["event_id"])
     all_lines, docs = _ic_lines(ctx)
     new = next(x for x in all_lines if (str(x.get("Doc_ID")), invoices.line_no(x)) == key)
     view = _ic_view(c, [new], docs, all_lines)[0]
     res = {"doc_id": d["doc_id"], "status": out["status"], "line": view, "checks": view["checks"],
-           "needs_confirmation": view["needs"] is not None, "cells": ic.cells_for(c, [new], all_lines, docs)}
+           "needs_confirmation": view["needs"] is not None, "cells": ic.cells_for(c, [new], all_lines, docs),
+           "learned": learned}
     return json.loads(json.dumps(res, default=str))
 
 
@@ -2516,7 +2638,8 @@ def db_movements_save(body: dict = Body(...), reload: bool = True):
     rows = [r for r in (body.get("rows") or []) if r.get("Unit_ID") and r.get("Installed_Date")]
     if not rows:
         raise HTTPException(400, "No rows to save.")
-    return _after_edit(ctx, _run(get_store().upsert_records, ctx, {"Unit_Movements": rows}, "movements"), reload)
+    out = _run(get_store().upsert_records, ctx, {"Unit_Movements": rows}, "movements")
+    return _after_edit(ctx, _maybe_sync(ctx, "Unit_Movements", out), reload)
 
 
 @router.post("/claims/read")
