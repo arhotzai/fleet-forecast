@@ -25,7 +25,14 @@ Conventions and assumptions (phase 1 — specs in docs/finance/*.md)
       (only the As_Of month has one) with a warning, else gets no FH/FC-based accrual.
     - later months use the technical engine's projected utilisation (same builder as the
       projection, ``technical.engine._build_utilisation``; a unit without its own
-      Utilization row inherits its tail's) → PROJECTED. Beyond the horizon: no data.
+      Utilization row inherits its tail's) → PROJECTED. No projected utilisation for the unit / its
+      aircraft (no Utilization row, or beyond the horizon): the average of the last 12 months of actual
+      utilisation (note "projected from the average of the last 12 months…"), so MR paid runs to
+      redelivery for every rate — also without a current status (status gates shop visits / claims only).
+    - opts ``estimate_missing`` (with ``strict_history``): a month up to the status month after the last
+      month entered for the unit / its aircraft is estimated from the projected utilisation (else the
+      12-month average), flag ``estimated``, note "Estimate · no utilisation entered"; holes before the
+      last entered month and units with nothing entered stay at 0 (flag ``no_utilisation``).
     - MONTH-basis rates need no utilisation.
 * Ratio = FH/FC of the (whole) month; FC = 0 → previous month's ratio, else Params
   ``default_ratio``, else the table's lowest ratio. Derate: actual Derate_Pct for that
@@ -356,6 +363,8 @@ class _Ctx:
                                            "ignored (the snapshot defines the cut)."))
 
         # derate fallbacks
+        self._avg: dict = {}
+        self.avg_used: set = set()
         self.derate_last12: dict[str, float] = {}
         for uid, d in fm.derate_actual.items():
             vals = [d[k] for k in sorted(d)[-12:]]
@@ -442,7 +451,92 @@ class _Ctx:
                     self.issues.append(("WARNING", f"{uid}: missing history {m:%Y-%m} — projected "
                                                    "utilisation used."))
                 return fh, fc, "PROJECTED", k != uid
+        if m > self.as_of_month:
+            # no projected utilisation (no Utilization row for the unit / aircraft, or beyond the projection):
+            # the average of the last 12 months of actual utilisation, so MR paid runs to redelivery
+            a = self.avg_util(uid, tail)
+            if a is not None:
+                fh, fc, k = a
+                off = self.off_share(uid, m)
+                if off:
+                    fh, fc = fh * (1 - off), fc * (1 - off)
+                self.avg_used.add((uid, m))
+                return fh, fc, "PROJECTED", k != uid
         return None
+
+    def avg_util(self, uid: str, tail: str | None = None):
+        """(fh, fc, key) = monthly mean of the last 12 months of actual utilisation (Historic_Utilization up
+        to the status month) of the unit, else of the aircraft it is on; None when there is none."""
+        if not hasattr(self, "_avg"):
+            self._avg = {}
+            self.avg_used = set()
+        tail = tail if tail is not None else self.tail_of.get(uid)
+        for k in (uid, tail):
+            if not k:
+                continue
+            if k not in self._avg:
+                h = self.hist.get(k) or {}
+                ms = sorted(x for x in h if x <= self.as_of_month)[-12:]
+                self._avg[k] = (sum(h[x][0] for x in ms) / len(ms), sum(h[x][1] for x in ms) / len(ms)) if ms else None
+            if self._avg[k] is not None:
+                return self._avg[k][0], self._avg[k][1], k
+        return None
+
+    def util_basis(self, uid: str, m: pd.Timestamp) -> str:
+        """'avg12' when the month's utilisation is the average of the last 12 actual months, else ''."""
+        return "avg12" if (uid, m) in getattr(self, "avg_used", set()) else ""
+
+    def last_entered(self, uid: str, tail: str | None = None):
+        """Last month with utilisation entered (Historic_Utilization, up to the status month) for the unit,
+        else its aircraft; None when nothing was ever entered."""
+        tail = tail if tail is not None else self.tail_of.get(uid)
+        for k in (uid, tail):
+            h = self.hist.get(k) if k else None
+            if h:
+                return max(h)
+        return None
+
+    def _past_util(self, k: str, m: pd.Timestamp):
+        """The technical projection's utilisation assumptions (Utilization row) for a month up to the
+        status month — the same builder as the projection, run over the past months."""
+        if not hasattr(self, "_past"):
+            from fleet_erp.technical import engine as tech
+            self._past = {}
+            try:
+                lo = min([_ms(l["delivery"]) for l in self.fm.leases if l.get("delivery") is not None]
+                         + [self.as_of_month - pd.DateOffset(months=24)])
+                dates = list(pd.date_range(lo, self.status_end, freq="ME"))
+                for u, x in tech._build_utilisation(self.ds, dates, self.status_end).items():
+                    self._past[u] = {_ms(dt): (float(fh), float(fc)) for dt, fh, fc in zip(x.dates, x.fh, x.fc)}
+            except Exception:
+                self._past = {}
+        return self._past.get(k, {}).get(m)
+
+    def estimate_util(self, uid: str, m: pd.Timestamp):
+        """Estimate of a month up to the status month with no utilisation entered yet (after the last month
+        entered for the unit / its aircraft): the projected utilisation of the unit / its aircraft (the
+        technical projection's assumptions), else the average of the last 12 months of actual utilisation.
+        (fh, fc, basis 'projection' | 'avg12') or None. A month before the last one entered (a hole in the
+        history) or a unit with no utilisation ever entered is not estimated."""
+        tail = self.tail_at(uid, m)
+        last = self.last_entered(uid, tail)
+        if last is None or m <= last or m > self.as_of_month:
+            return None
+        for k in (uid, tail):
+            v = (self.proj_util.get(k, {}).get(m) or self._past_util(k, m)) if k else None
+            if v is not None:
+                fh, fc = v
+                break
+        else:
+            a = self.avg_util(uid, tail)
+            if a is None:
+                return None
+            fh, fc, _k = a
+            basis = "avg12"
+            off = self.hist_off_share(uid, m)
+            return (fh * (1 - off), fc * (1 - off), basis) if off else (fh, fc, basis)
+        off = self.hist_off_share(uid, m)
+        return (fh * (1 - off), fc * (1 - off), "projection") if off else (fh, fc, "projection")
 
     def apu_hours(self, uid: str, m: pd.Timestamp, k_param: float | None = None):
         """APU running hours of one unit/month (APU_HR basis), or None when no data.
@@ -866,7 +960,12 @@ def _event_kind(ctx, eid: str) -> str:
         if ev is not None and not ev.empty and "Event_ID" in ev.columns and "Unit_Kind" in ev.columns:
             for _, r in ev.iterrows():
                 ctx._ev_kind.setdefault(str(r["Event_ID"]).strip().upper(), str(r["Unit_Kind"] or "").strip().upper())
-    return ctx._ev_kind.get(eid.upper(), "")
+    k = ctx._ev_kind.get(eid.upper(), "")
+    if not k:
+        # not in the Events sheet: LLP → ENGINE, APU* → APU (the same rule as the labels on every screen)
+        from fleet_erp.financial.labels import event_kind
+        k = event_kind(eid)
+    return k
 
 
 def _unit_kinds_types(ctx, lease, uid: str, eid: str) -> list[tuple[str, str]]:
@@ -1387,6 +1486,13 @@ def _month_rows(lev, lease, uid, ctx, low, issues, start=None, only=None, slices
                 frac = n / dim
                 sl = {**sl, "frac": frac}
         u = ctx.util(uid, m)
+        est = None
+        if u is None and ctx.strict and m <= ctx.as_of_month and ctx.opts.get("estimate_missing"):
+            # a month up to the status month with no utilisation entered (Actual & projected / Projected):
+            # estimated from the projected utilisation, marked as such
+            est = ctx.estimate_util(uid, m)
+            if est is not None:
+                u = (est[0], est[1], "PROJECTED", True)
         if u is None and not (lev["basis"] == "MONTH" and ctx.month_without_util):
             if ctx.strict and m <= ctx.as_of_month:
                 # performed month without Historic_Utilization: no accrual, shown as 0 (flag no_utilisation)
@@ -1420,10 +1526,18 @@ def _month_rows(lev, lease, uid, ctx, low, issues, start=None, only=None, slices
             units = (fh if h is None else h) * frac
         else:
             units = fh * frac
-        rows.append({"month": m, "fh": fh * frac, "fc": fc * frac, "ratio": ratio,
-                     "derate": ctx.derate(uid, m), "units": units, "frac": frac,
-                     "d": sl["d"], "period_no": sl["period_no"],
-                     "factor": _factor(lev, lease, m), "source": src, "note": note})
+        row = {"month": m, "fh": fh * frac, "fc": fc * frac, "ratio": ratio,
+               "derate": ctx.derate(uid, m), "units": units, "frac": frac,
+               "d": sl["d"], "period_no": sl["period_no"],
+               "factor": _factor(lev, lease, m), "source": src, "note": note}
+        if est is not None:
+            row["estimated"] = True
+            row["util_note"] = "Estimate · no utilisation entered" + (
+                " (average of the last 12 months of actual utilisation)" if est[2] == "avg12" else
+                " (projected utilisation)")
+        elif m > ctx.as_of_month and ctx.util_basis(uid, m) == "avg12":
+            row["util_note"] = "projected from the average of the last 12 months of actual utilisation"
+        rows.append(row)
     if missing:
         issues.append(("WARNING", f"Lease {lease['lease_id']} {lev['event_id']} {uid}: no utilisation "
                                   f"for {missing} lease month(s) — no MR accrued there."))
@@ -1736,7 +1850,8 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1, deposits: list[di
                 v, rh = r["lev"], r.get("rh")
                 amt = r2(r["accrued_rate"] * r["units"])
                 b = accrue(amt, sl=r)
-                fl = (["no_utilisation"] if r.get("no_util") else []) + (["part_month"] if r["frac"] < 1 else []) \
+                fl = (["no_utilisation"] if r.get("no_util") else []) + (["estimated"] if r.get("estimated") else []) \
+                    + (["part_month"] if r["frac"] < 1 else []) \
                     + (["ratio_undefined"] if r["note"] == "ratio undefined (FC = 0)" else []) + (["in_shop"] if shop else [])
                 ln = _line(lease, uid, eid, month=m, type="MR_ACCRUAL", amount=amt,
                            units=None if r.get("no_util") else r["units"], rate=r["accrued_rate"], ratio=r["ratio"],
@@ -1748,7 +1863,7 @@ def _mr_lines(levs, lease, uid, ctx, issues, n_units: int = 1, deposits: list[di
                                (f"Rate_History {rh['effective_from']:%Y-%m-%d}"
                                 + (f" {rh['reason']}" if rh["reason"] else "")) if rh else "",
                                "part month" if r["frac"] < 1 else "",
-                               r["note"]) if x))
+                               r["note"], r.get("util_note", "")) if x))
                 acc_lines.append(ln)
                 out.append(ln)
         # Gap in the status month, after its accrual

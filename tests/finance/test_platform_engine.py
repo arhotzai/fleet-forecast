@@ -249,7 +249,7 @@ def test_rh_example3_billed_provisional_and_true_up():
     assert (y25["amount"] == 82500.00).all() and round(y25["amount"].sum(), 2) == 990000.00
     adj = df[df["type"] == "ANNUAL_ADJUSTMENT"]
     assert adj["type"].tolist() == ["ANNUAL_ADJUSTMENT"] and adj["amount"].tolist() == [-46800.00]
-    assert adj["month"].tolist() == [pd.Timestamp("2026-01-01")]
+    assert adj["month"].tolist() == [pd.Timestamp("2025-12-01")]          # last month of the year
     # the 275.00 row expired at 2025-12-31 → 2026 provisional = computed 262.00
     assert _at(df, "MR_ACCRUAL", "2026-02-01")["rate"].iloc[0] == pytest.approx(262.0)
 
@@ -418,8 +418,14 @@ def test_mr_only_from_rate_start_and_with_utilisation():
     ev = {**MT24, "Rate_Start_Date": "2026-01-01"}
     hist = _hist("TS-CBP", "2026-03-01", "2026-05-01", 300, 150)
     df = fe.run(_ds(Config=_cfg("2026-10-14", without_util="No"), Leases=[CBP], Lease_Events=[ev], Historic_Utilization=hist), None)
-    months = sorted(_at_type := df[df["type"] == "MR_ACCRUAL"]["month"].dt.strftime("%Y-%m").unique())
-    assert months == ["2026-03", "2026-04", "2026-05"]          # not from delivery, not without utilisation
+    acc = df[df["type"] == "MR_ACCRUAL"]
+    months = sorted(acc["month"].dt.strftime("%Y-%m").unique())
+    # up to the status month: not from delivery, not without utilisation
+    assert [m for m in months if m <= "2026-10"] == ["2026-03", "2026-04", "2026-05"]
+    # after it MR runs to redelivery on the average of the last 12 months of actual utilisation (no projection)
+    later = acc[acc["month"] > pd.Timestamp("2026-10-01")]
+    assert not later.empty and (later["units"] > 0).all()                  # per-month rate: a month each
+    assert all("average of the last 12 months" in n for n in later["note"])
 
 
 def test_entered_claim_reduces_the_balance_and_replaces_the_computed_one():

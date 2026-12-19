@@ -79,7 +79,10 @@ def _ymd(t) -> str | None:
 
 
 def _opts(mode: str) -> dict:
+    # estimate_missing: a month up to the status month with no utilisation entered is estimated from the
+    # projected utilisation (Actual & projected / Projected); Actual keeps 0 and "No util."
     return {"strict_history": True, "detail": True, "invoices": True, "require_status": True,
+            "estimate_missing": mode != "performed",
             "gap": mode == "combined", "projected_visits": mode != "performed"}
 
 
@@ -1011,7 +1014,7 @@ TYPE_LABEL = {"RENT": "Rent", "RENT_REDUCTION": "Rent reduction", "MR_ACCRUAL": 
               "MR_TRANSFER": "Transfer", "BALANCE_CLOSED": "Balance closed (paid to airline)",
               "BALANCE_KEPT": "Balance closed (kept by lessor)", "EOL_OFFSET": "MR balance set against end of lease",
               "MR_RETAINED": "MR balance kept by lessor"}
-FLAG_LABEL = {"no_utilisation": "No utilisation reported", "ratio_undefined": "No cycles: previous FH/FC ratio used",
+FLAG_LABEL = {"no_utilisation": "No utilisation reported", "estimated": "Estimate · no utilisation entered", "ratio_undefined": "No cycles: previous FH/FC ratio used",
               "in_shop": "In the shop part of the month", "part_month": "Part month",
               "invoice_difference": "Invoice differs from our estimate", "gap_unknown": "Gap unknown (no TSN/CSN reading)",
               "gap_negative": "Status below the reported flying (not credited)",

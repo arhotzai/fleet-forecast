@@ -140,6 +140,8 @@ def rates_view(lease_id: str, leases: list[dict], lease_events: list[dict], rate
             "label": L.label_for_row(ev, lease, [r for r in lease_events if _s(r.get("Lease_ID")) == lease_id],
                                      fleet or [], components or [], events or [], pos),
             "rate_charged_now": charged_now, "charged_by_year": charged_by_year, "charged_source": "applied" if charged_now is not None else None,
+            # set from the forecast lines (charged_from_lines): the rate from the next annual adjustment date
+            "next_rate": None,
             "payment_type": _s(ev.get("Payment_Type")), "method": _s(ev.get("Method")), "basis": _s(ev.get("Basis")),
             "currency": _s(ev.get("Currency")) or _s((lease or {}).get("Currency")) or "USD",
             "rate": _f(ev.get("Rate")), "rate_table_id": base_id or None,
@@ -213,6 +215,7 @@ def charged_from_lines(card: dict, lines, today=None, own_units=None) -> None:
     projected rates charged). ``own_units`` = units with their own rate row (left out of an all-units card)."""
     card.setdefault("running", [])
     card.setdefault("history", [])
+    card.setdefault("next_rate", None)
     if lines is None or getattr(lines, "empty", True):
         return
     today = (pd.Timestamp(today) if today is not None else pd.Timestamp.today()).normalize().replace(day=1)
@@ -262,3 +265,49 @@ def charged_from_lines(card: dict, lines, today=None, own_units=None) -> None:
             same_year[y] = vals.pop()
     card["charged_by_year"] = same_year
     card["charged_by_unit_year"] = by_unit_year
+    card["next_rate"] = next_rate(card, acc, today)
+
+
+def next_rate(card: dict, acc, today) -> dict | None:
+    """The rate charged from the next annual adjustment date (ANNUAL_TRUE_UP): {from, rate, by_unit, year,
+    escalation_pct, basis_text} — the rate the forecast charges in that month (this year's adjusted rate ×
+    next year's escalation, unless a newer Rate_History row exists). None without an annual adjustment or
+    when the forecast does not reach that month."""
+    adj = card.get("adjustment") or {}
+    if (adj.get("method") or "").upper() != "ANNUAL_TRUE_UP" or not adj.get("date") or acc is None or acc.empty:
+        return None
+    a0 = pd.Timestamp(adj["date"])
+    n, rn = 0, None
+    while n < 200:
+        d = a0 + pd.DateOffset(years=n)
+        if d.replace(day=1) > today:
+            rn = d
+            break
+        n += 1
+    if rn is None:
+        return None
+    m = rn.replace(day=1)
+    hit = acc[acc["_m"] == m]
+    by_unit = {}
+    for uid, g in hit.groupby(hit["unit_id"].astype(str)):
+        r = g["rate"].dropna()
+        if not r.empty:
+            by_unit[uid] = round(float(r.iloc[-1]), 2)
+    if not by_unit:
+        return None
+    vals = set(by_unit.values())
+    rate = vals.pop() if len(vals) == 1 else None
+    year = (m - pd.DateOffset(months=1)).year
+    pct = (card.get("escalation_by_year") or {}).get(str(m.year))
+    entered = [a for a in card.get("applied") or [] if pd.Timestamp(a["effective_from"]).replace(day=1) == m]
+    when = f"{rn.day} {rn:%b %Y}"
+    if entered:
+        basis = f"rate entered from {when}"
+    elif pct:
+        basis = f"adjusted rate {year} escalated {pct:g}%"
+    else:
+        basis = f"adjusted rate {year}"
+    shown = f"{rate:,.2f}" if rate is not None else ", ".join(f"{u} {v:,.2f}" for u, v in by_unit.items())
+    return {"from": rn.strftime("%Y-%m-%d"), "rate": rate, "by_unit": by_unit, "year": year,
+            "escalation_pct": pct, "basis": "rate_history" if entered else "adjusted",
+            "basis_text": f"Next rate from {when}: {shown} ({basis})"}

@@ -78,19 +78,21 @@ def test_annual_adjustment_worked_example():
     assert y26["amount"].tolist() == [60240.00] * 10 + [50200.00] * 2  # 251 × FH
     adj = _lines(res, typ="ANNUAL_ADJUSTMENT").sort_values("month")
     a = adj.iloc[0]
-    assert pd.Timestamp(a["month"]) == pd.Timestamp("2027-01-01") and a["amount"] == 50680.00
+    # dated the LAST month of the year (Dec 2026), on Jan–Dec 2026; the adjusted rate applies from Jan 2027
+    assert pd.Timestamp(a["month"]) == pd.Timestamp("2026-12-01") and a["amount"] == 50680.00
     assert a["units"] == 2800.0 and round(a["rate"], 2) == 18.10 and a["line_type"] == "Adjustment"
     assert "adjusted rate 269.10 vs rate charged 251.00" in a["note"] and "debit" in a["note"]
-    # the adjustment moves the reserve: Jan 2027 balance = Dec 2026 + Jan accrual + adjustment
+    # the adjustment moves the reserve: Dec 2026 balance = Nov 2026 + Dec accrual + adjustment
     bal = _lines(res, typ="MR_BALANCE").set_index(pd.to_datetime(_lines(res, typ="MR_BALANCE")["month"]))["amount"]
+    dec = acc[pd.to_datetime(acc["month"]) == pd.Timestamp("2026-12-01")].iloc[0]
     jan = acc[pd.to_datetime(acc["month"]) == pd.Timestamp("2027-01-01")].iloc[0]
-    assert bal[pd.Timestamp("2027-01-01")] == round(bal[pd.Timestamp("2026-12-01")] + jan["amount"] + 50680.00, 2)
+    assert bal[pd.Timestamp("2026-12-01")] == round(bal[pd.Timestamp("2026-11-01")] + dec["amount"] + 50680.00, 2)
     # next year's rate charged = adjusted rate × (1 + 3.5 %)
     assert round(jan["rate"], 4) == 278.5185
     # a projected year is adjusted the same way on projected flying: 2027 = 3,000 FH / 1,000 FC → ratio 3.0 →
-    # 240.00 × 1.035² = 257.0940 vs charged 278.5185 → (257.0940 − 278.5185) × 3,000 = −64,273.50 (credit), Jan 2028
+    # 240.00 × 1.035² = 257.0940 vs charged 278.5185 → (257.0940 − 278.5185) × 3,000 = −64,273.50 (credit), Dec 2027
     b = adj.iloc[1]
-    assert pd.Timestamp(b["month"]) == pd.Timestamp("2028-01-01") and b["amount"] == -64273.50 and b["source"] == "PROJECTED"
+    assert pd.Timestamp(b["month"]) == pd.Timestamp("2027-12-01") and b["amount"] == -64273.50 and b["source"] == "PROJECTED"
 
 
 def test_annual_adjustment_credit_and_newer_rate_history_wins():
@@ -106,11 +108,12 @@ def test_annual_adjustment_credit_and_newer_rate_history_wins():
 
 def test_annual_adjustment_on_the_contract_anniversary():
     # Adjustment_Date 2026-07-01 → years Jul–Jun; 2026 H1 has no rate charged (starts 2026-01-01 → first year
-    # Jan–Jun 2026: 6 × 240 FH / 6 × 120 FC → ratio 2.0 → (269.10 − 251.00) × 1,440 = 26,064.00 in July 2026
+    # Jan–Jun 2026: 6 × 240 FH / 6 × 120 FC → ratio 2.0 → (269.10 − 251.00) × 1,440 = 26,064.00 dated June 2026
+    # (the last month of that year; the adjusted rate applies from July 2026)
     _d, _p, res = _run(adj_sheets(Lease_Events=[{**PRSV_ROW, "Adjustment_Date": "2026-07-01"}]))
     adj = _lines(res, typ="ANNUAL_ADJUSTMENT")
     first = adj.iloc[0]
-    assert pd.Timestamp(first["month"]) == pd.Timestamp("2026-07-01") and first["amount"] == 26064.00
+    assert pd.Timestamp(first["month"]) == pd.Timestamp("2026-06-01") and first["amount"] == 26064.00
 
 
 def test_monthly_adjustment_keeps_the_interpolated_rate():

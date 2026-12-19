@@ -1816,6 +1816,9 @@ def market_insights(body: dict | None = None):
 # reset the cache.
 
 def _fin():
+    # the saved database changed and the session copy is behind (a refresh failed or was put
+    # off): bring it up to date first, so finance never answers from old contract data
+    db_routes.ensure_fresh()
     ds = _ds()
     if ds is None:
         return None
@@ -2419,4 +2422,4 @@ from api import db_routes  # noqa: E402
 db_routes.include(app, load_session=_load_session_workbook, current_user=_current_user,
                   current_token=_current_token, sessions=SESSIONS, blank_session=_blank_session,
                   finance=_fin, session_bytes=lambda ds: _sheets_to_bytes(_sheets(ds)),
-                  verify_password=lambda tok, pw: _verify_password(tok, pw))
+                  verify_password=lambda tok, pw: _verify_password(tok, pw), snapshot=_snapshot_out)

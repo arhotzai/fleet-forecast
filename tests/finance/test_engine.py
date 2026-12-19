@@ -194,7 +194,8 @@ def test_trueup_example1_credit():
     adj = df[df["type"] == "ANNUAL_ADJUSTMENT"]
     assert len(adj) == 1
     assert adj.iloc[0]["amount"] < 0 and adj.iloc[0]["amount"] == -43200.00
-    assert adj.iloc[0]["month"] == pd.Timestamp("2026-01-01")
+    # posted in the last month of the year (Dec 2025), the adjusted rate applies from Jan 2026
+    assert adj.iloc[0]["month"] == pd.Timestamp("2025-12-01")
     # 2026 provisional = 2025 actual (262.00); stub year at the same ratio → no adjustment
     assert acc[acc["month"] == pd.Timestamp("2026-02-01")]["rate"].iloc[0] == pytest.approx(262.0)
 
@@ -202,7 +203,7 @@ def test_trueup_example1_credit():
 def test_trueup_example2_debit_with_escalation():
     df = _trueup((220, 100), (250, 2500 / 12), esc=True)
     adj = df[df["type"] == "ANNUAL_ADJUSTMENT"]
-    first = adj[adj["month"] == pd.Timestamp("2026-01-01")]
+    first = adj[adj["month"] == pd.Timestamp("2025-12-01")]
     assert first.iloc[0]["amount"] > 0 and first.iloc[0]["amount"] == 163620.00
 
 

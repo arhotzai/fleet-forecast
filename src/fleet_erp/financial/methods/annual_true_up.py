@@ -3,10 +3,14 @@
 Spec: docs/finance/adjustment_ANNUAL_TRUE_UP.md
 - Reconciliation dates Rₙ = Adjustment_Date + n years (n ≥ 0). Contract year Yₙ = the
   lease months before Rₙ's month and on/after Rₙ₋₁'s month (12 months, clipped to the
-  lease; lease months before the first year join the first year). Lease months after the
-  last Rₙ form a stub year reconciled in the redelivery (last lease) month.
-- Year ratio = ΣFH / ΣFC of the year's lease-fraction-weighted months; derate = simple
-  mean of monthly values.
+  lease; lease months before the first year join the first year). The adjustment of Yₙ is
+  dated the LAST month of Yₙ (the month before Rₙ's month) and uses the year's full
+  utilisation, that month included (estimated when not entered, re-done when it is); the
+  adjusted rate applies from Rₙ. Lease months after the last Rₙ form a stub year
+  reconciled in the redelivery (last lease) month.
+- Year ratio = ΣFH / ΣFC of the year's lease-fraction-weighted months (actual months + months
+  estimated / projected when no utilisation is entered; the note gives how many are projected);
+  derate = simple mean of monthly values.
 - Provisional rate for Yₙ = rate_method(previous year's ratio, derate). First year: the
   asset's previous 12 HISTORICAL months, else Params initial_ratio / initial_derate,
   else the first month's ratio/derate. A year with ΣFC = 0 → no true-up; provisional
@@ -14,7 +18,7 @@ Spec: docs/finance/adjustment_ANNUAL_TRUE_UP.md
 - ADJ = Σ_m (R_act × factor_m − billed_m) × units_m, rounded 2 dp (billed_m = the accrued rate = the RATE
   CHARGED: a Rate_History rate row (held flat until the next adjustment date), else R_prov × factor_m —
   rate_history.md step 6); one line type ANNUAL_ADJUSTMENT ("Annual adjustment": > 0 debit to the lessee,
-  < 0 credit), 0 → no line; dated Rₙ's month; it moves the reserve balance.
+  < 0 credit), 0 → no line; dated the last month of Yₙ; it moves the reserve balance.
 - Next year's rate charged = this year's adjusted rate escalated (R_prov of the next year = R_act of this
   year, × the next year's escalation factor), unless a newer Rate_History row exists.
 - No Adjustment_Date: Rₙ = 1 January (year end).
@@ -71,7 +75,9 @@ class AnnualTrueUp(Method):
             n = 0
             while (anchor + pd.DateOffset(years=n)).replace(day=1) <= r["month"]:
                 n += 1
-            post = (anchor + pd.DateOffset(years=n)).replace(day=1)
+            # posted in the LAST month of the year (the month before Rₙ's month), on the year's full
+            # utilisation; the adjusted rate (escalated) applies from Rₙ
+            post = (anchor + pd.DateOffset(years=n)).replace(day=1) - pd.DateOffset(months=1)
             if post > last:                 # stub year → reconciled in the last lease month
                 post = last
             groups.setdefault(post, []).append(i)
@@ -124,6 +130,8 @@ class AnnualTrueUp(Method):
                              for r in rows))
             if amount == 0:
                 continue
+            # months of the year not on actual utilisation (projected, or estimated with none entered)
+            n_proj = sum(1 for r in rows if r.get("source") != "HISTORICAL" or r.get("estimated"))
             lines.append({
                 **ctx["line"],
                 "month": post,
@@ -138,7 +146,10 @@ class AnnualTrueUp(Method):
                 "note": (f"Annual adjustment {rows[0]['month']:%Y-%m}..{rows[-1]['month']:%Y-%m}: FH/FC "
                          f"{yr:.2f} → adjusted rate {r_act * rows[-1]['factor']:.2f} vs rate charged "
                          f"{rows[-1].get('billed_rate', r_prov * rows[-1]['factor']):.2f} × "
-                         f"{sum(r['units'] for r in rows):,.2f} — " + ("debit to the lessee" if amount > 0 else "credit to the lessee")),
+                         f"{sum(r['units'] for r in rows):,.2f}"
+                         + (f" ({n_proj} of {len(rows)} months projected)" if n_proj else "")
+                         + " — " + ("debit to the lessee" if amount > 0 else "credit to the lessee")),
+                "months_projected": n_proj,
                 "adjusted_rate": r_act * rows[-1]["factor"],
                 "charged_rate": rows[-1].get("billed_rate", r_prov * rows[-1]["factor"]),
             })

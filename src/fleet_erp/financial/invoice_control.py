@@ -339,6 +339,8 @@ class Control:
             e["rate"] = x["rate"]
         if x["line_type"] in ("MR_ACCRUAL", "RENT") or e["source"] is None:
             e["source"] = x["source"]
+        if "estimated" in (x.get("flags") or []):          # no utilisation entered: estimated from the projection
+            e["no_utilisation_estimate"] = True
 
     def estimate(self, month, label: str) -> dict | None:
         m = _ymd(_ms(month))
@@ -1236,6 +1238,8 @@ def _cell(control: Control, month, label: str, lines: list[dict], docs: dict, ca
            "rate": est["rate"] if est else None, "invoiced": None, "difference": None, "difference_pct": None,
            "flagged": False, "status": "none", "explanation": None, "doc_ids": [], "lines": [],
            "possible_duplicate": False}
+    if est and est.get("no_utilisation_estimate"):          # only on a month estimated without utilisation entered
+        out["no_utilisation_estimate"] = True
     if claims:
         out["visit"] = _visit_view(control, est["visits"][0]) if est and est["visits"] else None
     if not lines:

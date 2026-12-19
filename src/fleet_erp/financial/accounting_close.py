@@ -255,10 +255,11 @@ def _basis(cat: str, cell: dict, col: dict) -> str:
         who = v.get("serial") or v.get("unit_id") or ""
         return f"{ev} visit {who}{span}".replace("  ", " ").strip() if v else "claim of the shop visit"
     q, u, r = cell.get("quantity"), cell.get("quantity_unit"), cell.get("rate")
+    tail = " · Estimate · no utilisation entered" if cell.get("no_utilisation_estimate") else ""
     if q is not None and r is not None:
         if u == "MONTH":
-            return "rent schedule" if cat == "rent" else f"monthly rate {r:,.2f}" + (f" × {q:g}" if q != 1 else "")
-        return f"{q:,.1f} {u} × {r:,.2f}"
+            return ("rent schedule" if cat == "rent" else f"monthly rate {r:,.2f}" + (f" × {q:g}" if q != 1 else "")) + tail
+        return f"{q:,.1f} {u} × {r:,.2f}" + tail
     return "estimate"
 
 

@@ -16,6 +16,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import threading
+import time
 import uuid
 
 import pandas as pd
@@ -34,12 +36,12 @@ _H: dict = {}        # hooks bound by include()
 
 
 def include(app, *, load_session, current_user, current_token, sessions, blank_session,
-            finance=None, session_bytes=None, verify_password=None) -> None:
+            finance=None, session_bytes=None, verify_password=None, snapshot=None) -> None:
     """Bind main.py's session hooks and mount the routes. ``/reconciliation`` is only
     added if the app doesn't already define it (track A's version wins)."""
     _H.update(load_session=load_session, current_user=current_user, current_token=current_token,
               sessions=sessions, blank_session=blank_session, finance=finance,
-              session_bytes=session_bytes, verify_password=verify_password)
+              session_bytes=session_bytes, verify_password=verify_password, snapshot=snapshot)
     # main.py's GET /notifications (track A, computed on the fly) becomes the "computed"
     # source of ours, which adds the stored ones + read / dismiss state in database mode.
     for r in list(app.router.routes):
@@ -100,9 +102,14 @@ def _load_into_session(ctx: Principal, switch: bool = True) -> dict:
     active = _active(b)
     if active == "excel":
         stash["excel"] = _snap(b)
-    raw = _run(get_store().export_excel, ctx)
+    st = get_store()
+    ver = _run(st.version, ctx)          # read BEFORE the data: a write in between shows as "not current"
+    raw = _run(st.export_excel, ctx)
     out = _H["load_session"](raw)
     b["db_loaded"], b["source"] = True, "database"
+    b["db_version"] = ver
+    b.pop("db_stale", None)
+    b.pop("db_stale_error", None)
     if not switch and active == "excel":
         stash["database"] = _snap(b)
         b.update(stash.pop("excel"))
@@ -159,7 +166,28 @@ def db_status():
     st["session_from_database"] = _active(b) == "database"
     st.update(_sources(ctx, bool(st.get("has_database"))))
     st["pending_preview"] = get_store().has_preview(ctx)
+    st.update(_version_fields(ctx, b))
     return st
+
+
+def _version_fields(ctx, b: dict) -> dict:
+    """db_version: stamp of the saved database now; session_version: stamp of the database copy
+    this session holds (None = none); session_current: the copy is that version and not stale —
+    a new tab can then skip clearData + dbLoad."""
+    v = _run(get_store().version, ctx)
+    sv = (b.get("db_version") or {}).get("stamp") if _db_slot(b) is not None else None
+    cur = bool(v.get("stamp")) and sv == v.get("stamp") and not b.get("db_stale")
+    return {"db_version": v.get("stamp"), "session_version": sv, "session_current": cur,
+            "session_stale": bool(b.get("db_stale"))}
+
+
+@router.get("/db/version")
+def db_version():
+    """Cheap check (no counts, no documents): is the session's database copy current?"""
+    ctx = _ctx()
+    b = _bucket(ctx)
+    return {"has_database": _run(get_store().has_database, ctx), **_version_fields(ctx, b),
+            "session_loaded": b.get("ds") is not None, "session_from_database": _active(b) == "database"}
 
 
 @router.get("/db/sheets")
@@ -327,12 +355,171 @@ def data_source(body: dict = Body(...)):
     return {"ok": True, **_sources(ctx, has_db)}
 
 
-def _after_edit(ctx, out: dict, reload: bool) -> dict:
-    if reload:
+# ───────────────────────── refresh after an edit ─────────────────────────
+# A saved edit must reach the session (Cash Flows, Lease Manager…) before the next read. Two ways:
+#   fast — every write since the session was loaded touched only contract / finance sheets (and
+#          finance-only Config settings): those sheets (+ Documents) are rebuilt from the store
+#          exactly as a full open builds them (same Excel round trip, per sheet) and swapped into
+#          the session dataset; the finance cache is dropped. No technical re-projection.
+#   full — anything else (Fleet, Components, Unit_Status, utilisation, Events, LLPs, Settings,
+#          technical Config, a write this process did not log…): the whole database is reopened.
+# The change log + version stamp live in the store (Store.version / changes_since).
+FAST_SHEETS = {"Leases", "Lease_Periods", "Lease_Events", "Rate_Tables", "Rate_History", "MR_Opening_Balances",
+               "MR_Ledger", "Lease_Provisions", "Invoice_Lines", "Event_Costs", "Accounting_Calendar", "_Lists"}
+# Config settings read by the finance layer only (technical engine: As_Of_Date, Projection_*,
+# LLP_Prorate_By_Aircraft, Project_Without_Status… → full).
+FAST_CONFIG = {"mr_without_utilisation", "close_working_day", "close_reminder_working_days", "control_from",
+               "base_currency"}
+FAST_CONFIG_PREFIX = ("invoice_alias:",)
+STALE_RETRY_S = 20.0
+_LOCKS: dict = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _lock(uid: str):
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(uid, threading.RLock())
+
+
+def _db_slot(b: dict) -> dict | None:
+    """Where the session keeps the database copy: the bucket itself (database shown) or the
+    stash (an Excel file shown)."""
+    if _active(b) == "database":
+        return b
+    return (b.get("stash") or {}).get("database")
+
+
+def _fast_config_key(k: str) -> bool:
+    k = str(k or "").strip().lower()
+    return k in FAST_CONFIG or k.startswith(FAST_CONFIG_PREFIX)
+
+
+def _fast_plan(ctx, b: dict):
+    """(slot, sheets to rebuild, version) when a fast refresh is exact, else None."""
+    slot, v0 = _db_slot(b), b.get("db_version")
+    if slot is None or slot.get("ds") is None or not v0:
+        return None
+    st = get_store()
+    v1 = st.version(ctx)
+    log = st.changes_since(v0, v1)
+    if log is None:
+        return None
+    touched: set[str] = set()
+    for e in log:
+        for sheet, keys in e["sheets"].items():
+            if sheet == "Config":
+                if not keys or not all(_fast_config_key(k) for k in keys):
+                    return None
+            elif sheet not in FAST_SHEETS:
+                return None
+            touched.add(sheet)
+    return slot, touched, v1
+
+
+def _patch(ctx, b: dict, slot: dict, touched: set[str], v1: dict) -> None:
+    from fleet_erp.ingestion.loader import Dataset, read_database
+    from fleet_erp.store.workbook import write_workbook
+    order, frames = get_store().export_sheets(ctx, only=[s for s in touched if not s.startswith("_")])
+    new = read_database(write_workbook(frames)) if frames else {}     # same per-sheet round trip as a full open
+    old = slot["ds"]
+    redo = {s[:31] for s in touched} | {schema.DOCUMENTS_SHEET}
+    sheets = {}
+    for name in (n[:31] for n in order):
+        if name.startswith("_"):
+            continue
+        if name in redo:
+            if name in new:
+                sheets[name] = new[name]
+        elif name in old.sheets:
+            sheets[name] = old.sheets[name]
+        else:                       # the session lacks a sheet the database has → not exact
+            raise RuntimeError(f"session has no '{name}' sheet")
+    if any(n not in sheets and n not in redo for n in old.sheets):
+        raise RuntimeError("session sheets differ from the database")
+    ds = Dataset(sheets=sheets, issues=list(old.issues))
+    eff = slot.get("eff")
+    if eff and eff[0] is old:       # Unit_Status derived from Event_History: technical, unchanged
+        e = eff[1]
+        eff = (ds, ds if e is old else Dataset(sheets={**sheets, "Unit_Status": e.sheets["Unit_Status"]},
+                                              issues=list(e.issues)))
+    else:
+        eff = None
+    slot.update(ds=ds, ds0=ds, fin=None, eff=eff)
+    b["db_version"] = v1
+
+
+def refresh_session(ctx, b: dict | None = None) -> dict:
+    """Bring the session's database copy up to the saved database: fast when exact, else full.
+    → {"mode": "fast"|"full", "ms", "error"?}. On error the session is marked stale (the next
+    finance read tries again) and the error is returned — never silently stale."""
+    b = b if b is not None else _bucket(ctx)
+    t0 = time.perf_counter()
+    mode, err, snap = "full", None, None
+    with _lock(ctx.user_id):
         try:
-            out["session"] = _load_into_session(ctx, switch=False)
+            plan = None
+            try:
+                plan = _fast_plan(ctx, b)
+                if plan:
+                    _patch(ctx, b, *plan)
+                    mode = "fast"
+                    if _H.get("snapshot") and _active(b) == "database":
+                        snap = _H["snapshot"](b["ds"])
+            except HTTPException:
+                raise
+            except Exception:           # fast path not possible after all → the full open decides
+                plan, mode = None, "full"
+            if not plan:
+                snap = _load_into_session(ctx, switch=False)
+            b.pop("db_stale", None)
+            b.pop("db_stale_error", None)
         except HTTPException as e:       # saved, but the engine could not run on it
-            out["session_error"] = e.detail
+            err = e.detail
+        except Exception as e:           # noqa: BLE001 — reported, never raised after a saved edit
+            err = str(e) or type(e).__name__
+        if err is not None:
+            b["db_stale"], b["db_stale_error"], b["db_stale_at"] = True, err, time.monotonic()
+            slot = _db_slot(b)
+            if slot is not None:
+                slot["fin"] = None
+    out = {"mode": mode, "ms": int(round((time.perf_counter() - t0) * 1000))}
+    if err is not None:
+        out["error"] = err
+    return {"refresh": out, **({"session": snap} if snap is not None else {})}
+
+
+def ensure_fresh() -> None:
+    """Called before a finance read: if the last refresh after an edit failed (or was put off with
+    reload=false), refresh now — at most every STALE_RETRY_S seconds after a failure."""
+    if not _H:
+        return
+    uid = _H["current_user"].get()
+    if not uid:
+        return
+    b = _H["sessions"].get(str(uid))
+    if not b or not b.get("db_stale"):
+        return
+    if b.get("db_stale_error") is not None and time.monotonic() - b.get("db_stale_at", 0) < STALE_RETRY_S:
+        return
+    ctx = Principal(str(uid), _H["current_token"].get())
+    with _lock(ctx.user_id):
+        if b.get("db_stale"):
+            refresh_session(ctx, b)
+
+
+def _after_edit(ctx, out: dict, reload: bool) -> dict:
+    b = _bucket(ctx)
+    if reload:
+        res = refresh_session(ctx, b)
+        out["refresh"] = res["refresh"]
+        if "session" in res:
+            out["session"] = res["session"]
+        if "error" in res["refresh"]:
+            out["session_error"] = res["refresh"]["error"]
+    else:      # the caller reloads later; until then the next finance read refreshes itself
+        b["db_stale"] = True
+        b.pop("db_stale_error", None)
+        out["refresh"] = {"mode": "deferred", "ms": 0}
     return out
 
 

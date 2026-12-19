@@ -85,6 +85,15 @@ def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
 
 
+def _same_time(a, b) -> bool:
+    if a == b:
+        return True
+    try:
+        return pd.Timestamp(a) == pd.Timestamp(b)
+    except (TypeError, ValueError):
+        return False
+
+
 def _as_of(rows_by_sheet: dict) -> str | None:
     for r in rows_by_sheet.get("Config", []):
         if canon(r["data"].get("Setting")).lower() == "as_of_date":
@@ -100,6 +109,73 @@ class Store(ABC):
     def __init__(self):
         self._pending: dict[str, dict] = {}       # user_id -> last preview (file rows)
         self._plock = threading.Lock()
+        # In-process change log per tenant (nothing persisted): every write gets a sequence
+        # number + the sheets / keys it touched, so an open session can patch just what changed
+        # (api/db_routes.py fast refresh) and /db/status can say whether a session is current.
+        self._log: dict[str, list[dict]] = {}
+        self._seq: dict[str, int] = {}
+        self._llock = threading.Lock()
+        for name in ("_doc_insert", "_doc_update", "_doc_delete", "_erase_rows"):
+            self._log_calls(name)
+
+    def _log_calls(self, name: str) -> None:
+        """Wrap a backend primitive (documents / erase) so each call is logged (tid = 3rd arg)."""
+        fn = getattr(self, name)
+        erase = name == "_erase_rows"
+
+        def wrapped(ctx, tid, *a, **kw):
+            out = fn(ctx, tid, *a, **kw)
+            self._record(tid, {"*": set()} if erase else {}, docs=not erase)
+            return out
+        setattr(self, name, wrapped)
+
+    # ---------- change log / version stamp ----------
+    _LOG_KEEP = 500
+
+    def _record(self, tid, sheets: dict, docs: bool = False, at: str | None = None, prev: str | None = None) -> None:
+        if not tid:
+            return
+        with self._llock:
+            seq = self._seq.get(tid, 0) + 1
+            self._seq[tid] = seq
+            log = self._log.setdefault(tid, [])
+            log.append({"seq": seq, "sheets": {k: set(v) for k, v in sheets.items()}, "docs": docs, "at": at,
+                        "prev": prev})
+            del log[:-self._LOG_KEEP]
+
+    def version(self, ctx) -> dict:
+        """The database version: ``stamp`` = "<last_updated_at>#<write sequence>" — changes on every
+        write (sheets or documents) made through this process; also when another process wrote
+        (last_updated_at moves). None without a database."""
+        t = self.tenant(ctx)
+        if not t or not t.get("last_updated_at"):
+            return {"tid": None, "at": None, "seq": 0, "stamp": None}
+        tid, at = t["id"], str(t["last_updated_at"])
+        with self._llock:
+            seq = self._seq.get(tid, 0)
+        return {"tid": tid, "at": at, "seq": seq, "stamp": f"{at}#{seq}"}
+
+    def changes_since(self, old: dict | None, new: dict | None) -> list[dict] | None:
+        """The logged writes between two ``version()`` results, oldest first, or None when they
+        cannot be told exactly (other tenant, log trimmed / restarted, or a write this process
+        did not make — last_updated_at moved without a logged write)."""
+        if not old or not new or not old.get("tid") or old.get("tid") != new.get("tid"):
+            return None
+        if new["seq"] < old["seq"]:
+            return None
+        with self._llock:
+            got = [e for e in self._log.get(new["tid"], []) if old["seq"] < e["seq"] <= new["seq"]]
+        if len(got) != new["seq"] - old["seq"]:
+            return None
+        cur = old.get("at")             # each logged write must start from the stamp the previous one left
+        for e in got:
+            if e["at"]:
+                if not _same_time(e["prev"], cur):
+                    return None
+                cur = e["at"]
+        if not _same_time(cur, new.get("at")):
+            return None
+        return got
 
     # ---------- primitives every backend implements ----------
     @abstractmethod
@@ -221,14 +297,25 @@ class Store(ABC):
         return self._frames(meta, self._all_rows(ctx, t["id"], meta))
 
     def export_excel(self, ctx) -> bytes:
+        return write_workbook(self.export_sheets(ctx)[1])
+
+    def export_sheets(self, ctx, only=None) -> tuple[list[str], list[tuple[str, pd.DataFrame]]]:
+        """What export_excel writes, as (every sheet name in workbook order, [(name, frame)]) —
+        ``only`` = the stored sheets to build frames for (None = all). The Documents sheet is
+        always built (one list call) and comes last, as in the export."""
         t = self._db_tenant(ctx)
-        sheets = list(self.load_workbook(ctx).items())
+        meta = self._sheet_meta(ctx, t["id"])
+        order = sorted(meta, key=lambda s: meta[s]["position"])
+        want = order if only is None else [s for s in order if s in set(only)]
+        frames = self._frames({s: meta[s] for s in want}, self._all_rows(ctx, t["id"], meta, want))
+        sheets = [(s, frames[s]) for s in want]
         docs = self._doc_list(ctx, t["id"])
         if docs:
             recs = [[d.get(c.lower()) for c in schema.DOCUMENT_COLUMNS] for d in docs]
             sheets.append((schema.DOCUMENTS_SHEET,
                            pd.DataFrame(recs, columns=schema.DOCUMENT_COLUMNS)))
-        return write_workbook(sheets)
+            order = order + [schema.DOCUMENTS_SHEET]
+        return order, sheets
 
     # ---------- preview / save ----------
     def _diff(self, file: dict, db_rows: dict[str, list[dict]]) -> dict:
@@ -580,6 +667,10 @@ class Store(ABC):
                           **{c: plain_cell(r["data"].get(c)) for c in m["columns"]}} for r in ups]
         at = _now()
         self._update_tenant(ctx, tid, {"last_updated_at": at, "as_of_date": _as_of(merged)})
+        touched: dict[str, set] = {s: set() for s in plan}
+        for c in changes:
+            touched.setdefault(c["sheet"], set()).add(c["key"])
+        self._record(tid, touched, at=at, prev=t.get("last_updated_at") if has else None)
         if detail is None:
             detail = {"changes": [
                 {"sheet": c["sheet"], "key": c["key"], "action": c["action"],
